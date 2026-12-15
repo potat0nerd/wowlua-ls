@@ -167,6 +167,16 @@
           "type": "boolean",
           "default": false,
           "description": "Show intermediate return type hints in method chains. Suppressed when the return type is any, nil, or ?."
+        },
+        "arrayIndexes": {
+          "type": "boolean",
+          "default": false,
+          "description": "Show the position of each entry without a key in a table constructor that has more than three entries, or keyed ones among them."
+        },
+        "semicolons": {
+          "type": "boolean",
+          "default": false,
+          "description": "Show a ';' between statements that share a line."
         }
       }
     },
@@ -215,6 +225,18 @@
         }
       }
     },
+    "format": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Control code formatting.",
+      "properties": {
+        "enable": {
+          "type": "boolean",
+          "default": true,
+          "description": "Format Lua files on the editor's format commands. Only indentation and spacing within lines change. Set to false to use another formatter."
+        }
+      }
+    },
     "completion": {
       "type": "object",
       "additionalProperties": false,
@@ -247,7 +269,7 @@
           "type": "array",
           "items": { "$ref": "#/$defs/diagnosticCode" },
           "default": [],
-          "description": "Diagnostic codes to enable. Used for default-off diagnostics (need-check-nil, nil-index, implicit-nil-return, invalid-op, unused-vararg, unused-function, incomplete-signature-doc, missing-param-annotation, missing-return-annotation, redundant-or, redundant-and, redundant-condition, unknown-callback-event, unknown-param-type, unknown-return-type, unknown-local-type, unknown-field-type) or to counteract a disable entry in this same config. Nested configs do not inherit it."
+          "description": "Diagnostic codes to enable. Used for default-off diagnostics (need-check-nil, nil-index, implicit-nil-return, invalid-op, unused-vararg, unused-function, incomplete-signature-doc, missing-param-annotation, missing-return-annotation, redundant-or, redundant-and, redundant-condition, non-boolean-condition, unnecessary-assert, unknown-callback-event, unknown-param-type, unknown-return-type, unknown-local-type, unknown-field-type) or to counteract a disable entry in this same config. Nested configs do not inherit it."
         },
         "severity": {
           "type": "object",
@@ -266,11 +288,14 @@
       "type": "string",
       "pattern": "^[a-z][a-z0-9-]+$",
       "examples": [
+        "access-package",
         "access-private",
         "access-protected",
+        "ambiguity-1",
         "assign-type-mismatch",
         "builds-field-not-self",
         "cannot-call",
+        "cast-type-mismatch",
         "circle-doc-class",
         "class-shadows-builtin",
         "code-after-break",
@@ -307,6 +332,7 @@
         "need-check-nil",
         "nil-index",
         "nil-table-key",
+        "non-boolean-condition",
         "not-precedence",
         "param-constraint-mismatch",
         "redundant-and",
@@ -343,6 +369,7 @@
         "unknown-local-type",
         "unknown-param-type",
         "unknown-return-type",
+        "unnecessary-assert",
         "unreachable-code",
         "unused-function",
         "unused-local",

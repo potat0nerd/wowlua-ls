@@ -24,7 +24,7 @@ Zed's Lua extension starts LuaLS on Lua files; [Getting Started](/guide/getting-
 
 ### Formatting
 
-LuaLS has a built-in code formatter, on by default. wowlua-ls doesn't format code, so once LuaLS is off, Format Document and format-on-save stop formatting your Lua files. If you relied on them, set up a separate formatter.
+Format Document, Format Selection and format-on-save work with wowlua-ls too. Its formatter only changes indentation and the spacing within a line: it never breaks or joins lines, keeps columns you aligned on neighboring lines, and leaves a file with a syntax error alone. It uses your editor's tab size and tabs-or-spaces setting. LuaLS's `Lua.format.defaultConfig` and `.editorconfig` style options have no counterpart. To use another formatter, turn it off with [`format.enable`](/reference/configuration#format-enable).
 
 ## Move your settings to `.wowluarc.json` {#settings}
 
@@ -40,6 +40,8 @@ Rewrite the settings you need by hand. The common ones map like this:
 | `diagnostics.severity` | [`diagnostics.severity`](/reference/configuration#diagnostics-severity), with lowercase values: `"error"`, `"warning"`, `"information"` (or `"info"`), `"hint"`. Capitalized values and the `!` forms are rejected. |
 | `diagnostics.neededFileStatus` | No equivalent: a check is either on or off. Turn on a check that's off by default with [`diagnostics.enable`](/reference/configuration#diagnostics-enable). |
 | `diagnostics.enable` | No equivalent. `diagnostics.enable` here is a list of codes to turn on, not an on/off switch. |
+| `format.enable` | [`format.enable`](/reference/configuration#format-enable) |
+| `hint.arrayIndex`, `hint.semicolon` | [`hint.arrayIndexes`](/reference/configuration#hint-arrayindexes) and [`hint.semicolons`](/reference/configuration#hint-semicolons), both off by default |
 | `workspace.library` | [`library`](/reference/configuration#library): scanned for types, with no diagnostics reported in it. Leave out entries for WoW API annotations, such as Ketho's: the stubs are built in. |
 | `workspace.ignoreDir` | [`ignore`](/reference/configuration#ignore) |
 | `runtime.version` | No equivalent: see [WoW's Lua](#wows-lua). |
@@ -78,7 +80,7 @@ becomes this `.wowluarc.json`:
 }
 ```
 
-`MyAddonDB` is a `SavedVariables` global from the addon's `.toc`, so it's already allowed. `param-type-mismatch` is written as wowlua-ls's `type-mismatch`. `runtime.version` and `lowercase-global` have no counterpart and are dropped. See the [Configuration guide](/guide/configuration) for every other setting.
+`MyAddonDB` is a `SavedVariables` global from the addon's `.toc`, so it's already allowed. `param-type-mismatch` is written as wowlua-ls's `type-mismatch`. `runtime.version` has no counterpart and is dropped, as is `lowercase-global`, which would be [`create-global`](/reference/diagnostics) and report every global. See the [Configuration guide](/guide/configuration) for every other setting.
 
 ## WoW's Lua, not a version you choose {#wows-lua}
 
@@ -91,7 +93,7 @@ There's no `runtime.version` to set: every file is checked as WoW's Lua 5.1, aga
 
 ### What carries over
 
-wowlua-ls supports `@param`, `@return`, `@class`, `@field`, `@type`, `@alias` (with `---|` member lines; a `---|>` line is a member like the others), `@enum`, `@generic`, `@overload`, `@cast` (including `+` and `-` forms such as `---@cast x -?`), `@as`, `@deprecated`, `@nodiscard`, `@see`, `@private`, `@protected`, `@meta` and `@diagnostic`. String literal types can use either quote style. On `@type`, `@alias`, `@cast` and `@class` lines, the rest of the line after a complete type is a comment; right after a `@class` name with no parents, start it with `--` or `#` (see [Documentation comments](/guide/basic-annotations#documentation-comments)). The [annotation reference](/reference/annotations) lists everything wowlua-ls supports, including its WoW-specific annotations.
+wowlua-ls supports `@param`, `@return`, `@class`, `@field`, `@type`, `@alias` (with `---|` member lines; a `---|>` line is a member like the others), `@enum`, `@generic`, `@overload`, `@cast` (including `+` and `-` forms such as `---@cast x -?`), `@as`, `@deprecated`, `@nodiscard`, `@see`, `@private`, `@protected`, `@package`, `@operator`, `@vararg`, `@meta` and `@diagnostic`. String literal types can use either quote style. On `@type`, `@alias`, `@cast` and `@class` lines, the rest of the line after a complete type is a comment; right after a `@class` name with no parents, start it with `--` or `#` (see [Documentation comments](/guide/basic-annotations#documentation-comments)). The [annotation reference](/reference/annotations) lists everything wowlua-ls supports, including its WoW-specific annotations.
 
 ### Accepted, with no effect
 
@@ -99,10 +101,8 @@ These LuaLS annotations don't produce a diagnostic, but wowlua-ls doesn't act on
 
 | Annotation | What to do instead |
 |---|---|
-| `@operator` | Give the class's metatable the metamethod (`__add`, `__sub`, `__concat`, …). wowlua-ls types an operator's result from the metamethod's `@return`. |
-| `@vararg T` | Write `@param ... T`. `@vararg` leaves `...` untyped, so the arguments passed there aren't checked. |
 | `@class (exact)` and `@class (partial)` | Nothing: the modifier is read and ignored. |
-| `@package`, `@public`, `@async`, `@module`, `@source`, `@version`, `@nodoc` | Nothing. |
+| `@public`, `@async`, `@module`, `@source`, `@version`, `@nodoc` | Nothing. |
 
 ### `@meta` files and copies of the WoW API
 
@@ -114,8 +114,8 @@ That second rule matters if your addon keeps its own copy of the WoW API annotat
 
 Many codes have the same names as LuaLS's (`undefined-global`, `undefined-field`, `need-check-nil`, `unused-local`, …), so most `---@diagnostic` comments keep working. The [diagnostics reference](/reference/diagnostics) lists every code. Where the two differ:
 
-- **Aliases only in comments.** In `---@diagnostic` comments, LuaLS's `param-type-mismatch`, `return-type-mismatch` and `invisible` stand for `type-mismatch`, `return-mismatch`, and `access-private` with `access-protected`. `.wowluarc.json` doesn't take these aliases: use wowlua-ls's codes there.
-- **LuaLS-only codes.** Codes with no wowlua-ls counterpart, such as `lowercase-global`, `cast-local-type`, `spell-check` and `codestyle-check`, are accepted in `---@diagnostic` comments but suppress nothing. In `.wowluarc.json`, a code wowlua-ls doesn't have does nothing, and is reported as a warning on the file.
-- **Globals.** `create-global` reports every global your code creates, whatever its case; nothing corresponds to `lowercase-global`. Declare the variable `local`, or list a global your addon means to export in `globals.write`.
+- **Aliases only in comments.** In `---@diagnostic` comments, LuaLS's `param-type-mismatch`, `return-type-mismatch` and `invisible` stand for `type-mismatch`, `return-mismatch`, and `access-private` with `access-protected` and `access-package`. [The full list](/guide/diagnostics#luals-compatibility-aliases) has a few more. `.wowluarc.json` doesn't take these aliases: use wowlua-ls's codes there.
+- **LuaLS-only codes.** Codes with no wowlua-ls counterpart, such as `await-in-sync`, `name-style-check`, `spell-check` and `codestyle-check`, are accepted in `---@diagnostic` comments but suppress nothing. In `.wowluarc.json`, a code wowlua-ls doesn't have does nothing, and is reported as a warning on the file.
+- **Globals.** `create-global` reports every global your code creates, whatever its case; `lowercase-global` in a `---@diagnostic` comment stands for it. Declare the variable `local`, or list a global your addon means to export in `globals.write`.
 - **Defaults.** Several checks are off by default, including `need-check-nil`, which LuaLS runs on open files. [Diagnostics disabled by default](/guide/configuration#diagnostics-disabled-by-default) lists them; turn them on with `diagnostics.enable`.
 - **New warnings.** wowlua-ls knows the WoW API, the frames your XML declares and the flavors your `.toc` files target, so expect warnings LuaLS never gave: a field a frame type doesn't have, an API missing from a flavor you target ([`wrong-flavor-api`](/guide/flavor-filtering)), a comparison on a [secret value](/guide/secrets). [`wowlua_ls check`](/guide/cli) lists every diagnostic in the addon at once.

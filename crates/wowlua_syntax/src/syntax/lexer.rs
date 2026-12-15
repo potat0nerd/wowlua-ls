@@ -6,6 +6,12 @@ pub enum LexError {
     InvalidNumber,
     UnterminatedString,
     UnterminatedComment,
+    /// A `\ddd` escape above 255.
+    EscapeTooLarge,
+    /// `[[` inside a `[[…]]` string or comment, which Lua 5.1 refuses.
+    NestedLongBracket,
+    /// A non-ASCII name or space: outside strings and comments Lua takes ASCII.
+    NonAscii,
 }
 
 /// A token produced by the lexer.
@@ -102,7 +108,7 @@ impl<'a> Lexer<'a> {
                 if self.peek_byte() == Some(b'\n') { self.pos += 1; }
                 Token::new(SK::Newline, start, self.pos)
             }
-            b' ' | b'\t' => self.scan_whitespace(start),
+            b' ' | b'\t' | 0x0B | 0x0C => self.scan_whitespace(start),
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => self.scan_identifier(start),
             _ => {
                 // Non-ASCII: could be a UTF-8 identifier start or whitespace
@@ -187,6 +193,7 @@ impl<'a> Lexer<'a> {
             return None;
         }
 
+        let mut nested = false;
         // Scan until matching closing bracket
         while self.pos < self.len() {
             if self.byte(self.pos) == b']' {
@@ -198,10 +205,15 @@ impl<'a> Lexer<'a> {
                 }
                 if closing_level == level && self.pos < self.len() && self.byte(self.pos) == b']' {
                     self.pos += 1;
-                    return Some(Token::new(SK::String, start, self.pos));
+                    return Some(if nested {
+                        Token::with_error(SK::String, start, self.pos, LexError::NestedLongBracket)
+                    } else {
+                        Token::new(SK::String, start, self.pos)
+                    });
                 }
                 // Not matching — continue scanning
             } else {
+                nested |= level == 0 && self.source[self.pos as usize..].starts_with(b"[[");
                 self.pos += 1;
             }
         }
@@ -222,11 +234,10 @@ impl<'a> Lexer<'a> {
             let bracket_start = self.pos;
             self.pos += 1; // consume `[`
             if let Some(tok) = self.scan_long_bracket_string(bracket_start) {
-                let is_unterminated = tok.error.is_some();
-                return if is_unterminated {
-                    Token::with_error(SK::Comment, start, tok.end, LexError::UnterminatedComment)
-                } else {
-                    Token::new(SK::Comment, start, tok.end)
+                return match tok.error {
+                    Some(LexError::UnterminatedString) => Token::with_error(SK::Comment, start, tok.end, LexError::UnterminatedComment),
+                    Some(error) => Token::with_error(SK::Comment, start, tok.end, error),
+                    None => Token::new(SK::Comment, start, tok.end),
                 };
             }
             // Not a valid long bracket — fall through to single-line comment
@@ -250,72 +261,28 @@ impl<'a> Lexer<'a> {
     ///   In this case, the digit-scanning loop below consumes the fractional digits,
     ///   and the decimal-point check at line ~270 is a no-op because `self.pos` is
     ///   already past the `.`.
+    ///
+    /// Takes the characters Lua's own `read_numeral` does, then checks them: digits
+    /// and dots, an exponent's sign, then letters, digits and `_`. So `1..x` is one
+    /// malformed number (write `1 ..x`), and `5.`, `5.e3` and `0x1P4` are numbers.
     fn scan_number(&mut self, start: u32) -> Token {
-        let mut valid = true;
-
-        // Check for hex prefix: 0x
-        if start < self.pos
-            && self.source.get(start as usize) == Some(&b'0')
-            && self.peek_byte() == Some(b'x')
-        {
-            self.pos += 1; // consume 'x'
-            while self.pos < self.len() && self.byte(self.pos).is_ascii_hexdigit() {
-                self.pos += 1;
-            }
-            // Check for trailing invalid chars
-            while self.pos < self.len() && (self.byte(self.pos).is_ascii_alphanumeric() || self.byte(self.pos) == b'.') {
-                valid = false;
-                self.pos += 1;
-            }
-            return if valid {
-                Token::new(SK::Number, start, self.pos)
-            } else {
-                Token::with_error(SK::Number, start, self.pos, LexError::InvalidNumber)
-            };
-        }
-
-        // Decimal / integer: digits, optional dot, optional exponent
-        while self.pos < self.len() && self.byte(self.pos).is_ascii_digit() {
+        self.pos = start;
+        self.advance_while(|b| b.is_ascii_digit() || b == b'.');
+        if matches!(self.peek_byte(), Some(b'e' | b'E')) {
             self.pos += 1;
+            if matches!(self.peek_byte(), Some(b'+' | b'-')) { self.pos += 1; }
         }
-
-        // Decimal point
-        if self.pos < self.len() && self.byte(self.pos) == b'.' {
-            // Only consume if followed by a digit (not `..` operator)
-            if self.pos + 1 < self.len() && self.source[(self.pos + 1) as usize].is_ascii_digit() {
-                self.pos += 1; // consume '.'
-                while self.pos < self.len() && self.byte(self.pos).is_ascii_digit() {
-                    self.pos += 1;
-                }
-            } else if self.source.get(start as usize) == Some(&b'.') {
-                // Started with `.` (e.g., `.5`), already consumed digits above
-            }
-        }
-
-        // Exponent
-        if self.pos < self.len() && (self.byte(self.pos) == b'e' || self.byte(self.pos) == b'E') {
-            self.pos += 1;
-            if self.pos < self.len() && (self.byte(self.pos) == b'+' || self.byte(self.pos) == b'-') {
-                self.pos += 1;
-            }
-            if self.pos >= self.len() || !self.byte(self.pos).is_ascii_digit() {
-                valid = false;
-            }
-            while self.pos < self.len() && self.byte(self.pos).is_ascii_digit() {
-                self.pos += 1;
-            }
-        }
-
-        // Trailing alphanumeric chars are invalid (e.g., `123abc`)
-        while self.pos < self.len() && (self.byte(self.pos).is_ascii_alphanumeric() || self.byte(self.pos) == b'.') {
-            valid = false;
-            self.pos += 1;
-        }
-
-        if valid {
+        self.advance_while(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if is_number(&self.source[start as usize..self.pos as usize]) {
             Token::new(SK::Number, start, self.pos)
         } else {
             Token::with_error(SK::Number, start, self.pos, LexError::InvalidNumber)
+        }
+    }
+
+    fn advance_while(&mut self, take: impl Fn(u8) -> bool) {
+        while self.peek_byte().is_some_and(&take) {
+            self.pos += 1;
         }
     }
 
@@ -323,11 +290,21 @@ impl<'a> Lexer<'a> {
 
     fn scan_string(&mut self, start: u32, quote: u8) -> Token {
         let mut escaped = false;
+        let mut too_large = false;
         while self.pos < self.len() {
             let b = self.byte(self.pos);
             if escaped {
                 escaped = false;
                 self.pos += 1;
+                if b.is_ascii_digit() {
+                    let mut value = u32::from(b - b'0');
+                    for _ in 0..2 {
+                        let Some(digit) = self.peek_byte().filter(u8::is_ascii_digit) else { break };
+                        value = value * 10 + u32::from(digit - b'0');
+                        self.pos += 1;
+                    }
+                    too_large |= value > 255;
+                }
                 continue;
             }
             if b == b'\\' {
@@ -337,7 +314,11 @@ impl<'a> Lexer<'a> {
             }
             if b == quote {
                 self.pos += 1;
-                return Token::new(SK::String, start, self.pos);
+                return if too_large {
+                    Token::with_error(SK::String, start, self.pos, LexError::EscapeTooLarge)
+                } else {
+                    Token::new(SK::String, start, self.pos)
+                };
             }
             if b == b'\n' || b == b'\r' {
                 return Token::with_error(SK::String, start, self.pos, LexError::UnterminatedString);
@@ -352,7 +333,7 @@ impl<'a> Lexer<'a> {
     fn scan_whitespace(&mut self, start: u32) -> Token {
         while self.pos < self.len() {
             match self.byte(self.pos) {
-                b' ' | b'\t' => self.pos += 1,
+                b' ' | b'\t' | 0x0B | 0x0C => self.pos += 1,
                 _ => break,
             }
         }
@@ -451,15 +432,38 @@ impl<'a> Lexer<'a> {
                     break;
                 }
             }
-            Token::new(SK::Name, start, self.pos)
+            Token::with_error(SK::Name, start, self.pos, LexError::NonAscii)
         } else if ch.is_whitespace() {
             self.pos = start + ch.len_utf8() as u32;
-            Token::new(SK::Whitespace, start, self.pos)
+            Token::with_error(SK::Whitespace, start, self.pos, LexError::NonAscii)
         } else {
             self.pos = start + ch.len_utf8() as u32;
             Token::new(SK::Invalid, start, self.pos)
         }
     }
+}
+
+/// Whether Lua converts `text`, the characters of a number token, to a number:
+/// `12`, `.5`, `5.`, `1e-3`, `0x1F`, or `0x1P4` (C's `strtod` reads those).
+fn is_number(text: &[u8]) -> bool {
+    let digits = |text: &[u8]| !text.is_empty() && text.iter().all(u8::is_ascii_digit);
+    if let [b'0', b'x' | b'X', hex @ ..] = text {
+        let end = hex.iter().position(|b| !b.is_ascii_hexdigit()).unwrap_or(hex.len());
+        return end > 0 && match &hex[end..] {
+            [] => true,
+            [b'p' | b'P', exponent @ ..] => digits(exponent),
+            _ => false,
+        };
+    }
+    let (mantissa, exponent) = match text.iter().position(|b| matches!(b, b'e' | b'E')) {
+        Some(e) => (&text[..e], Some(&text[e + 1..])),
+        None => (text, None),
+    };
+    let dots = mantissa.iter().filter(|b| **b == b'.').count();
+    dots <= 1
+        && mantissa.len() > dots
+        && mantissa.iter().all(|b| b.is_ascii_digit() || *b == b'.')
+        && exponent.is_none_or(|e| digits(e.strip_prefix(b"+").or_else(|| e.strip_prefix(b"-")).unwrap_or(e)))
 }
 
 /// Exhaust all tokens from `text`. Used by fuzz targets to exercise the lexer

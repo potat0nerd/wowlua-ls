@@ -21,7 +21,7 @@ pub(super) enum AnnotationContext {
 /// annotation body (e.g. the text after `@field`). Returns the remainder trimmed
 /// past the visibility keyword, or the original slice unchanged.
 fn strip_optional_visibility(s: &str) -> &str {
-    for prefix in ["private", "protected", "public"] {
+    for prefix in ["private", "protected", "package", "public"] {
         if let Some(rest) = s.strip_prefix(prefix)
             && rest.starts_with(char::is_whitespace)
         {
@@ -204,6 +204,10 @@ impl AnalysisResult {
                 }
         }
 
+        if snippets.enabled() && let Some(items) = super::snippets::postfix_completions(tree, offset, source) {
+            return Some(items);
+        }
+
         // Suppress function-call snippets when a '(' already follows the cursor.
         // This handles swapping one function name for another in an existing call —
         // inserting parens+params would duplicate the existing ones.
@@ -246,9 +250,37 @@ impl AnalysisResult {
 
         if is_member_access {
             self.complete_member_access(tree, source, member_offset, &member_prefix_lower, call_snippets.enabled())
+                .or_else(|| Self::complete_member_words(tree, member_offset, offset, &member_prefix_lower))
         } else {
-            self.complete_scope(tree, source, offset, call_snippets.enabled())
+            self.complete_scope(tree, source, offset, snippets, call_snippets.enabled())
         }
+    }
+
+    /// The member names the file uses anywhere, for a receiver of unknown type
+    /// (`ctx.` with an untyped `ctx`): plain words, as nothing says they exist on it.
+    fn complete_member_words(tree: &SyntaxTree, member_offset: u32, offset: u32, prefix_lower: &str) -> Option<Vec<lsp_types::CompletionItem>> {
+        let separator = SyntaxNode::new_root(tree).token_at_offset(TextSize::from(member_offset - 1)).right_biased()?;
+        // Not in a comment, after `..`, or in a number.
+        if !matches!(separator.kind(), SyntaxKind::Dot | SyntaxKind::Colon) {
+            return None;
+        }
+        let mut words = std::collections::BTreeSet::new();
+        for pair in tree.all_tokens().windows(2) {
+            let [separator, name] = pair else { continue };
+            // The word being typed is no suggestion.
+            if matches!(separator.kind, SyntaxKind::Dot | SyntaxKind::Colon) && name.kind == SyntaxKind::Name && name.start != member_offset {
+                let word = &tree.source()[name.start as usize..name.end as usize];
+                if word.to_ascii_lowercase().starts_with(prefix_lower) {
+                    words.insert(word);
+                }
+            }
+        }
+        (!words.is_empty()).then(|| words.into_iter().map(|word| lsp_types::CompletionItem {
+            label: word.to_string(),
+            kind: Some(lsp_types::CompletionItemKind::TEXT),
+            data: Some(serde_json::json!({ (DATA_REPLACE_START): member_offset, (DATA_REPLACE_END): offset })),
+            ..lsp_types::CompletionItem::default()
+        }).collect())
     }
 
     /// Whether the cursor at `offset` sits in a string-literal token, mirroring
@@ -454,7 +486,7 @@ impl AnalysisResult {
                 // Filter out inaccessible private/protected fields, judged against
                 // the member table the field came from.
                 let vis = field_info.visibility;
-                let accessible = self.visible_from(vis, owning_idx, &[enclosing_class, receiver_own_class])
+                let accessible = self.visible_from(name, vis, owning_idx, &[enclosing_class, receiver_own_class])
                     || (vis == crate::annotations::Visibility::Protected
                         && receiver_defclass.is_some_and(|dc| self.is_subclass_of(dc, owning_idx)));
                 if !accessible { return None; }
@@ -639,7 +671,7 @@ impl AnalysisResult {
     }
 
     /// Scope/global completion: walk the scope chain, external globals, and Lua keywords.
-    fn complete_scope(&self, tree: &SyntaxTree, source: &str, offset: u32, call_snippets: bool) -> Option<Vec<lsp_types::CompletionItem>> {
+    fn complete_scope(&self, tree: &SyntaxTree, source: &str, offset: u32, snippets: Snippets, call_snippets: bool) -> Option<Vec<lsp_types::CompletionItem>> {
         use lsp_types::{CompletionItem, CompletionItemKind};
 
         // Block ranges are end-exclusive, so use offset-1 to stay inside the enclosing block.
@@ -649,7 +681,9 @@ impl AnalysisResult {
         if let Some(tok) = SyntaxNode::new_root(tree).token_at_offset(scope_lookup).left_biased()
             && tok.kind().is_keyword()
         {
-            return None;
+            let start = u32::from(tok.text_range().start()) as usize;
+            let statements = if snippets.enabled() { super::snippets::keyword_snippets(tree, start, offset, source) } else { Vec::new() };
+            return (!statements.is_empty()).then_some(statements);
         }
 
         // --- Table constructor field completion ---
@@ -856,6 +890,9 @@ impl AnalysisResult {
                         ..CompletionItem::default()
                     });
                 }
+            }
+            if snippets.enabled() {
+                items.extend(super::snippets::keyword_snippets(tree, prefix_start, offset, source));
             }
         }
 
@@ -1657,6 +1694,8 @@ impl AnalysisResult {
             ("noreturn",       "Calls never return (the function always errors)", F,     None),
             ("private",        "Mark as private visibility",              F|C|S,     None),
             ("protected",      "Mark as protected visibility",            F|C|S,     None),
+            ("package",        "Mark as visible in this file only",      F|C|S,     None),
+            ("operator",       "Declare the result of an operator",          C,       Some("operator ${1|add,sub,mul,div,mod,pow,concat,unm,len,call|}(${2:type}): ${3:type}")),
             ("accessor",       "Define accessor with visibility",           C,       None),
             ("meta",           "Mark file as meta (declaration-only)",         S,   None),
             ("diagnostic",     "Control diagnostic suppression",          F|C|S,     Some("diagnostic ${1|enable,disable|}:${2:code}")),
@@ -1751,7 +1790,7 @@ impl AnalysisResult {
                             | "secret-args" | "secret-aspect" | "secret-guard" | "secret-unless" => {
                                 has_function_tag = true;
                             }
-                            "class" | "enum" | "field" | "accessor" | "correlated" => {
+                            "class" | "enum" | "field" | "accessor" | "correlated" | "operator" => {
                                 has_class_tag = true;
                             }
                             _ => {} // ambiguous tags (deprecated, private, etc.) don't determine context

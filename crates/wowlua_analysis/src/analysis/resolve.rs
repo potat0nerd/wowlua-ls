@@ -6217,6 +6217,8 @@ impl<'a> Analysis<'a> {
         let lhs_table = match &lhs_type { ValueType::Table(Some(idx)) => Some(*idx), _ => None };
         let rhs_table = match &rhs_type { ValueType::Table(Some(idx)) => Some(*idx), _ => None };
         let has_table_operand = lhs_table.is_some() || rhs_table.is_some();
+        // What a metamethod takes beside the table it's found on.
+        let other = if lhs_table.is_some() { rhs_type.clone() } else { lhs_type.clone() };
 
         // Try standard resolution (takes ownership — no clone needed on the hot path)
         if !has_table_operand {
@@ -6242,7 +6244,13 @@ impl<'a> Analysis<'a> {
         };
         // Check lhs metatable first, then rhs (Lua semantics)
         let table_idx = lhs_table.or(rhs_table)?;
-        self.resolve_metamethod_return(table_idx, metamethod)
+        self.resolve_metamethod_return(table_idx, metamethod, Some(&other))
+    }
+
+    /// Whether `value` is an instance of the class `expected` names, or of a subclass.
+    fn same_class_value(&self, value: &ValueType, expected: &ValueType) -> bool {
+        matches!((value, expected), (ValueType::Table(Some(value)), ValueType::Table(Some(expected)))
+            if self.ir.is_subclass_of(*value, *expected))
     }
 
     /// Resolve a unary metamethod (__unm or __len) on a table operand.
@@ -6256,12 +6264,12 @@ impl<'a> Analysis<'a> {
             ValueType::Table(Some(idx)) => *idx,
             _ => return None,
         };
-        self.resolve_metamethod_return(table_idx, metamethod)
+        self.resolve_metamethod_return(table_idx, metamethod, None)
     }
 
     /// Look up a metamethod on a table's metatable (or the table itself for @class
     /// tables that define metamethods directly) and resolve its return type.
-    fn resolve_metamethod_return(&self, table_idx: TableIndex, metamethod: &str) -> Option<ValueType> {
+    fn resolve_metamethod_return(&self, table_idx: TableIndex, metamethod: &str, other: Option<&ValueType>) -> Option<ValueType> {
         // Check: 1) the metatable set via setmetatable, 2) the table itself (for @class)
         let candidates = [
             self.table(table_idx).metatable,
@@ -6273,6 +6281,19 @@ impl<'a> Analysis<'a> {
                     && let ValueType::Function(Some(func_idx)) = ann {
                         return self.func(*func_idx).return_annotations.first().cloned();
                     }
+                // `@operator` lines for several types of the other operand.
+                if let Some(ValueType::Union(forms)) = &fi.annotation {
+                    return forms.iter().find_map(|form| {
+                        let ValueType::Function(Some(func_idx)) = form else { return None };
+                        let func = self.func(*func_idx);
+                        let takes = func.args.get(1).and_then(|&arg| self.sym(arg).versions.first()?.resolved_type.as_ref());
+                        let accepts = match (takes, other) {
+                            (Some(takes), Some(other)) => other.is_assignable_to(takes) || self.same_class_value(other, takes),
+                            _ => true,
+                        };
+                        if accepts { func.return_annotations.first().cloned() } else { None }
+                    });
+                }
                 if let Expr::FunctionDef(func_idx) = self.expr(fi.expr) {
                     return self.func(*func_idx).return_annotations.first().cloned();
                 }

@@ -205,6 +205,8 @@ fn run_annotation_tests_against(config: &TestConfig, globals: Globals) {
             for_variable_types: project_configs.hint_for_variable_types_for(&file_path),
             parameter_types: project_configs.hint_parameter_types_for(&file_path),
             chained_return_types: project_configs.hint_chained_return_types_for(&file_path),
+            array_indexes: project_configs.hint_array_indexes_for(&file_path),
+            semicolons: project_configs.hint_semicolons_for(&file_path),
         };
         result.inlay_hints(&tree, (0, contents.len() as u32), hint_config)
     } else {
@@ -1683,6 +1685,58 @@ fn redundant_condition() {
         with_stubs: false,
         scan_dir: None,
     });
+}
+
+#[test]
+fn non_boolean_condition() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/non-boolean-condition/test.lua",
+        with_stubs: false,
+        scan_dir: None,
+    });
+}
+
+/// The reported operand and the advice, which the annotation format can't assert.
+#[test]
+fn non_boolean_condition_ranges_and_advice() {
+    let reports = |params: &str, condition: &str| {
+        let src = format!("{params}\nlocal function f(x, y)\n    if {condition} then print(x, y) end\nend\nf()\n");
+        let (tree, result) = analyze_source(&src);
+        wowlua_ls::diagnostics::run_all(&result, &tree).into_iter()
+            .filter(|d| d.code == "non-boolean-condition")
+            .map(|d| (src[d.start..d.end].to_string(), d.message.split_once("; ").unwrap().1.to_string()))
+            .collect::<Vec<_>>()
+    };
+    let one = |text: &str, advice: &str| vec![(text.to_string(), advice.to_string())];
+
+    let string = "---@param x string?\n---@param y boolean";
+    assert_eq!(reports(string, "x"), one("x", "use `x ~= nil`"));
+    assert_eq!(reports(string, "not x"), one("x", "use `x == nil`"));
+    assert_eq!(reports(string, "not not x"), one("x", "use `x ~= nil`"));
+    assert_eq!(reports(string, "( not ( x ) )"), one("x", "use `x == nil`"));
+    assert_eq!(reports(string, "x and y"), one("x", "use `x ~= nil`"));
+    assert_eq!(reports(string, "y or --[[c]] x"), one("x", "use `x ~= nil`"));
+    assert_eq!(reports(string, "not (y and x)"), one("x", "use `x == nil`"));
+    assert_eq!(reports(string, "x ~= nil and y"), vec![]);
+
+    let flag = "---@param x boolean?\n---@param y string|false";
+    assert_eq!(reports(flag, "x"), one("x", "use `x == true`"));
+    assert_eq!(reports(flag, "not x"), one("x", "use `x ~= true`"));
+    assert_eq!(reports(flag, "y"), one("y", "use `y ~= false`"));
+    assert_eq!(reports(flag, "not y"), one("y", "use `y == false`"));
+
+    // A lookup can miss, whatever the table's declared value type.
+    let list = "---@param x number[]\n---@param y integer";
+    assert_eq!(reports(list, "x[y]"), one("x[y]", "use `x[y] ~= nil`"));
+    assert_eq!(reports(list, "not x[y]"), one("x[y]", "use `x[y] == nil`"));
+
+    // Half-typed code has its syntax error; an undefined global is reported.
+    assert_eq!(reports(string, "y and"), vec![]);
+    assert_eq!(reports(string, "Undefined").len(), 1);
+
+    let rest = "---@param x number\n---@param y any";
+    assert_eq!(reports(rest, "x"), one("x", "it is always true"));
+    assert_eq!(reports(rest, "y"), one("y", "compare it with the value you mean, such as `nil` or `false`"));
 }
 
 #[test]
@@ -9980,4 +10034,19 @@ fn alias_redeclaration_extends_workspace_aliases_without_stubs() {
         with_stubs: false,
         scan_dir: Some("tests/alias-extend"),
     });
+}
+
+/// Annotations, diagnostics, hovers and hints wowlua_ls shares with LuaLS.
+#[test]
+fn luals_features() {
+    run_annotation_tests(&TestConfig { lua_file: "tests/luals-features/test.lua", with_stubs: true, scan_dir: None });
+    run_annotation_tests(&TestConfig { lua_file: "tests/luals-features/hints.lua", with_stubs: true, scan_dir: None });
+}
+
+/// A `@package` member is only its file's, whatever the code's class.
+#[test]
+fn package_visibility_crossfile() {
+    for lua_file in ["tests/luals-features/declares.lua", "tests/luals-features/uses.lua"] {
+        run_annotation_tests(&TestConfig { lua_file, with_stubs: true, scan_dir: Some("tests/luals-features") });
+    }
 }

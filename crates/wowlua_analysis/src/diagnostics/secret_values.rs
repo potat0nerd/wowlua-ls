@@ -350,7 +350,7 @@ fn check_truth_test(analysis: &AnalysisResult, tree: &SyntaxTree, expr: ExprId, 
 }
 
 /// The first offset at or after `offset` that isn't whitespace or a comment.
-fn skip_trivia(tree: &SyntaxTree, mut offset: u32) -> u32 {
+pub(super) fn skip_trivia(tree: &SyntaxTree, mut offset: u32) -> u32 {
     let root = SyntaxNode::new_root(tree);
     while let Some(token) = root.token_at_offset(TextSize::from(offset)).right_biased()
         && token.kind().is_trivia()

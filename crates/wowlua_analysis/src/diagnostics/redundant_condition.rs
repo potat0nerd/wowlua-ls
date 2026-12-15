@@ -93,6 +93,64 @@ impl DiagnosticPass for RedundantCondition {
                 site.end as usize,
             );
         }
+        check_comparisons(analysis, diags);
+    }
+}
+
+/// What `type()` gives for every value of `ty`, if it's always the same.
+fn value_kind(ty: &ValueType) -> Option<&'static str> {
+    match ty {
+        ValueType::Number | ValueType::NumberLiteral(_) => Some("number"),
+        ValueType::String(_) => Some("string"),
+        ValueType::Boolean(_) => Some("boolean"),
+        ValueType::Function(_) => Some("function"),
+        _ => None,
+    }
+}
+
+/// `constant-comparison`: a comparison with a fixed outcome that isn't a whole
+/// condition (`redundant-condition` has those), or that compares a new table or
+/// function, which equals nothing else.
+fn check_comparisons(analysis: &AnalysisResult, diags: &mut Vec<WowDiagnostic>) {
+    let ir = &analysis.ir;
+    let mut conditions = crate::collections::HashSet::default();
+    for site in &ir.condition_sites {
+        let mut expr = unwrap_to_inner_expr(ir, site.expr_id);
+        while let Expr::UnaryOp { op: Operator::Not, operand } = ir.expr(expr) {
+            expr = unwrap_to_inner_expr(ir, *operand);
+        }
+        conditions.insert(expr);
+    }
+    let is_new = |expr: ExprId| matches!(ir.expr(unwrap_to_inner_expr(ir, expr)), Expr::TableConstructor(_) | Expr::FunctionDef(_));
+    for site in &ir.binary_op_sites {
+        let Expr::BinaryOp { op, lhs, rhs } = *ir.expr(site.expr_id) else { continue };
+        if !op.is_comparison() { continue; }
+        let message = if matches!(op, Operator::Equals | Operator::NotEquals) && (is_new(lhs) || is_new(rhs)) {
+            format!("a new table or function equals nothing else, so this is always {}", op == Operator::NotEquals)
+        } else if conditions.contains(&site.expr_id) {
+            continue;
+        } else {
+            // Only between kinds of values: a literal or nil the inference rules
+            // out is often a deliberate safeguard.
+            let kind = |expr| effective_type(analysis, expr).and_then(|ty| value_kind(&ty));
+            let (Some(left), Some(right)) = (kind(lhs), kind(rhs)) else { continue };
+            if left == right || !matches!(op, Operator::Equals | Operator::NotEquals)
+                || has_uncertain_reassignment(ir, site.expr_id, site.expr_start, None)
+            {
+                continue;
+            }
+            format!("compares a {left} with a {right}, so this is always {}", op == Operator::NotEquals)
+        };
+        super::CONSTANT_COMPARISON.emit(diags, message, site.expr_start as usize, site.expr_end as usize);
+    }
+}
+
+/// The type of `expr` at `start` when every value of it is truthy.
+pub(super) fn always_truthy(analysis: &AnalysisResult, expr: ExprId, start: u32) -> Option<ValueType> {
+    if has_uncertain_reassignment(&analysis.ir, expr, start, None) { return None; }
+    match eval_type_truthiness(analysis, expr)? {
+        Verdict::Truthy(ty) => Some(ty),
+        _ => None,
     }
 }
 

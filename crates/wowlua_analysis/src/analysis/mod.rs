@@ -733,6 +733,18 @@ impl NarrowingState {
 
 // ── Core IR database ─────────────────────────────────────────────────────────
 
+/// A `@cast x T` comment.
+#[derive(Debug)]
+pub struct ReplacingCast {
+    pub symbol: SymbolIndex,
+    /// The variable as it was before the cast.
+    pub value: ExprId,
+    pub target: ValueType,
+    /// The range of the type.
+    pub start: u32,
+    pub end: u32,
+}
+
 #[derive(Debug)]
 pub struct Ir {
     pub framexml_enabled: bool,
@@ -850,6 +862,8 @@ pub struct Ir {
     /// cast has no effect (for `unknown-cast-variable`). Each entry is the name,
     /// its (start, end), and the scope the cast was applied in.
     pub unknown_cast_vars: Vec<(String, u32, u32, ScopeIndex)>,
+    /// `@cast x T` comments that replace a variable's type (for `cast-type-mismatch`).
+    pub replacing_casts: Vec<ReplacingCast>,
     /// Source ranges for local @class declarations (class name → (start, end) byte offsets).
     pub class_def_ranges: HashMap<String, (u32, u32)>,
     /// Maps @class annotation byte offset → TableIndex for positional disambiguation
@@ -4230,15 +4244,40 @@ impl Ir {
 
     /// Whether a field of visibility `vis` on `table_idx` is visible from inside any
     /// of the `viewers` classes: private from the class itself, protected also from
-    /// its subclasses.
-    pub fn visible_from(&self, vis: crate::annotations::Visibility, table_idx: TableIndex, viewers: &[Option<TableIndex>]) -> bool {
+    /// its subclasses. A package field is visible from all code in the file declaring it.
+    pub fn visible_from(&self, field_name: &str, vis: crate::annotations::Visibility, table_idx: TableIndex, viewers: &[Option<TableIndex>]) -> bool {
         use crate::annotations::Visibility;
         let mut viewers = viewers.iter().flatten();
         match vis {
             Visibility::Public => true,
             Visibility::Private => viewers.any(|&v| self.same_class(v, table_idx)),
             Visibility::Protected => viewers.any(|&v| self.is_subclass_of(v, table_idx)),
+            Visibility::Package => self.declares_package_field(table_idx, field_name),
         }
+    }
+
+    /// Whether the analyzed file declares the `package` field `field_name` of
+    /// `table_idx`, or of the class it inherits the field from.
+    fn declares_package_field(&self, table_idx: TableIndex, field_name: &str) -> bool {
+        let mut visited = HashSet::default();
+        let mut pending = vec![table_idx];
+        while let Some(table) = pending.pop() {
+            if !visited.insert(table) { continue; }
+            let located_here = |idx: &TableIndex| {
+                let location = self.ext.field_locations.get(idx).and_then(|fields| fields.get(field_name));
+                location.is_some_and(|location| self.file_path.as_ref() == Some(&location.path))
+            };
+            let class = self.table(table).class_name.as_ref().and_then(|name| self.ext.classes.get(name));
+            if located_here(&table) || class.is_some_and(located_here) { return true; }
+            let declared = self.local_tables().any(|(local, info)| {
+                info.fields.get(field_name).is_some_and(|field| {
+                    field.visibility == crate::annotations::Visibility::Package && field.def_range.is_some()
+                }) && self.same_class(local, table)
+            });
+            if declared { return true; }
+            pending.extend(&self.table(table).parent_classes);
+        }
+        false
     }
 
     /// Find the class table index of the nearest enclosing method.
@@ -4712,7 +4751,7 @@ impl AnalysisResult {
     #[inline] pub fn is_subclass_of(&self, child_idx: TableIndex, parent_idx: TableIndex) -> bool { self.ir.is_subclass_of(child_idx, parent_idx) }
     #[inline] pub fn find_enclosing_class(&self, node: &SyntaxNode<'_>) -> Option<TableIndex> { self.ir.find_enclosing_class(node) }
     #[inline] pub fn variable_own_class(&self, sym: SymbolIndex, name: &str) -> Option<TableIndex> { self.ir.variable_own_class(sym, name) }
-    #[inline] pub fn visible_from(&self, vis: crate::annotations::Visibility, table_idx: TableIndex, viewers: &[Option<TableIndex>]) -> bool { self.ir.visible_from(vis, table_idx, viewers) }
+    #[inline] pub fn visible_from(&self, field_name: &str, vis: crate::annotations::Visibility, table_idx: TableIndex, viewers: &[Option<TableIndex>]) -> bool { self.ir.visible_from(field_name, vis, table_idx, viewers) }
     #[inline] pub fn function_name(&self, func_idx: FunctionIndex) -> Option<String> { self.ir.function_name(func_idx) }
     #[inline] pub fn resolved_expr_cache_get(&self, id: ExprId) -> Option<&ValueType> { self.resolved_expr_cache.get(id.val()).and_then(|v| v.as_ref()) }
 
@@ -4761,7 +4800,7 @@ impl AnalysisResult {
         self.resolve_annotation_type_simple(&parsed)
     }
 
-    fn resolve_annotation_type_simple(&self, at: &crate::annotations::AnnotationType) -> Option<ValueType> {
+    pub(crate) fn resolve_annotation_type_simple(&self, at: &crate::annotations::AnnotationType) -> Option<ValueType> {
         self.ir.resolve_annotation_type_for_check(at, &[])
     }
 
@@ -5319,6 +5358,7 @@ impl<'a> Analysis<'a> {
                 access_sites: Vec::new(),
                 numeric_for_bound_sites: Vec::new(),
                 unknown_cast_vars: Vec::new(),
+                replacing_casts: Vec::new(),
                 class_def_ranges: HashMap::default(),
                 class_table_by_offset: HashMap::default(),
                 class_def_symbols: HashMap::default(),

@@ -263,7 +263,7 @@ wowlua-ls ships with 80+ diagnostics organized across several categories:
 - **Globals and fields**: undefined-global, undefined-field, inject-field, create-global, missing-fields
 - **Annotation correctness**: undefined-doc-class, undefined-doc-name, malformed-annotation, circle-doc-class, and more
 - **Code quality**: unused-local, unused-function, shadowed-local, unreachable-code, deprecated, empty-block, trailing-space
-- **WoW-specific**: wrong-flavor-api, secret-comparison, secret-arithmetic, secret-table-key, secret-access, access-private, access-protected
+- **WoW-specific**: wrong-flavor-api, secret-comparison, secret-arithmetic, secret-table-key, secret-access, access-private, access-protected, access-package
 
 Each diagnostic is individually configurable: silence it per-line or per-file with `@diagnostic`, or enable, disable, or change its severity project-wide in `.wowluarc.json`. Several stricter checks are off by default and opt-in.
 
@@ -332,8 +332,8 @@ What you gain:
 | Custom type guards | No | Inferred from `return <condition>` bodies, or `@type-narrows` |
 | Diagnostic plugins | No | Custom Lua scripts for project conventions |
 | CLI linting for CI | `--check` writes a report file | `wowlua_ls check` prints diagnostics, exits `1` on findings |
-| Callable tables | Annotate with `@overload` / `@operator call` | Inferred from `setmetatable` + `__call` |
-| Operator metamethods | Annotate with `@operator` | Inferred from `__add`, `__sub`, etc. |
+| Callable tables | Annotate with `@overload` / `@operator call` | Inferred from `setmetatable` + `__call`, or the same annotations |
+| Operator metamethods | Annotate with `@operator` | Inferred from `__add`, `__sub`, etc., or `@operator` |
 | Correlated nil fields | No | `@correlated` annotation |
 | Correlated local inference | No | Automatic from branch patterns |
 | Lateinit fields (`T!`) | No | Non-nil assertion with nil assignment |
@@ -341,7 +341,7 @@ What you gain:
 | Opaque type aliases | No | `@alias (opaque) ID number` |
 | Case-insensitive string enums | No | `@alias (case-insensitive)`; the game's anchor points, draw layers, etc. accept any casing |
 | Backward param inference | No | Infers types from function body usage |
-| Inlay hints (6 categories) | Partial | Param names, variable/return/param types, for-loop vars, chained returns |
+| Inlay hints (8 categories) | Partial | Param names, variable/return/param types, for-loop vars, chained returns, array indexes, semicolons |
 | Code lens | Partial | Usages, implementations, overrides |
 
 ## Philosophy

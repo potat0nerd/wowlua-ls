@@ -4488,6 +4488,12 @@ impl<'a> Analysis<'a> {
             let Some(cast_vt) = self.resolve_declared_annotation_gen(&ann_type, &[]) else { continue };
             match mode {
                 CastMode::Replace => {
+                    let prev_ver = self.ir.version_for_scope(sym_idx, scope_idx);
+                    let value = self.ir.push_expr(Expr::SymbolRef(sym_idx, prev_ver));
+                    let start = line_start + (type_str.as_ptr() as usize - line.as_ptr() as usize) as u32;
+                    self.ir.replacing_casts.push(super::ReplacingCast {
+                        symbol: sym_idx, value, target: cast_vt.clone(), start, end: start + type_str.len() as u32,
+                    });
                     self.push_type_narrowed_version(sym_idx, cast_vt, scope_idx);
                 }
                 CastMode::Add => {

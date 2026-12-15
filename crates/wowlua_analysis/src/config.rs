@@ -141,6 +141,10 @@ pub struct ProjectConfig {
     pub hint_for_variable_types: Option<bool>,
     pub hint_parameter_types: Option<bool>,
     pub hint_chained_return_types: Option<bool>,
+    pub hint_array_indexes: Option<bool>,
+    pub hint_semicolons: Option<bool>,
+    /// Whether the server formats this directory's files. Default: true.
+    pub format_enable: Option<bool>,
     pub code_lens_enable: Option<bool>,
     pub code_lens_references: Option<bool>,
     pub code_lens_implementations: Option<bool>,
@@ -204,6 +208,9 @@ fn matches_path_patterns(patterns: &[String], path: &Path) -> bool {
     let path_str = raw.replace('\\', "/");
     let path_str: &str = &path_str;
     for pattern in patterns {
+        // And the other way round: an entry typed with them (`C:\WoW\Libs`), or
+        // resolved from a relative one (`../shared`) on Windows.
+        let pattern = &pattern.replace('\\', "/");
         if is_glob_pattern(pattern) {
             if path_glob_match(pattern, path_str) {
                 return true;
@@ -288,7 +295,7 @@ impl ProjectConfig {
     /// Return absolute paths from library entries (external scan directories).
     pub fn absolute_library_dirs(&self) -> Vec<PathBuf> {
         self.library_absolute.iter()
-            .map(|p| PathBuf::from(p.trim_end_matches('/')))
+            .map(|p| PathBuf::from(p.trim_end_matches(|c| c == '/' || (cfg!(windows) && c == '\\'))))
             .collect()
     }
 }
@@ -718,6 +725,19 @@ impl ProjectConfigs {
         self.deepest_bool(file_path, |c| c.hint_chained_return_types, false)
     }
 
+    pub fn hint_array_indexes_for(&self, file_path: &Path) -> bool {
+        self.deepest_bool(file_path, |c| c.hint_array_indexes, false)
+    }
+
+    pub fn hint_semicolons_for(&self, file_path: &Path) -> bool {
+        self.deepest_bool(file_path, |c| c.hint_semicolons, false)
+    }
+
+    /// Returns whether formatting is enabled for the given file (default: true).
+    pub fn format_enable_for(&self, file_path: &Path) -> bool {
+        self.deepest_bool(file_path, |c| c.format_enable, true)
+    }
+
     pub fn code_lens_config_for(&self, file_path: &Path) -> crate::types::CodeLensConfig {
         let enabled = self.deepest_bool(file_path, |c| c.code_lens_enable, true);
         crate::types::CodeLensConfig {
@@ -880,6 +900,7 @@ struct RawConfig {
     addon_root: Option<bool>,
     plugins: Option<Vec<String>>,
     editor: Option<RawEditorConfig>,
+    format: Option<RawFormatConfig>,
 }
 
 #[derive(Deserialize, Default)]
@@ -929,6 +950,14 @@ struct RawHintConfig {
     for_variable_types: Option<bool>,
     parameter_types: Option<bool>,
     chained_return_types: Option<bool>,
+    array_indexes: Option<bool>,
+    semicolons: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct RawFormatConfig {
+    enable: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
@@ -1431,7 +1460,9 @@ fn config_from_raw(dir: &Path, raw: RawConfig, spans: &report::Spans, report: &m
     let hint_function_return_types = hint.as_ref().and_then(|h| h.function_return_types);
     let hint_for_variable_types = hint.as_ref().and_then(|h| h.for_variable_types);
     let hint_parameter_types = hint.as_ref().and_then(|h| h.parameter_types);
-    let hint_chained_return_types = hint.and_then(|h| h.chained_return_types);
+    let hint_chained_return_types = hint.as_ref().and_then(|h| h.chained_return_types);
+    let hint_array_indexes = hint.as_ref().and_then(|h| h.array_indexes);
+    let hint_semicolons = hint.and_then(|h| h.semicolons);
 
     let cl = raw.code_lens;
     let code_lens_enable = cl.as_ref().and_then(|c| c.enable);
@@ -1458,7 +1489,8 @@ fn config_from_raw(dir: &Path, raw: RawConfig, spans: &report::Spans, report: &m
         implicit_protected_prefix,
         hint_enable, hint_parameter_names, hint_variable_types,
         hint_function_return_types, hint_for_variable_types, hint_parameter_types,
-        hint_chained_return_types,
+        hint_chained_return_types, hint_array_indexes, hint_semicolons,
+        format_enable: raw.format.and_then(|f| f.enable),
         code_lens_enable, code_lens_references, code_lens_implementations,
         code_lens_overrides,
         addon_root: raw.addon_root.unwrap_or(false),
@@ -1620,6 +1652,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(std::env::temp_dir().join("wowlua_ls_test_gh_ancestor"));
     }
 
+    /// An absolute path from a Unix one; on Windows it needs a drive.
+    fn absolute(path: &str) -> String {
+        if cfg!(windows) { format!("C:{path}") } else { path.to_string() }
+    }
+
     fn config_with_library(patterns: &[&str]) -> ProjectConfig {
         let (rel, abs): (Vec<String>, Vec<String>) = patterns.iter()
             .map(|s| s.to_string())
@@ -1643,6 +1680,16 @@ mod tests {
         assert!(config.matches_absolute_library(Path::new(r"C:\WoW\SharedLibs\LibFoo\LibFoo.lua")));
         assert!(config.matches_absolute_library(Path::new("c:/WoW/SharedLibs/LibFoo.lua")));
         assert!(config.matches_absolute_library(Path::new("d:/Other/x.lua")));
+        // Typed with Windows' separators.
+        let typed = ProjectConfig {
+            library_absolute: vec![r"c:\WoW\SharedLibs\".to_string()],
+            library_relative: vec![r"Core\Libs".to_string(), r"Vendor\*\Lib.lua".to_string()],
+            ..ProjectConfig::default()
+        };
+        assert!(typed.matches_absolute_library(Path::new(r"C:\WoW\SharedLibs\LibFoo\LibFoo.lua")));
+        assert!(!typed.matches_absolute_library(Path::new(r"C:\WoW\SharedLibsOld\LibFoo.lua")));
+        assert!(typed.is_library(Path::new("Core/Libs/LibStub.lua")));
+        assert!(typed.is_library(Path::new(r"Vendor\Ace\Lib.lua")));
         assert!(!config.matches_absolute_library(Path::new("C:/WoW/Other/x.lua")));
         assert!(!config.matches_absolute_library(Path::new("E:/WoW/SharedLibs/x.lua")));
     }
@@ -1673,10 +1720,10 @@ mod tests {
 
     #[test]
     fn test_library_absolute_path() {
-        let config = config_with_library(&["/usr/share/lua/libs/"]);
+        let config = config_with_library(&[&absolute("/usr/share/lua/libs/")]);
         // Absolute patterns should match via matches_absolute_library
-        assert!(config.matches_absolute_library(Path::new("/usr/share/lua/libs/foo.lua")));
-        assert!(config.matches_absolute_library(Path::new("/usr/share/lua/libs/sub/bar.lua")));
+        assert!(config.matches_absolute_library(Path::new(&absolute("/usr/share/lua/libs/foo.lua"))));
+        assert!(config.matches_absolute_library(Path::new(&absolute("/usr/share/lua/libs/sub/bar.lua"))));
         assert!(!config.matches_absolute_library(Path::new("/other/path/foo.lua")));
         // Relative is_library should NOT match absolute patterns
         assert!(!config.is_library(Path::new("libs/foo.lua")));
@@ -1684,21 +1731,21 @@ mod tests {
 
     #[test]
     fn test_library_absolute_dirs() {
-        let config = config_with_library(&["Libs/", "/usr/share/lua/libs/", "/opt/wow-libs"]);
+        let config = config_with_library(&["Libs/", &absolute("/usr/share/lua/libs/"), &absolute("/opt/wow-libs")]);
         let abs_dirs = config.absolute_library_dirs();
         assert_eq!(abs_dirs.len(), 2);
-        assert_eq!(abs_dirs[0], PathBuf::from("/usr/share/lua/libs"));
-        assert_eq!(abs_dirs[1], PathBuf::from("/opt/wow-libs"));
+        assert_eq!(abs_dirs[0], PathBuf::from(absolute("/usr/share/lua/libs")));
+        assert_eq!(abs_dirs[1], PathBuf::from(absolute("/opt/wow-libs")));
     }
 
     #[test]
     fn test_library_mixed_relative_and_absolute() {
-        let config = config_with_library(&["Libs/", "/external/libs/"]);
+        let config = config_with_library(&["Libs/", &absolute("/external/libs/")]);
         // Relative patterns still work
         assert!(config.is_library(Path::new("Libs/foo.lua")));
         assert!(!config.is_library(Path::new("src/main.lua")));
         // Absolute patterns match via matches_absolute_library
-        assert!(config.matches_absolute_library(Path::new("/external/libs/bar.lua")));
+        assert!(config.matches_absolute_library(Path::new(&absolute("/external/libs/bar.lua"))));
     }
 
     #[test]
@@ -1706,13 +1753,11 @@ mod tests {
         let mut configs = ProjectConfigs::default();
         let dir = std::env::temp_dir().join("wowlua_ls_test_abs_lib");
         let _ = std::fs::create_dir_all(&dir);
-        std::fs::write(dir.join(".wowluarc.json"), r#"{
-            "library": ["/shared/libs/"]
-        }"#).unwrap();
+        std::fs::write(dir.join(".wowluarc.json"), format!(r#"{{ "library": ["{}"] }}"#, absolute("/shared/libs/"))).unwrap();
         configs.try_load(&dir);
         // Absolute library path matches regardless of where the file is
-        assert!(configs.is_library(Path::new("/shared/libs/foo.lua")));
-        assert!(configs.is_library(Path::new("/shared/libs/sub/bar.lua")));
+        assert!(configs.is_library(Path::new(&absolute("/shared/libs/foo.lua"))));
+        assert!(configs.is_library(Path::new(&absolute("/shared/libs/sub/bar.lua"))));
         assert!(!configs.is_library(Path::new("/other/path.lua")));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1793,13 +1838,11 @@ mod tests {
         let mut configs = ProjectConfigs::default();
         let dir = std::env::temp_dir().join("wowlua_ls_test_ext_lib");
         let _ = std::fs::create_dir_all(&dir);
-        std::fs::write(dir.join(".wowluarc.json"), r#"{
-            "library": ["Libs/", "/shared/wow-libs/"]
-        }"#).unwrap();
+        std::fs::write(dir.join(".wowluarc.json"), format!(r#"{{ "library": ["Libs/", "{}"] }}"#, absolute("/shared/wow-libs/"))).unwrap();
         configs.try_load(&dir);
         let ext_dirs = configs.external_library_dirs();
         assert_eq!(ext_dirs.len(), 1);
-        assert_eq!(ext_dirs[0], PathBuf::from("/shared/wow-libs"));
+        assert_eq!(ext_dirs[0], PathBuf::from(absolute("/shared/wow-libs")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

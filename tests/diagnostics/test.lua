@@ -4281,11 +4281,13 @@ local notCallableResult = notCallableUnion()
 
 _consume(tblResult, numResult, strResult, flagResult, nothingResult, inst, callableResult, maybeResult, notCallableResult)
 
--- Should NOT warn: parenthesized expression on next line is not a call continuation
--- (parser should not merge `func()\n(expr)` into `func()(expr)`)
+-- Should NOT warn `cannot-call`: parenthesized expression on next line is not a call
+-- continuation (parser should not merge `func()\n(expr)` into `func()(expr)`). Lua 5.1
+-- itself won't load it, which `newline-call` says.
 local function dotCallHelper() end
 dotCallHelper()
 ("some string"):upper()
+-- ^ diag: newline-call
 
 -- Should NOT warn: field initialized to nil then assigned from untyped varargs
 -- (the unresolvable assignment means the field could be any type)

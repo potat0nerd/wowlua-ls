@@ -203,6 +203,7 @@ impl DiagnosticPass for MalformedAnnotation {
                     let rest = rest.strip_prefix("private").map(|r| r.trim_start())
                         .or_else(|| rest.strip_prefix("protected").map(|r| r.trim_start()))
                         .or_else(|| rest.strip_prefix("public").map(|r| r.trim_start()))
+                        .or_else(|| rest.strip_prefix("package ").map(str::trim_start).filter(|r| r.contains(char::is_whitespace)))
                         .unwrap_or(rest);
                     if rest.is_empty() {
                         Some("@field requires a name and type".to_string())

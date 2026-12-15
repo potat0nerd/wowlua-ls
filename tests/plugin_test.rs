@@ -291,6 +291,9 @@ obj.configure("setting")
     assert!(calls.iter().any(|(_, msg)| msg.contains("configure")), "missing dot call: {calls:?}");
 }
 
+/// Where the events a test declares are: an absolute path on this platform.
+const EVENTS_PATH: &str = if cfg!(windows) { "C:/tmp/events.lua" } else { "/tmp/events.lua" };
+
 #[test]
 fn plugin_find_event_declarations() {
     use wowlua_ls::annotations::EventDecl;
@@ -318,7 +321,7 @@ fn plugin_find_event_declarations() {
             documentation: None,
             secret_when: Vec::new(),
             def_range: Some((100, 150)),
-            def_path: Some(std::path::PathBuf::from("/tmp/events.lua")),
+            def_path: Some(std::path::PathBuf::from(EVENTS_PATH)),
         },
         EventDecl {
             event_type: "WowEvent".into(),
@@ -327,7 +330,7 @@ fn plugin_find_event_declarations() {
             documentation: None,
             secret_when: Vec::new(),
             def_range: Some((200, 230)),
-            def_path: Some(std::path::PathBuf::from("/tmp/events.lua")),
+            def_path: Some(std::path::PathBuf::from(EVENTS_PATH)),
         },
         EventDecl {
             event_type: "FrameEvent".into(),
@@ -377,8 +380,9 @@ fn plugin_find_event_declarations() {
     ), "missing OnLoad: {hints:?}");
 
     // Check source_uri is present for events with def_path
+    let events_uri = if cfg!(windows) { "file:///C:/tmp/events.lua" } else { "file:///tmp/events.lua" };
     assert!(hints.iter().any(|(_, msg)|
-        msg.contains("ENCOUNTER_END") && msg.contains("from=file:///tmp/events.lua")
+        msg.contains("ENCOUNTER_END") && msg.contains(&format!("from={events_uri}"))
     ), "missing source_uri for ENCOUNTER_END: {hints:?}");
 
     // Check description propagation

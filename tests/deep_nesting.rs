@@ -102,6 +102,7 @@ fn analyze_file(path: &Path, pg: &Arc<PreResolvedGlobals>, configs: &ProjectConf
     let hints = InlayHintConfig {
         parameter_names: true, variable_types: true, function_return_types: true,
         for_variable_types: true, parameter_types: false, chained_return_types: false,
+        array_indexes: true, semicolons: true,
     };
     result.semantic_tokens(&tree);
     result.inlay_hints(&tree, (0, len), hints);

@@ -77,18 +77,20 @@ You don't need to annotate everything at once. Add `@field` for your core data, 
 
 ## Field visibility
 
-Fields have three visibility levels:
+Fields have four visibility levels:
 
 ```lua
 ---@class PlayerCache
 ---@field name string                -- public (default)
 ---@field protected _entries table   -- protected: class + subclasses
 ---@field private _lock boolean      -- private: this class only
+---@field package _dirty boolean     -- package: this file only
 ```
 
 - **public**: accessible from anywhere (the default)
 - **protected**: accessible from the class and its subclasses
 - **private**: accessible only within the class itself
+- **package**: accessible from any code in the file that declares the field, and nowhere else, not even from the class's methods in another file (`access-package`)
 
 ### Library and namespace tables
 

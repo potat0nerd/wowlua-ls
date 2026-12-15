@@ -1303,7 +1303,12 @@ impl<'a> Analysis<'a> {
             let backtick_positions =
                 collect_defclass_backtick_positions(func, is_method_call, defclass_name, lib_method.is_none());
 
-            let Some((class_name, _)) = addon_name_arg.class_name_at(&call_args, &backtick_positions) else { continue };
+            let Some((class_name, _)) = addon_name_arg.class_name_at(&call_args, &backtick_positions)
+                // As in `scan_defclass_calls`.
+                .filter(|(name, _)| !name.is_empty())
+            else {
+                continue;
+            };
 
             let constraint_table = func.generics.iter()
                 .find(|(n, _)| n == defclass_name)

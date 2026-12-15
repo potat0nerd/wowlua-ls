@@ -29,6 +29,7 @@ mod path_accesses;
 mod references;
 mod rename;
 mod signature;
+mod snippets;
 
 pub use references::ReferenceTarget;
 pub(crate) use references::local_declaration_site;

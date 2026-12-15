@@ -513,7 +513,9 @@ pub fn scan_defclass_calls_with_context(root: SyntaxNode<'_>, ctx: &DefclassCont
         }
     }
     for (call, lhs_var_name, def_range) in calls {
-        if let Some(mut result) = find_defclass_in_chain(&call, &ctx.defclass_funcs, &addon_name_arg) {
+        // `New("")` names no class. The empty type name stands for a missing
+        // annotation, so a class by it would become the type of every such parameter.
+        if let Some(mut result) = find_defclass_in_chain(&call, &ctx.defclass_funcs, &addon_name_arg).filter(|r| !r.name.is_empty()) {
             // Resolve variable parent names to actual class names via var_to_result.
             // E.g. DefineClass("Child", ParentVar) records parent as "ParentVar";
             // resolve it to the class name "ParentClass" from the earlier assignment.

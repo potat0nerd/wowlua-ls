@@ -82,7 +82,10 @@ impl DiagnosticPass for AnnotationMetadata {
         if let Some(rest) = after_at.strip_prefix("field ") {
             if let Some(ref class_name) = current_class {
                 let rest = rest.strip_prefix("private ").or_else(|| rest.strip_prefix("protected "))
-                    .or_else(|| rest.strip_prefix("public ")).unwrap_or(rest);
+                    .or_else(|| rest.strip_prefix("public "))
+                    // `@field package table` is a field of that name.
+                    .or_else(|| rest.strip_prefix("package ").filter(|r| r.trim().contains(char::is_whitespace)))
+                    .unwrap_or(rest);
                 let raw_name = rest.split_whitespace().next().unwrap_or("");
                 if raw_name.starts_with('[') || crate::annotations::field_name_is_type(raw_name) { continue; }
                 let field_name = raw_name.trim_end_matches('?');

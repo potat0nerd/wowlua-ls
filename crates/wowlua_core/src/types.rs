@@ -130,6 +130,7 @@ pub struct SignatureHelpResult {
 pub enum InlayHintKindTag {
     Parameter,
     Type,
+    Other,
 }
 
 #[derive(Debug)]
@@ -148,6 +149,10 @@ pub struct InlayHintConfig {
     pub for_variable_types: bool,
     pub parameter_types: bool,
     pub chained_return_types: bool,
+    /// `[4]` before the positional fields of a table long or mixed enough to need counting.
+    pub array_indexes: bool,
+    /// `;` between statements sharing a line.
+    pub semicolons: bool,
 }
 
 pub struct CodeLensConfig {

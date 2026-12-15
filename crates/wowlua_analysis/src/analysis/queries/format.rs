@@ -1338,7 +1338,7 @@ impl AnalysisResult {
         &'a self,
         table_idx: TableIndex,
         seen: &mut HashSet<&'a str>,
-        keep: impl Fn(&FieldInfo) -> bool,
+        keep: impl Fn(&str, &FieldInfo) -> bool,
     ) -> Vec<(TableIndex, &'a str, &'a FieldInfo)> {
         let tables: Vec<TableIndex> = std::iter::once(table_idx).chain(self.table(table_idx).parent_classes.iter().copied()).collect();
         let mut classes = tables.clone();
@@ -1359,7 +1359,7 @@ impl AnalysisResult {
                 (name, retyped.and_then(|o| o.get(name)).unwrap_or(fi), self.field_definer(table, name, fi))
             });
             for (name, fi, definer) in added.chain(held) {
-                if !seen.insert(name.as_str()) || !keep(fi) {
+                if !seen.insert(name.as_str()) || !keep(name, fi) {
                     continue;
                 }
                 let group = match classes.iter().position(|&c| self.same_class(c, definer)) {
@@ -1397,7 +1397,7 @@ impl AnalysisResult {
         let mut fields: Vec<(String, Option<&str>)> = Vec::new();
         for &table_idx in table_indices {
             let is_enum = self.table(table_idx).enum_kind.is_enum();
-            let is_accessible = |fi: &FieldInfo| self.visible_from(fi.visibility, table_idx, viewers);
+            let is_accessible = |name: &str, fi: &FieldInfo| self.visible_from(name, fi.visibility, table_idx, viewers);
             for (owner, name, field_info) in self.class_fields_in_definition_order(table_idx, &mut seen, is_accessible) {
                 fields.push((self.format_enum_field_line(indent, name, field_info, is_enum, 0), self.field_description(owner, name)));
             }
@@ -1858,7 +1858,7 @@ impl AnalysisResult {
                     }
                     let indent = "  ".repeat(depth + 1);
                     let is_enum = table.enum_kind.is_enum();
-                    let fields: Vec<String> = self.class_fields_in_definition_order(*table_idx, &mut HashSet::default(), |_| true)
+                    let fields: Vec<String> = self.class_fields_in_definition_order(*table_idx, &mut HashSet::default(), |_, _| true)
                         .into_iter()
                         .map(|(_, name, field_info)| self.format_enum_field_line(&indent, name, field_info, is_enum, depth))
                         .collect();

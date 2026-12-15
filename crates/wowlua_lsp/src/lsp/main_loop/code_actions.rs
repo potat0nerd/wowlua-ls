@@ -31,6 +31,15 @@ pub fn compute_code_actions(
     for diag in context_diagnostics {
         let code_str = match &diag.code {
             Some(NumberOrString::String(s)) => s.as_str(),
+            // Syntax errors are published without a code.
+            None if diag.source.as_deref() == Some("wowlua_ls") => {
+                if let Some((tree, _)) = tree_and_analysis
+                    && let Some(action) = rewrite::syntax_error_fix(uri, text, diag, tree)
+                {
+                    actions.push(CodeActionOrCommand::CodeAction(action));
+                }
+                continue;
+            }
             _ => continue,
         };
         if diag.source.as_deref() != Some("wowlua_ls") {
@@ -100,6 +109,17 @@ pub fn compute_code_actions(
 
     // Refactor: combine multiple `---@return` lines into a single-line tuple return.
     if let Some(action) = make_combine_returns_action(uri, text, cursor_offset, tree_and_analysis) {
+        actions.push(CodeActionOrCommand::CodeAction(action));
+    }
+
+    if let Some((tree, _)) = tree_and_analysis
+        && let Some(action) = rewrite::swap_argument_action(uri, text, cursor_offset as usize, tree)
+    {
+        actions.push(CodeActionOrCommand::CodeAction(action));
+    }
+    if range.start != range.end
+        && let Some(action) = rewrite::json_to_lua_action(uri, text, range)
+    {
         actions.push(CodeActionOrCommand::CodeAction(action));
     }
 
@@ -269,6 +289,13 @@ pub fn compute_quick_fixes(
         "not-precedence" => {
             let Some((tree, _)) = tree_and_analysis else { return vec![] };
             make_not_precedence_actions(uri, text, diag, tree)
+        }
+        "ambiguity-1" => {
+            rewrite::or_default_fix(uri, text, diag).map(CodeActionOrCommand::CodeAction).into_iter().collect()
+        }
+        "newline-call" => {
+            let Some((tree, _)) = tree_and_analysis else { return vec![] };
+            rewrite::newline_call_fix(uri, text, diag, tree).map(CodeActionOrCommand::CodeAction).into_iter().collect()
         }
         "count-down-loop" => {
             let Some((tree, _)) = tree_and_analysis else { return vec![] };

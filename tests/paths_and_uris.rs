@@ -179,13 +179,19 @@ fn write(path: &Path, text: &str) {
 
 /// A URI spelled as a client that leaves `[`, `]`, `(`, `)`, `^` and `|` raw does.
 fn raw_uri(path: &Path) -> String {
-    format!("file://{}", path.to_str().unwrap().replace(' ', "%20"))
+    format!("file://{}", uri_path(path).replace(' ', "%20"))
+}
+
+/// `path` as a URI writes it before encoding: `/`-separated, a drive after a `/`.
+fn uri_path(path: &Path) -> String {
+    let path = path.to_str().unwrap();
+    if cfg!(windows) { format!("/{}", path.replace('\\', "/")) } else { path.to_string() }
 }
 
 /// A URI spelled as VS Code does: every byte but unreserved ones and `/` encoded.
 fn vscode_uri(path: &Path) -> String {
     let mut uri = String::from("file://");
-    for &byte in path.to_str().unwrap().as_bytes() {
+    for &byte in uri_path(path).as_bytes() {
         if byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte) {
             uri.push(char::from(byte));
         } else {
@@ -222,6 +228,8 @@ fn position(uri: &str, line: u32, character: u32) -> Value {
     json!({ "textDocument": { "uri": uri }, "position": { "line": line, "character": character } })
 }
 
+/// Windows doesn't allow `|` in a file's name.
+const HAT: &str = if cfg!(windows) { "Libs [old]/Hat^Caret.lua" } else { "Libs [old]/Hat^Pipe|.lua" };
 const MAIN: &str = "function MainRun()\n    print(LibGreet(\"you\"))\nend\n";
 const LIB: &str = "function LibGreet(name)\n    return \"hi \" .. name\nend\n\nfunction LibUnused()\nend\n";
 
@@ -229,12 +237,11 @@ const LIB: &str = "function LibGreet(name)\n    return \"hi \" .. name\nend\n\nf
 /// named with `^` and `|`, opened by clients that each spell its URIs their own
 /// way: every file is reported, navigated into and edited, and an open file is
 /// the same file as the server's own URI for it.
-#[cfg(unix)]
 #[test]
 fn workspace_paths_any_client_spells() {
     let tmp = TempDir::new("spellings");
     let root = tmp.0.join("ws [wip] (x86)");
-    let (main, lib, hat) = (root.join("Main.lua"), root.join("Libs [old]/Lib.lua"), root.join("Libs [old]/Hat^Pipe|.lua"));
+    let (main, lib, hat) = (root.join("Main.lua"), root.join("Libs [old]/Lib.lua"), root.join(HAT));
     write(&root.join(".wowluarc.json"), r#"{ "diagnostics": { "enable": ["unused-function"] } }"#);
     write(&main, MAIN);
     write(&lib, LIB);
@@ -330,7 +337,6 @@ fn workspace_paths_any_client_spells() {
 
 /// A root the client names with something lsp-types can't read as a URI is
 /// ignored, not the end of the server.
-#[cfg(unix)]
 #[test]
 fn unreadable_roots_are_ignored() {
     let tmp = TempDir::new("unreadable");

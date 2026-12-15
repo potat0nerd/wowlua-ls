@@ -310,6 +310,19 @@ pub fn uri_file_name(uri: &str) -> Option<String> {
     file.segments.last().map(|name| String::from_utf8_lossy(name).into_owned())
 }
 
+/// An absolute path for a test, from a Unix one: on Windows, where `/x` names no
+/// file a URI can, the same path on a drive.
+#[cfg(test)]
+pub fn test_path(path: &str) -> PathBuf {
+    PathBuf::from(if cfg!(windows) { format!("C:{path}") } else { path.to_string() })
+}
+
+/// The URI of [`test_path`].
+#[cfg(test)]
+pub fn test_uri(path: &str) -> lsp_types::Uri {
+    abs_path_to_uri(&test_path(path)).unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

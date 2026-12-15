@@ -101,6 +101,8 @@ pub enum Visibility {
     Public,
     Private,
     Protected,
+    /// Only the file declaring it.
+    Package,
 }
 
 /// Sentinel target name for `keyof self` — resolved against the call's

@@ -42,6 +42,12 @@ impl AnalysisResult {
                 SyntaxKind::ForInLoop if config.for_variable_types => {
                     self.collect_forin_type_hints(tree, node, &mut hints);
                 }
+                SyntaxKind::TableConstructor if config.array_indexes => {
+                    collect_array_index_hints(node, range, &mut hints);
+                }
+                SyntaxKind::Block if config.semicolons => {
+                    collect_semicolon_hints(node, range, &mut hints);
+                }
                 _ => {}
             }
         }
@@ -369,5 +375,60 @@ impl AnalysisResult {
                 padding_right: false,
             });
         }
+    }
+}
+
+/// `[4]` before each positional field. A short plain list needs no counting, so
+/// only one with more than three fields, or with named ones among them, gets hints.
+fn collect_array_index_hints(node: SyntaxNode<'_>, range: (u32, u32), hints: &mut Vec<InlayHintData>) {
+    use crate::ast::{FieldKind, TableConstructor};
+    let Some(table) = TableConstructor::cast(node) else { return };
+    let fields = table.fields();
+    let positions: Vec<u32> = fields.iter()
+        .filter_map(|field| match field.kind()? {
+            FieldKind::Positional(value) => Some(u32::from(value.syntax().text_range().start())),
+            _ => None,
+        })
+        .collect();
+    if positions.len() == fields.len() && fields.len() <= 3 { return; }
+    // Padded to one width, so a column of them doesn't shift the code after it.
+    let width = positions.len().to_string().len();
+    for (i, &position) in positions.iter().enumerate() {
+        if position >= range.0 && position <= range.1 {
+            hints.push(InlayHintData {
+                position,
+                label: format!("[{:0width$}]", i + 1),
+                kind: InlayHintKindTag::Other,
+                padding_left: false,
+                padding_right: true,
+            });
+        }
+    }
+}
+
+/// `;` after each statement followed by another on the same line.
+fn collect_semicolon_hints(block: SyntaxNode<'_>, range: (u32, u32), hints: &mut Vec<InlayHintData>) {
+    // Where the last statement ended, until a line break or `;` follows it.
+    let mut ended = None;
+    for child in block.children_with_tokens() {
+        if child.as_token().is_some_and(|t| matches!(t.kind(), SyntaxKind::Newline | SyntaxKind::Semicolon) || t.text().contains('\n')) {
+            ended = None;
+            continue;
+        }
+        if child.as_token().is_some_and(|t| t.kind().is_trivia()) { continue; }
+        if let Some(position) = ended.filter(|&p| p >= range.0 && p <= range.1) {
+            hints.push(InlayHintData {
+                position,
+                label: ";".to_string(),
+                kind: InlayHintKindTag::Other,
+                padding_left: false,
+                padding_right: false,
+            });
+        }
+        let text_range = match child {
+            NodeOrToken::Node(node) => node.text_range(),
+            NodeOrToken::Token(token) => token.text_range(),
+        };
+        ended = Some(u32::from(text_range.end()));
     }
 }

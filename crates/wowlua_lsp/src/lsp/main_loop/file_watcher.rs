@@ -246,7 +246,7 @@ mod tests {
             let params: lsp_types::DidChangeWatchedFilesParams = serde_json::from_value(not.params).unwrap();
             for change in params.changes {
                 let path = uri_to_abs_path(&change.uri).unwrap();
-                reported.push((path.strip_prefix(dir).unwrap().display().to_string(), change.typ));
+                reported.push((path.strip_prefix(dir).unwrap().display().to_string().replace('\\', "/"), change.typ));
             }
             if reported.iter().any(|(name, _)| name == until) {
                 break;
@@ -261,7 +261,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         // Canonical, as the watcher reports paths through any symlink above them.
-        let dir = dir.canonicalize().unwrap();
+        // As URIs spell it: without the `\\?\` Windows canonicalizes to.
+        let dir = uri_to_abs_path(&abs_path_to_uri(&dir.canonicalize().unwrap()).unwrap()).unwrap();
         std::fs::write(dir.join("old.lua"), "return 1\n").unwrap();
         let mut watcher = FileWatcher::start().expect("the watcher starts");
         let inbox = watcher.changes();

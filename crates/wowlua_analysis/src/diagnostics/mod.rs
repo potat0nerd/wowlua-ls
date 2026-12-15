@@ -2,7 +2,9 @@ mod access;
 mod annotation_metadata;
 mod assign_type_mismatch;
 mod ast_checks;
+mod call_arguments;
 mod call_arity;
+mod call_sites;
 mod cannot_call;
 mod class_shadows_builtin;
 mod create_global;
@@ -19,6 +21,7 @@ mod grouped_return_mismatch;
 mod incomplete_signature_doc;
 mod inject_field;
 mod invalid_op;
+mod lua_strings;
 mod malformed_annotation;
 mod missing_annotation;
 mod missing_fields;
@@ -28,7 +31,9 @@ mod missing_return_value;
 mod need_check_nil;
 mod nil_index;
 mod nil_table_key;
+mod non_boolean_condition;
 mod not_precedence;
+mod precedence_checks;
 mod param_constraint_mismatch;
 mod redefined_local;
 mod redundant_condition;
@@ -36,6 +41,8 @@ mod redundant_logical;
 mod return_mismatch;
 pub mod secret_values;
 mod shadowed_local;
+mod string_arguments;
+mod suspicious_code;
 mod trailing_space;
 mod type_mismatch;
 mod undefined_doc_class;
@@ -43,6 +50,7 @@ mod undefined_doc_name;
 pub mod undefined_field;
 mod undefined_global;
 mod unknown_cast_variable;
+mod cast_type_mismatch;
 mod unknown_diag_code;
 mod unknown_field_type;
 mod unknown_local_type;
@@ -52,8 +60,11 @@ mod unused_local;
 pub mod unused_function;
 mod unused_vararg;
 pub mod expression_type;
+mod value_checks;
 mod wrong_flavor_api;
 mod callback_events;
+
+pub use lua_strings::unescape as unescape_string;
 
 use lsp_types::DiagnosticSeverity;
 
@@ -98,6 +109,10 @@ pub const DEPRECATED: DiagnosticDef              = DiagnosticDef { code: "deprec
 pub const DISCARD_RETURNS: DiagnosticDef         = DiagnosticDef { code: "discard-returns",          severity: DiagnosticSeverity::WARNING };
 pub const ACCESS_PRIVATE: DiagnosticDef          = DiagnosticDef { code: "access-private",           severity: DiagnosticSeverity::WARNING };
 pub const ACCESS_PROTECTED: DiagnosticDef        = DiagnosticDef { code: "access-protected",         severity: DiagnosticSeverity::WARNING };
+pub const ACCESS_PACKAGE: DiagnosticDef          = DiagnosticDef { code: "access-package",           severity: DiagnosticSeverity::WARNING };
+pub const AMBIGUITY: DiagnosticDef               = DiagnosticDef { code: "ambiguity-1",              severity: DiagnosticSeverity::WARNING };
+pub const CAST_TYPE_MISMATCH: DiagnosticDef      = DiagnosticDef { code: "cast-type-mismatch",       severity: DiagnosticSeverity::WARNING };
+pub const UNNECESSARY_ASSERT: DiagnosticDef      = DiagnosticDef { code: "unnecessary-assert",       severity: DiagnosticSeverity::WARNING };
 pub const TYPE_MISMATCH: DiagnosticDef           = DiagnosticDef { code: "type-mismatch",            severity: DiagnosticSeverity::WARNING };
 pub const RETURN_MISMATCH: DiagnosticDef         = DiagnosticDef { code: "return-mismatch",          severity: DiagnosticSeverity::WARNING };
 pub const FIELD_TYPE_MISMATCH: DiagnosticDef     = DiagnosticDef { code: "field-type-mismatch",      severity: DiagnosticSeverity::WARNING };
@@ -155,6 +170,29 @@ pub const NOT_PRECEDENCE: DiagnosticDef          = DiagnosticDef { code: "not-pr
 pub const REDUNDANT_OR: DiagnosticDef            = DiagnosticDef { code: "redundant-or",             severity: DiagnosticSeverity::HINT };
 pub const REDUNDANT_AND: DiagnosticDef           = DiagnosticDef { code: "redundant-and",            severity: DiagnosticSeverity::HINT };
 pub const REDUNDANT_CONDITION: DiagnosticDef     = DiagnosticDef { code: "redundant-condition",      severity: DiagnosticSeverity::HINT };
+pub const NON_BOOLEAN_CONDITION: DiagnosticDef   = DiagnosticDef { code: "non-boolean-condition",    severity: DiagnosticSeverity::WARNING };
+pub const UNKNOWN_EVENT: DiagnosticDef = DiagnosticDef { code: "unknown-event", severity: DiagnosticSeverity::WARNING };
+pub const UNKNOWN_SCRIPT: DiagnosticDef = DiagnosticDef { code: "unknown-script", severity: DiagnosticSeverity::WARNING };
+pub const INVALID_FORMAT: DiagnosticDef = DiagnosticDef { code: "invalid-format", severity: DiagnosticSeverity::WARNING };
+pub const INVALID_PATTERN: DiagnosticDef = DiagnosticDef { code: "invalid-pattern", severity: DiagnosticSeverity::WARNING };
+pub const EXPANDED_ARGUMENT: DiagnosticDef = DiagnosticDef { code: "expanded-argument", severity: DiagnosticSeverity::WARNING };
+pub const METHOD_WITHOUT_SELF: DiagnosticDef = DiagnosticDef { code: "method-without-self", severity: DiagnosticSeverity::WARNING };
+pub const DISCARDED_PCALL: DiagnosticDef = DiagnosticDef { code: "discarded-pcall", severity: DiagnosticSeverity::WARNING };
+pub const INVALID_SORT_COMPARATOR: DiagnosticDef = DiagnosticDef { code: "invalid-sort-comparator", severity: DiagnosticSeverity::WARNING };
+pub const FALSY_TERNARY: DiagnosticDef = DiagnosticDef { code: "falsy-ternary", severity: DiagnosticSeverity::WARNING };
+pub const MAP_AS_LIST: DiagnosticDef = DiagnosticDef { code: "map-as-list", severity: DiagnosticSeverity::WARNING };
+pub const UNCHECKED_INDEX: DiagnosticDef = DiagnosticDef { code: "unchecked-index", severity: DiagnosticSeverity::WARNING };
+pub const MODIFIED_IN_LOOP: DiagnosticDef = DiagnosticDef { code: "modified-in-loop", severity: DiagnosticSeverity::WARNING };
+pub const NIL_IN_LIST: DiagnosticDef = DiagnosticDef { code: "nil-in-list", severity: DiagnosticSeverity::WARNING };
+pub const LOOP_VARIABLE_ASSIGNMENT: DiagnosticDef = DiagnosticDef { code: "loop-variable-assignment", severity: DiagnosticSeverity::WARNING };
+pub const OVERWRITTEN_GLOBAL: DiagnosticDef = DiagnosticDef { code: "overwritten-global", severity: DiagnosticSeverity::WARNING };
+pub const DUPLICATE_CONDITION: DiagnosticDef = DiagnosticDef { code: "duplicate-condition", severity: DiagnosticSeverity::WARNING };
+pub const IDENTICAL_BRANCHES: DiagnosticDef = DiagnosticDef { code: "identical-branches", severity: DiagnosticSeverity::WARNING };
+pub const SELF_ASSIGNMENT: DiagnosticDef = DiagnosticDef { code: "self-assignment", severity: DiagnosticSeverity::WARNING };
+pub const CONSTANT_COMPARISON: DiagnosticDef = DiagnosticDef { code: "constant-comparison", severity: DiagnosticSeverity::WARNING };
+pub const INFINITE_RECURSION: DiagnosticDef = DiagnosticDef { code: "infinite-recursion", severity: DiagnosticSeverity::WARNING };
+pub const INFINITE_LOOP: DiagnosticDef = DiagnosticDef { code: "infinite-loop", severity: DiagnosticSeverity::WARNING };
+pub const NEWLINE_CALL: DiagnosticDef = DiagnosticDef { code: "newline-call", severity: DiagnosticSeverity::ERROR };
 pub const WRONG_FLAVOR_API: DiagnosticDef        = DiagnosticDef { code: "wrong-flavor-api",         severity: DiagnosticSeverity::WARNING };
 pub const UNKNOWN_PARAM_TYPE: DiagnosticDef      = DiagnosticDef { code: "unknown-param-type",       severity: DiagnosticSeverity::HINT };
 pub const UNKNOWN_RETURN_TYPE: DiagnosticDef     = DiagnosticDef { code: "unknown-return-type",      severity: DiagnosticSeverity::HINT };
@@ -196,9 +234,16 @@ const CATALOG: &[&DiagnosticDef] = &[
     &UNKNOWN_PARAM_TYPE, &UNKNOWN_RETURN_TYPE, &UNKNOWN_LOCAL_TYPE, &UNKNOWN_FIELD_TYPE,
     &REDUNDANT_CLASS_GENERIC, &CANNOT_CALL, &SHADOWED_LOCAL,
     &MIXED_ENUM_VALUES, &INVALID_CLASS_PARENT, &INVALID_OP, &NIL_TABLE_KEY, &SAFETY_LIMIT,
-    &REDUNDANT_OR, &REDUNDANT_AND, &REDUNDANT_CONDITION, &UNKNOWN_CALLBACK_EVENT,
+    &REDUNDANT_OR, &REDUNDANT_AND, &REDUNDANT_CONDITION, &NON_BOOLEAN_CONDITION, &UNKNOWN_CALLBACK_EVENT,
     &CLASS_SHADOWS_BUILTIN, &SECRET_COMPARISON, &SECRET_ARITHMETIC, &SECRET_CONDITION,
     &SECRET_TABLE_KEY, &SECRET_ARGUMENT, &SECRET_ACCESS,
+    &UNKNOWN_EVENT, &UNKNOWN_SCRIPT, &INVALID_FORMAT, &INVALID_PATTERN,
+    &EXPANDED_ARGUMENT, &METHOD_WITHOUT_SELF, &DISCARDED_PCALL, &INVALID_SORT_COMPARATOR,
+    &FALSY_TERNARY, &MAP_AS_LIST, &UNCHECKED_INDEX, &MODIFIED_IN_LOOP,
+    &NIL_IN_LIST, &LOOP_VARIABLE_ASSIGNMENT, &OVERWRITTEN_GLOBAL, &DUPLICATE_CONDITION,
+    &IDENTICAL_BRANCHES, &SELF_ASSIGNMENT, &CONSTANT_COMPARISON, &INFINITE_RECURSION,
+    &INFINITE_LOOP, &NEWLINE_CALL,
+    &ACCESS_PACKAGE, &AMBIGUITY, &CAST_TYPE_MISMATCH, &UNNECESSARY_ASSERT,
 ];
 
 pub fn append_structural_details_suffix(
@@ -320,6 +365,7 @@ pub fn run_all(analysis: &AnalysisResult, tree: &SyntaxTree) -> Vec<WowDiagnosti
         &invalid_op::InvalidOp,
         &redundant_logical::RedundantLogical,
         &redundant_condition::RedundantCondition,
+        &non_boolean_condition::NonBooleanCondition,
         &discard_returns::DiscardReturns,
         &wrong_flavor_api::WrongFlavorApi,
         &callback_events::CallbackEvents,
@@ -341,6 +387,7 @@ pub fn run_all(analysis: &AnalysisResult, tree: &SyntaxTree) -> Vec<WowDiagnosti
         &function_annotation_checks::FunctionAnnotationChecks,
         &undefined_doc_name::UndefinedDocName,
         &unknown_cast_variable::UnknownCastVariable,
+        &cast_type_mismatch::CastTypeMismatch,
         &duplicate_index::DuplicateIndex,
         &malformed_annotation::MalformedAnnotation,
         &missing_return_value::MissingReturnValue,
@@ -354,6 +401,10 @@ pub fn run_all(analysis: &AnalysisResult, tree: &SyntaxTree) -> Vec<WowDiagnosti
         &destructure_arity::DestructureArity,
         &class_shadows_builtin::ClassShadowsBuiltin,
         &secret_values::SecretValues,
+        &string_arguments::StringArguments,
+        &call_arguments::CallArguments,
+        &value_checks::ValueChecks,
+        &suspicious_code::SuspiciousCode,
     ];
     for pass in run_passes {
         if meta && !pass.runs_in_meta() { continue; }
@@ -364,6 +415,7 @@ pub fn run_all(analysis: &AnalysisResult, tree: &SyntaxTree) -> Vec<WowDiagnosti
         let node_passes: &[&dyn DiagnosticPass] = &[
             &ast_checks::AstChecks,
             &not_precedence::NotPrecedence,
+            &precedence_checks::PrecedenceChecks,
             &unused_vararg::UnusedVararg,
         ];
         let root = SyntaxNode::new_root(tree);
@@ -441,7 +493,12 @@ pub const SYNTAX_CODE: &str = "syntax";
 /// Aliases from other language servers (e.g. LuaLS) mapped to our codes.
 /// Each entry is (alias, &[our_codes]).
 pub const CODE_ALIASES: &[(&str, &[&str])] = &[
-    ("invisible", &[ACCESS_PRIVATE.code, ACCESS_PROTECTED.code]),
+    ("invisible", &[ACCESS_PRIVATE.code, ACCESS_PROTECTED.code, ACCESS_PACKAGE.code]),
+    ("cast-local-type", &[ASSIGN_TYPE_MISMATCH.code]),
+    ("global-element", &[CREATE_GLOBAL.code]),
+    ("lowercase-global", &[CREATE_GLOBAL.code]),
+    ("missing-global-doc", &[MISSING_PARAM_ANNOTATION.code, MISSING_RETURN_ANNOTATION.code]),
+    ("no-unknown", &[UNKNOWN_PARAM_TYPE.code, UNKNOWN_RETURN_TYPE.code, UNKNOWN_LOCAL_TYPE.code, UNKNOWN_FIELD_TYPE.code]),
     ("param-type-mismatch", &[TYPE_MISMATCH.code]),
     ("return-type-mismatch", &[RETURN_MISMATCH.code]),
 ];
@@ -452,27 +509,18 @@ pub const CODE_ALIASES: &[(&str, &[&str])] = &[
 /// flagging `unknown-diag-code` (they suppress nothing here, since we don't emit
 /// them — codes that *do* map to one of ours belong in `CODE_ALIASES` instead).
 pub const LUALS_ONLY_CODES: &[&str] = &[
-    "ambiguity-1",
     "await-in-sync",
-    "cast-local-type",
-    "cast-type-mismatch",
     "close-non-object",
     "codestyle-check",
     "different-requires",
-    "global-element",
     "global-in-nil-env",
-    "lowercase-global",
-    "missing-global-doc",
     "missing-local-export-doc",
     "name-style-check",
     "newfield-call",
-    "newline-call",
-    "no-unknown",
     "not-yieldable",
     "spell-check",
     "undefined-env-child",
     "unknown-operator",
-    "unnecessary-assert",
     "unused-label",
 ];
 
@@ -496,6 +544,29 @@ pub const DEFAULT_DISABLED_CODES: &[&str] = &[
     REDUNDANT_OR.code,
     REDUNDANT_AND.code,
     REDUNDANT_CONDITION.code,
+    NON_BOOLEAN_CONDITION.code,
+    UNKNOWN_EVENT.code,
+    UNKNOWN_SCRIPT.code,
+    INVALID_FORMAT.code,
+    INVALID_PATTERN.code,
+    EXPANDED_ARGUMENT.code,
+    METHOD_WITHOUT_SELF.code,
+    DISCARDED_PCALL.code,
+    INVALID_SORT_COMPARATOR.code,
+    FALSY_TERNARY.code,
+    MAP_AS_LIST.code,
+    UNCHECKED_INDEX.code,
+    MODIFIED_IN_LOOP.code,
+    NIL_IN_LIST.code,
+    LOOP_VARIABLE_ASSIGNMENT.code,
+    OVERWRITTEN_GLOBAL.code,
+    DUPLICATE_CONDITION.code,
+    IDENTICAL_BRANCHES.code,
+    SELF_ASSIGNMENT.code,
+    CONSTANT_COMPARISON.code,
+    INFINITE_RECURSION.code,
+    INFINITE_LOOP.code,
+    UNNECESSARY_ASSERT.code,
     UNUSED_FUNCTION.code,
     UNKNOWN_CALLBACK_EVENT.code,
 ];

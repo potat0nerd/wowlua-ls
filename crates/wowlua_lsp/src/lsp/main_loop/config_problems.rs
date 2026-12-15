@@ -131,12 +131,13 @@ mod tests {
                         let end = crate::lsp::lsp_position_to_offset(&text, d.range.end.line, d.range.end.character, use_utf8()) as usize;
                         (text[start..end].to_string(), d.severity.unwrap(), d.message)
                     }).collect();
-                    published.insert(path.strip_prefix(&ws.roots[0]).unwrap().display().to_string(), diagnostics);
+                    published.insert(path.strip_prefix(&ws.roots[0]).unwrap().display().to_string().replace('\\', "/"), diagnostics);
                 }
                 "window/showMessage" => {
                     let params: lsp_types::ShowMessageParams = serde_json::from_value(not.params).unwrap();
                     assert_eq!(params.typ, lsp_types::MessageType::ERROR);
-                    shown.push(params.message);
+                    // Paths are shown as the platform writes them.
+                    shown.push(params.message.replace(r"Sub\.wowluarc.json", "Sub/.wowluarc.json"));
                 }
                 _ => {}
             }

@@ -65,7 +65,7 @@ fn check_missing_fields(
         let mut missing_methods: Vec<String> = analysis.collect_class_fields(class_idx)
             .into_iter()
             .filter(|(name, ty, lateinit)| {
-                !*lateinit
+                !*lateinit && !crate::annotations::is_operator_field(name)
                     && matches!(ty, ValueType::Function(_) | ValueType::FunctionSig(_))
                     && !rhs_table.fields.contains_key(name.as_str())
             })
@@ -92,6 +92,7 @@ fn check_missing_fields(
     let mut missing: Vec<&str> = Vec::new();
     for (field_name, fi) in &class_table.fields {
         if !is_required_contract_field(analysis, class_name, field_name, fi) { continue; }
+        if crate::annotations::is_operator_field(field_name) { continue; }
         // A type the file's writes onto the value carry, not a declaration.
         if analysis.ir.carried_fields.contains(&(class_idx, field_name.clone())) { continue; }
         if !rhs_table.fields.contains_key(field_name.as_str()) {

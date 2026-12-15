@@ -339,8 +339,8 @@ mod tests {
 
     #[test]
     fn message_path_reads_document_item_and_data_uris() {
-        let uri = abs_path_to_uri(Path::new("/isolation-test/A.lua")).unwrap().to_string();
-        let expected = Some(PathBuf::from("/isolation-test/A.lua"));
+        let uri = crate::lsp::uri::test_uri("/isolation-test/A.lua").to_string();
+        let expected = Some(crate::lsp::uri::test_path("/isolation-test/A.lua"));
         assert_eq!(message_path(&serde_json::json!({ "textDocument": { "uri": uri } })), expected);
         assert_eq!(message_path(&serde_json::json!({ "item": { "uri": uri } })), expected);
         assert_eq!(message_path(&serde_json::json!({ "data": { "uri": uri } })), expected);
