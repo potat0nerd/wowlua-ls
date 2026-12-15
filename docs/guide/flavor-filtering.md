@@ -1,6 +1,6 @@
 # Flavor Filtering
 
-WoW ships four game versions (retail, classic, classic era, and World of Warcraft: Forever) and their APIs differ. If your addon targets more than one, calling an API that doesn't exist in one of your targets is a runtime error you won't catch until someone reports it. wowlua-ls catches it at edit time.
+WoW ships four game versions (retail, classic, classic era, and World of Warcraft: Forever) and their APIs differ. A fifth flavor covers retail's [Public Test Realm](#public-test-realm). If your addon targets more than one, calling an API that doesn't exist in one of your targets is a runtime error you won't catch until someone reports it. wowlua-ls catches it at edit time.
 
 ## Setup
 
@@ -24,6 +24,7 @@ Accepted values:
 | `classic` | Rolling Classic progression (including MoP Classic) |
 | `classic_era` | Classic Era (vanilla) |
 | `forever` | [World of Warcraft: Forever](#world-of-warcraft-forever) |
+| `ptr` | Retail's next patch, on the [Public Test Realm](#public-test-realm) |
 
 ### Option 2: TOC-based detection (per-file)
 
@@ -72,7 +73,7 @@ SharedCode.lua
 
 `ExcludeLoadGameType` is the inverse of `AllowLoadGameType`: the file loads on every flavor except the ones listed. Values may be separated by commas or plain whitespace.
 
-Because wowlua-ls groups WoW's game types into four flavors, an exclusion removes a flavor only once every game type in it is listed. `[ExcludeLoadGameType vanilla tbc wrath]` above still loads on Cataclysm and Mists, so it counts as Retail + Classic; `[ExcludeLoadGameType vanilla tbc wrath cata mists]` is what leaves Retail alone. `classic` and `mainline` stand for all of their game types, and `mainline` includes Forever's `camelot` (also written `forever`).
+Because wowlua-ls groups WoW's game types into flavors, an exclusion removes a flavor only once every game type in it is listed. `[ExcludeLoadGameType vanilla tbc wrath]` above still loads on Cataclysm and Mists, so it counts as Retail + Classic; `[ExcludeLoadGameType vanilla tbc wrath cata mists]` is what leaves Retail alone. `classic` and `mainline` stand for all of their game types, and `mainline` includes Forever's `camelot` (also written `forever`).
 
 The directive may follow the file path (the form the WoW client documents, shown above) or precede it (`[AllowLoadGameType mainline] RetailUI.lua`). These intersect with the TOC's suffix flavor, further restricting which flavors a file is loaded for.
 
@@ -106,14 +107,14 @@ When a file's flavors are known (from `flavors` or a flavor-specific `.toc`), th
 ```lua
 -- The Great Vault doesn't exist on Classic
 C_WeeklyRewards.HasAvailableRewards()
--- warning: wrong-flavor-api: API 'C_WeeklyRewards.HasAvailableRewards' not available in flavor 'Classic' (available in: Retail, Forever)
+-- warning: wrong-flavor-api: API 'C_WeeklyRewards.HasAvailableRewards' not available in flavor 'Classic' (available in: Retail, Forever, PTR)
 ```
 
-Hovering over a WoW API function shows its availability, e.g. `Flavors: Retail, Forever`.
+Hovering over a WoW API function shows its availability, e.g. `Flavors: Retail, Forever, PTR`.
 
 ## Flavor-aware deprecation
 
-WoW API deprecations are retail-side (Forever, which runs the retail client, included): many functions Blizzard marks `@deprecated`
+WoW API deprecations are retail-side (Forever and the PTR, which run the retail client, included): many functions Blizzard marks `@deprecated`
 (e.g. `GetMerchantItemInfo`, replaced on retail by `C_MerchantFrame.GetItemInfo`)
 remain the live, correct API on Classic and Classic Era. The `deprecated`
 diagnostic accounts for this. It won't flag a call when the API is still live in
@@ -229,6 +230,34 @@ if isRetail then return end
 ```
 
 Flavor guards also scope the retail-only [secret-value](/guide/secrets) diagnostics, and for those no `flavors` declaration is needed.
+
+## Public Test Realm
+
+Name `ptr` in `flavors` to check an addon against retail's next patch as well as the live game:
+
+```json
+{
+  "flavors": ["retail", "ptr"]
+}
+```
+
+An API the patch adds then warns until you guard it, and so does one it removes:
+
+```lua
+C_Housing.RequestNewVisitCode()
+-- warning: wrong-flavor-api: API 'C_Housing.RequestNewVisitCode' not available in flavor 'Retail' (available in: PTR)
+
+if C_Housing.RequestNewVisitCode then
+    C_Housing.RequestNewVisitCode() -- fine
+end
+```
+
+Use `["ptr"]` alone to check against the next patch only.
+
+- The PTR counts only when `flavors` names it. A `.toc` can't: its interface version is the one retail gets next. It loads the files retail does.
+- The PTR reports `WOW_PROJECT_ID == WOW_PROJECT_MAINLINE` like retail, so that check doesn't tell them apart. Test for the API itself, or mark your own check with [`@flavor-narrows ptr`](#custom-flavor-guards-with-flavor-narrows).
+- The API list is as of the wowlua-ls release you run. It comes from whichever test realm is furthest ahead of live; when none is, `ptr` has the same APIs as `retail`.
+- An API both have is described as it is on live, even where the patch changes its arguments.
 
 ## World of Warcraft: Forever
 

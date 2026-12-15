@@ -272,7 +272,9 @@ fn check_indexes(analysis: &AnalysisResult, tree: &SyntaxTree, diags: &mut Vec<W
             }
         }
     }
-    for site in &analysis.ir.access_sites {
+    // A write into an element usually follows the line that made sure of it
+    // (`t[k] = t[k] or {}`).
+    for site in analysis.ir.access_sites.iter().filter(|site| !site.in_target) {
         check(site.receiver, (site.start, site.end), "uses");
     }
 }

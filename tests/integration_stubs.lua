@@ -1496,13 +1496,13 @@ local function roundTrip(item)
 end
 
 -- A pool created with a template the call can't name keeps `FramePool<T, Tp>`'s
--- `Tp` unbound: what it acquires is the frame type, never `FRAME & Tp`.
+-- `Tp` unbound: what it acquires is the frame type, never `Frame & Tp`.
 local templatedPools = CreateFramePoolCollection()
 local function acquireTemplated(templateName)
   local pool = templatedPools:GetOrCreatePool("FRAME", UIParent, templateName)
   local acquired = pool:Acquire()
   return acquired
-  --     ^ hover: (local) acquired: FRAME {
+  --     ^ hover: (local) acquired: Frame {
 end
 
 -- A generic another parameter names too isn't bound by this argument alone:

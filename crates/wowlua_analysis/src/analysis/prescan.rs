@@ -2469,6 +2469,23 @@ impl<'a> Analysis<'a> {
                 }
             }
             AnnotationType::Union(members) => {
+                // `` `T` | FrameType ``: a literal the case-insensitive enum beside the
+                // name spells another way (`"FRAME"`) names that member's class.
+                if let Some(literal) = self.ir.string_literals.get(&arg_expr_id).cloned() {
+                    for member in members {
+                        let AnnotationType::Backtick(inner) = member else { continue };
+                        let AnnotationType::Simple(name) = inner.as_ref() else { continue };
+                        if !generic_names.contains(name) { continue; }
+                        let class = members.iter()
+                            .filter(|m| matches!(m, AnnotationType::Simple(_)))
+                            .find_map(|m| self.resolve_annotation_type_mut(m)?.case_insensitive_spelling(&literal))
+                            .and_then(|spelling| self.ir.classes.get(&spelling).copied());
+                        if let Some(class) = class {
+                            subs.insert(name.clone(), ValueType::Table(Some(class)));
+                            return;
+                        }
+                    }
+                }
                 // Try every union alternative. Each member may bind a different
                 // generic (e.g. `(fun(): T) | U` binds T from a function arg, U
                 // from a non-function arg), so we don't short-circuit.

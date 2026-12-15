@@ -95,6 +95,30 @@ pub(in crate::stub_gen) fn documented_functions(docs: &BlizzardApiDocs) -> HashS
 }
 
 
+/// Add to `docs` what only `newer` documents: the functions, events, structures and
+/// widget methods a test realm has before retail does. What both document stays as
+/// retail has it.
+pub(in crate::stub_gen) fn add_newly_documented(docs: &mut BlizzardApiDocs, newer: BlizzardApiDocs) {
+    let functions = documented_functions(docs);
+    docs.functions.extend(newer.functions.into_iter().filter(|f| !functions.contains(&f.qualified_name())));
+    let events: HashSet<String> = docs.events.iter().map(|e| e.literal_name.clone()).collect();
+    docs.events.extend(newer.events.into_iter().filter(|e| !events.contains(&e.literal_name)));
+    let structures: HashSet<String> = docs.structures.iter().map(|s| s.name.clone()).collect();
+    docs.structures.extend(newer.structures.into_iter().filter(|s| !structures.contains(&s.name)));
+    let predicates: HashSet<String> = docs.predicates.iter().map(|p| p.name.clone()).collect();
+    docs.predicates.extend(newer.predicates.into_iter().filter(|p| !predicates.contains(&p.name)));
+    for api in newer.script_objects {
+        match docs.script_objects.iter_mut().find(|known| known.name == api.name) {
+            Some(known) => {
+                let methods: HashSet<String> = known.functions.iter().map(|f| f.name.clone()).collect();
+                known.functions.extend(api.functions.into_iter().filter(|f| !methods.contains(&f.name)));
+            }
+            None => docs.script_objects.push(api),
+        }
+    }
+}
+
+
 /// The methods each mapped ScriptObject API in `docs` documents, as `(class, methods)`.
 pub(in crate::stub_gen) fn documented_widget_methods(docs: &BlizzardApiDocs) -> Vec<(&'static str, Vec<&str>)> {
     docs.script_objects.iter()

@@ -1,6 +1,6 @@
 //! WoW game flavor bitmask and helpers.
 //!
-//! We expose four opinionated flavors, the first three matching the folder
+//! We expose five opinionated flavors, the first three matching the folder
 //! names Blizzard uses in the WoW install directory:
 //!
 //!   - `retail` (0x1) — the live retail game
@@ -9,9 +9,13 @@
 //!   - `forever` (0x8) — World of Warcraft: Forever (game type `camelot`, alias
 //!     `forever`), a vanilla-era game on the retail client: it shares retail's
 //!     API, reports `WOW_PROJECT_CAMELOT`, and loads mainline-family TOCs and files
+//!   - `ptr` (0x10) — retail's Public Test Realm, running the next patch. Nothing
+//!     but the API tells it from retail: it reports `WOW_PROJECT_MAINLINE`, its
+//!     interface version will be retail's, and it loads the same TOCs and files
 //!
 //! During stub generation, flavor bitmasks are derived from API presence across
-//! BlizzardInterfaceResources branches (live / classic / classic_era / forever).
+//! BlizzardInterfaceResources branches (live / classic / classic_era / forever, and the test
+//! branch ahead of live).
 //!
 //! A mask of `0` means "no flavor data known" and is treated as available
 //! in all flavors to avoid false positives on unclassified APIs.
@@ -20,15 +24,23 @@ pub const FLAVOR_RETAIL: u8 = 0x1;
 pub const FLAVOR_CLASSIC: u8 = 0x2;
 pub const FLAVOR_CLASSIC_ERA: u8 = 0x4;
 pub const FLAVOR_FOREVER: u8 = 0x8;
-pub const FLAVOR_ALL: u8 = 0xF;
+pub const FLAVOR_PTR: u8 = 0x10;
+pub const FLAVOR_ALL: u8 = 0x1F;
+
+/// The flavors the game calls retail (`WOW_PROJECT_MAINLINE`, game type
+/// `standard`): the live realms and the PTR.
+pub const RETAIL_GAME: u8 = FLAVOR_RETAIL | FLAVOR_PTR;
 
 /// The flavors code targets when nothing declares otherwise: every flavor but
-/// Forever, which an addon targets only once it says so (a `flavors` config, or
-/// a Forever `## Interface:` version in its `.toc`).
-pub const IMPLICIT_FLAVORS: u8 = FLAVOR_ALL & !FLAVOR_FOREVER;
+/// Forever and the PTR, which an addon targets only once it says so (a `flavors`
+/// config or, for Forever, an `## Interface:` version in its `.toc`).
+pub const IMPLICIT_FLAVORS: u8 = FLAVOR_ALL & !(FLAVOR_FOREVER | FLAVOR_PTR);
+
+/// The flavor names a config's `flavors` takes, for messages.
+pub const FLAVOR_NAMES: &str = "retail, classic, classic_era, forever and ptr";
 
 /// Parse a user-provided flavor name to its bitmask bit. Returns `None` for
-/// unknown names. Only the four canonical names + `mainline` are accepted —
+/// unknown names. Only the five canonical names + `mainline` are accepted —
 /// no `wrath` / `cataclysm` / `mop` aliases, since those are all folded into
 /// `classic`.
 pub fn parse_flavor_name(name: &str) -> Option<u8> {
@@ -37,6 +49,7 @@ pub fn parse_flavor_name(name: &str) -> Option<u8> {
         "classic" => Some(FLAVOR_CLASSIC),
         "classic_era" => Some(FLAVOR_CLASSIC_ERA),
         "forever" => Some(FLAVOR_FOREVER),
+        "ptr" => Some(FLAVOR_PTR),
         _ => None,
     }
 }
@@ -55,7 +68,7 @@ pub fn parse_flavor_list(names: &[String]) -> u8 {
 /// WOW_PROJECT_* constant name → the flavors whose `WOW_PROJECT_ID` it is.
 pub fn wow_project_constant_flavor(name: &str) -> Option<u8> {
     match name {
-        "WOW_PROJECT_MAINLINE" => Some(FLAVOR_RETAIL),
+        "WOW_PROJECT_MAINLINE" => Some(RETAIL_GAME),
         "WOW_PROJECT_CAMELOT" => Some(FLAVOR_FOREVER),
         "WOW_PROJECT_CLASSIC" => Some(FLAVOR_CLASSIC_ERA),
         "WOW_PROJECT_BURNING_CRUSADE_CLASSIC"
@@ -67,15 +80,20 @@ pub fn wow_project_constant_flavor(name: &str) -> Option<u8> {
 }
 
 /// The `WOW_PROJECT_*` constants to compare `WOW_PROJECT_ID` against, joined with
-/// `or`, for a check that holds on exactly the flavors in `mask`: the inverse of
-/// [`wow_project_constant_flavor`]. `None` for an empty mask or one including
-/// the rolling Classic flavor, which spans several expansion constants.
-pub fn wow_project_constants_for(mask: u8) -> Option<Vec<&'static str>> {
+/// `or`, for a check that of the `active` flavors holds on exactly those in `mask`:
+/// the inverse of [`wow_project_constant_flavor`]. `None` for an empty mask, one
+/// including the rolling Classic flavor, which spans several expansion constants,
+/// and one telling retail from the PTR, which share a constant.
+pub fn wow_project_constants_for(mask: u8, active: u8) -> Option<Vec<&'static str>> {
+    let mask = mask & active;
     if mask & FLAVOR_ALL == 0 || mask & FLAVOR_CLASSIC != 0 {
         return None;
     }
+    if mask & RETAIL_GAME != 0 && mask & RETAIL_GAME != active & RETAIL_GAME {
+        return None;
+    }
     let constants = [
-        (FLAVOR_RETAIL, "WOW_PROJECT_MAINLINE"),
+        (RETAIL_GAME, "WOW_PROJECT_MAINLINE"),
         (FLAVOR_CLASSIC_ERA, "WOW_PROJECT_CLASSIC"),
         (FLAVOR_FOREVER, "WOW_PROJECT_CAMELOT"),
     ];
@@ -83,11 +101,12 @@ pub fn wow_project_constants_for(mask: u8) -> Option<Vec<&'static str>> {
 }
 
 /// Each flavor bit and its display name, in display order.
-const FLAVOR_DISPLAY_NAMES: [(u8, &str); 4] = [
+const FLAVOR_DISPLAY_NAMES: [(u8, &str); 5] = [
     (FLAVOR_RETAIL, "Retail"),
     (FLAVOR_CLASSIC, "Classic"),
     (FLAVOR_CLASSIC_ERA, "Classic Era"),
     (FLAVOR_FOREVER, "Forever"),
+    (FLAVOR_PTR, "PTR"),
 ];
 
 /// Render a flavor mask as a human-readable list: "Retail, Classic".
@@ -129,17 +148,17 @@ pub fn unsupported_flavors(active: u8, call: u8) -> u8 {
 /// stubs); the same bare API frequently remains the live, non-deprecated form
 /// on Classic / Classic Era (e.g. `GetMerchantItemInfo` is the current API on
 /// Classic, replaced only on retail by `C_MerchantFrame.GetItemInfo`). So a
-/// deprecation is treated as applying to retail — and to Forever, which runs
-/// the retail client — only. If per-flavor deprecation data ever becomes
+/// deprecation is treated as applying to retail — and to Forever and the PTR,
+/// which run the retail client — only. If per-flavor deprecation data ever becomes
 /// available, narrow this per function instead.
-pub const DEPRECATION_ORIGIN_FLAVORS: u8 = FLAVOR_RETAIL | FLAVOR_FOREVER;
+pub const DEPRECATION_ORIGIN_FLAVORS: u8 = RETAIL_GAME | FLAVOR_FOREVER;
 
 /// Decide whether a `@deprecated` warning should be suppressed for a call,
 /// given the addon's declared flavor set (`addon_flavors`) and the function's
 /// availability mask (`fn_flavors`).
 ///
 /// Returns true when the function is still **live** — available, and outside
-/// the deprecation-origin flavors (retail, Forever) — in at least one flavor the
+/// the deprecation-origin flavors (retail, Forever, PTR) — in at least one flavor the
 /// addon targets. There the bare API is the correct, non-deprecated form, so
 /// flagging it as deprecated is a false positive.
 ///
@@ -153,8 +172,8 @@ pub fn deprecation_suppressed(addon_flavors: u8, fn_flavors: u8) -> bool {
     addon_flavors & available & !DEPRECATION_ORIGIN_FLAVORS != 0
 }
 
-/// Secret values (patch 12.x) exist only on the retail client: retail and Forever.
-pub const SECRET_VALUE_FLAVORS: u8 = FLAVOR_RETAIL | FLAVOR_FOREVER;
+/// Secret values (patch 12.x) exist only on the retail client: retail, Forever and the PTR.
+pub const SECRET_VALUE_FLAVORS: u8 = RETAIL_GAME | FLAVOR_FOREVER;
 
 /// The flavor set a file's code runs under before any guard narrows it: the
 /// declared `flavors` config (`project_flavors`) when set, else the addon's
@@ -178,7 +197,8 @@ pub fn guard_base(project_flavors: u8, addon_flavors: u8) -> u8 {
 /// game flavor: `1.x` is Classic Era (vanilla) — except Forever's `1.60.x` line
 /// (`16001`), far above Classic Era's `1.15.x`; the `2.x`–`5.x` re-releases
 /// (TBC / Wrath / Cata / MoP Classic) are the rolling Classic; `6.x` and above
-/// is retail (currently `11.x` / `12.x`).
+/// is retail (currently `11.x` / `12.x`). The PTR's is the version retail gets
+/// next, so a number never declares the PTR.
 pub fn interface_number_flavor(n: u32) -> u8 {
     match n / 10000 {
         1 if n % 10000 >= 6000 => FLAVOR_FOREVER,
@@ -220,8 +240,8 @@ pub fn is_interface_header(key: &str) -> bool {
 /// `_Forever`) TOC.
 pub fn parse_toc_suffix(suffix: &str) -> Option<u8> {
     match suffix {
-        "Mainline" => Some(FLAVOR_RETAIL | FLAVOR_FOREVER),
-        "Standard" => Some(FLAVOR_RETAIL),
+        "Mainline" => Some(RETAIL_GAME | FLAVOR_FOREVER),
+        "Standard" => Some(RETAIL_GAME),
         "Camelot" | "Forever" => Some(FLAVOR_FOREVER),
         "Classic" => Some(FLAVOR_CLASSIC | FLAVOR_CLASSIC_ERA),
         "Vanilla" => Some(FLAVOR_CLASSIC_ERA),
@@ -235,13 +255,13 @@ pub fn parse_toc_suffix(suffix: &str) -> Option<u8> {
 /// expansion-specific names like `cata`, `wrath`, `vanilla`, etc.
 pub fn parse_game_type_name(name: &str) -> Option<u8> {
     match name.trim().to_ascii_lowercase().as_str() {
-        "mainline" => Some(FLAVOR_RETAIL | FLAVOR_FOREVER),
-        "standard" => Some(FLAVOR_RETAIL),
+        "mainline" => Some(RETAIL_GAME | FLAVOR_FOREVER),
+        "standard" => Some(RETAIL_GAME),
         "camelot" | "forever" => Some(FLAVOR_FOREVER),
         "classic" => Some(FLAVOR_CLASSIC | FLAVOR_CLASSIC_ERA),
         "vanilla" => Some(FLAVOR_CLASSIC_ERA),
         "cata" | "wrath" | "tbc" | "mists" => Some(FLAVOR_CLASSIC),
-        "plunderstorm" | "wowhack" => Some(FLAVOR_RETAIL),
+        "plunderstorm" | "wowhack" => Some(RETAIL_GAME),
         _ => None,
     }
 }
@@ -281,9 +301,9 @@ pub fn parse_game_type_list(names: &str) -> u8 {
 /// bit — `tbc`, `wrath`, `cata` and `mists` are all `FLAVOR_CLASSIC` — which is
 /// why exclusion works off these names instead of a parsed mask.
 const GAME_TYPE_LEAVES: &[(&str, u8)] = &[
-    ("standard", FLAVOR_RETAIL),
-    ("plunderstorm", FLAVOR_RETAIL),
-    ("wowhack", FLAVOR_RETAIL),
+    ("standard", RETAIL_GAME),
+    ("plunderstorm", RETAIL_GAME),
+    ("wowhack", RETAIL_GAME),
     ("camelot", FLAVOR_FOREVER),
     ("vanilla", FLAVOR_CLASSIC_ERA),
     ("tbc", FLAVOR_CLASSIC),
@@ -369,13 +389,13 @@ pub fn apply_load_game_type(base: u8, allow: u8, exclude: u8) -> u8 {
 
 /// `[Family]` variable expansions: each value and its flavor mask.
 pub const FAMILY_EXPANSIONS: &[(&str, u8)] = &[
-    ("Mainline", FLAVOR_RETAIL | FLAVOR_FOREVER),
+    ("Mainline", RETAIL_GAME | FLAVOR_FOREVER),
     ("Classic", FLAVOR_CLASSIC | FLAVOR_CLASSIC_ERA),
 ];
 
 /// `[Game]` variable expansions: each value and its flavor mask.
 pub const GAME_EXPANSIONS: &[(&str, u8)] = &[
-    ("Standard", FLAVOR_RETAIL),
+    ("Standard", RETAIL_GAME),
     ("Camelot", FLAVOR_FOREVER),
     ("Forever", FLAVOR_FOREVER),
     ("Vanilla", FLAVOR_CLASSIC_ERA),
@@ -413,6 +433,7 @@ mod tests {
         assert_eq!(parse_flavor_name("classic"), Some(FLAVOR_CLASSIC));
         assert_eq!(parse_flavor_name("classic_era"), Some(FLAVOR_CLASSIC_ERA));
         assert_eq!(parse_flavor_name("forever"), Some(FLAVOR_FOREVER));
+        assert_eq!(parse_flavor_name("ptr"), Some(FLAVOR_PTR));
         assert_eq!(parse_flavor_name("bogus"), None);
         // Former aliases are no longer accepted:
         assert_eq!(parse_flavor_name("wrath"), None);
@@ -425,22 +446,29 @@ mod tests {
 
     #[test]
     fn wow_project_constants() {
-        assert_eq!(wow_project_constant_flavor("WOW_PROJECT_MAINLINE"), Some(FLAVOR_RETAIL));
+        assert_eq!(wow_project_constant_flavor("WOW_PROJECT_MAINLINE"), Some(RETAIL_GAME));
         assert_eq!(wow_project_constant_flavor("WOW_PROJECT_CAMELOT"), Some(FLAVOR_FOREVER));
         assert_eq!(wow_project_constant_flavor("WOW_PROJECT_CLASSIC"), Some(FLAVOR_CLASSIC_ERA));
         assert_eq!(wow_project_constant_flavor("WOW_PROJECT_MISTS_CLASSIC"), Some(FLAVOR_CLASSIC));
 
-        assert_eq!(wow_project_constants_for(FLAVOR_RETAIL | FLAVOR_FOREVER),
+        let without_ptr = FLAVOR_ALL & !FLAVOR_PTR;
+        assert_eq!(wow_project_constants_for(FLAVOR_RETAIL | FLAVOR_FOREVER, without_ptr),
                    Some(vec!["WOW_PROJECT_MAINLINE", "WOW_PROJECT_CAMELOT"]));
-        assert_eq!(wow_project_constants_for(FLAVOR_CLASSIC_ERA | FLAVOR_FOREVER),
+        assert_eq!(wow_project_constants_for(FLAVOR_CLASSIC_ERA | FLAVOR_FOREVER, FLAVOR_ALL),
                    Some(vec!["WOW_PROJECT_CLASSIC", "WOW_PROJECT_CAMELOT"]));
-        assert_eq!(wow_project_constants_for(FLAVOR_RETAIL | FLAVOR_CLASSIC), None);
-        assert_eq!(wow_project_constants_for(0), None);
-        // The inverse of `wow_project_constant_flavor` for every flavor that has one.
-        for bit in [FLAVOR_RETAIL, FLAVOR_CLASSIC_ERA, FLAVOR_FOREVER] {
-            let constants = wow_project_constants_for(bit).unwrap();
+        assert_eq!(wow_project_constants_for(FLAVOR_RETAIL | FLAVOR_CLASSIC, FLAVOR_ALL), None);
+        assert_eq!(wow_project_constants_for(0, FLAVOR_ALL), None);
+        // Retail and the PTR share a constant, so it can't tell them apart...
+        assert_eq!(wow_project_constants_for(FLAVOR_RETAIL, FLAVOR_ALL), None);
+        assert_eq!(wow_project_constants_for(FLAVOR_PTR | FLAVOR_CLASSIC_ERA, FLAVOR_ALL), None);
+        // ...and covers both where they needn't be, or the one the code runs on.
+        assert_eq!(wow_project_constants_for(RETAIL_GAME, FLAVOR_ALL), Some(vec!["WOW_PROJECT_MAINLINE"]));
+        assert_eq!(wow_project_constants_for(FLAVOR_PTR, FLAVOR_PTR | FLAVOR_CLASSIC), Some(vec!["WOW_PROJECT_MAINLINE"]));
+        // The inverse of `wow_project_constant_flavor` for every constant it names.
+        for mask in [RETAIL_GAME, FLAVOR_CLASSIC_ERA, FLAVOR_FOREVER] {
+            let constants = wow_project_constants_for(mask, FLAVOR_ALL).unwrap();
             assert_eq!(constants.len(), 1);
-            assert_eq!(wow_project_constant_flavor(constants[0]), Some(bit));
+            assert_eq!(wow_project_constant_flavor(constants[0]), Some(mask));
         }
     }
 
@@ -475,7 +503,7 @@ mod tests {
         let s = format_flavor_list(FLAVOR_RETAIL | FLAVOR_CLASSIC);
         assert_eq!(s, "Retail, Classic");
         assert_eq!(format_flavor_list(FLAVOR_RETAIL | FLAVOR_FOREVER), "Retail, Forever");
-        assert_eq!(format_flavor_list(FLAVOR_ALL), "Retail, Classic, Classic Era, Forever");
+        assert_eq!(format_flavor_list(FLAVOR_ALL), "Retail, Classic, Classic Era, Forever, PTR");
     }
 
     #[test]
@@ -495,8 +523,8 @@ mod tests {
     #[test]
     fn toc_suffix_mapping() {
         // Forever falls back to `_Mainline` when there is no `_Camelot` TOC.
-        assert_eq!(parse_toc_suffix("Mainline"), Some(FLAVOR_RETAIL | FLAVOR_FOREVER));
-        assert_eq!(parse_toc_suffix("Standard"), Some(FLAVOR_RETAIL));
+        assert_eq!(parse_toc_suffix("Mainline"), Some(RETAIL_GAME | FLAVOR_FOREVER));
+        assert_eq!(parse_toc_suffix("Standard"), Some(RETAIL_GAME));
         assert_eq!(parse_toc_suffix("Camelot"), Some(FLAVOR_FOREVER));
         assert_eq!(parse_toc_suffix("Forever"), Some(FLAVOR_FOREVER));
         assert_eq!(parse_toc_suffix("Classic"), Some(FLAVOR_CLASSIC | FLAVOR_CLASSIC_ERA));
@@ -511,8 +539,8 @@ mod tests {
 
     #[test]
     fn game_type_name_mapping() {
-        assert_eq!(parse_game_type_name("mainline"), Some(FLAVOR_RETAIL | FLAVOR_FOREVER));
-        assert_eq!(parse_game_type_name("standard"), Some(FLAVOR_RETAIL));
+        assert_eq!(parse_game_type_name("mainline"), Some(RETAIL_GAME | FLAVOR_FOREVER));
+        assert_eq!(parse_game_type_name("standard"), Some(RETAIL_GAME));
         assert_eq!(parse_game_type_name("camelot"), Some(FLAVOR_FOREVER));
         assert_eq!(parse_game_type_name("forever"), Some(FLAVOR_FOREVER));
         assert_eq!(parse_game_type_name("classic"), Some(FLAVOR_CLASSIC | FLAVOR_CLASSIC_ERA));
@@ -521,20 +549,20 @@ mod tests {
         assert_eq!(parse_game_type_name("wrath"), Some(FLAVOR_CLASSIC));
         assert_eq!(parse_game_type_name("tbc"), Some(FLAVOR_CLASSIC));
         assert_eq!(parse_game_type_name("mists"), Some(FLAVOR_CLASSIC));
-        assert_eq!(parse_game_type_name("plunderstorm"), Some(FLAVOR_RETAIL));
-        assert_eq!(parse_game_type_name("wowhack"), Some(FLAVOR_RETAIL));
-        assert_eq!(parse_game_type_name("Mainline"), Some(FLAVOR_RETAIL | FLAVOR_FOREVER));
+        assert_eq!(parse_game_type_name("plunderstorm"), Some(RETAIL_GAME));
+        assert_eq!(parse_game_type_name("wowhack"), Some(RETAIL_GAME));
+        assert_eq!(parse_game_type_name("Mainline"), Some(RETAIL_GAME | FLAVOR_FOREVER));
         assert_eq!(parse_game_type_name("bogus"), None);
     }
 
     #[test]
     fn game_type_list_parsing() {
-        assert_eq!(parse_game_type_list("standard, vanilla"), FLAVOR_RETAIL | FLAVOR_CLASSIC_ERA);
-        assert_eq!(parse_game_type_list("mainline, vanilla"), FLAVOR_RETAIL | FLAVOR_FOREVER | FLAVOR_CLASSIC_ERA);
-        assert_eq!(parse_game_type_list("standard, camelot"), FLAVOR_RETAIL | FLAVOR_FOREVER);
+        assert_eq!(parse_game_type_list("standard, vanilla"), RETAIL_GAME | FLAVOR_CLASSIC_ERA);
+        assert_eq!(parse_game_type_list("mainline, vanilla"), RETAIL_GAME | FLAVOR_FOREVER | FLAVOR_CLASSIC_ERA);
+        assert_eq!(parse_game_type_list("standard, camelot"), RETAIL_GAME | FLAVOR_FOREVER);
         assert_eq!(parse_game_type_list("classic"), FLAVOR_CLASSIC | FLAVOR_CLASSIC_ERA);
         assert_eq!(parse_game_type_list("bogus"), 0);
-        assert_eq!(parse_game_type_list("standard, bogus"), FLAVOR_RETAIL);
+        assert_eq!(parse_game_type_list("standard, bogus"), RETAIL_GAME);
         // Blizzard's TOCs also separate with plain whitespace.
         assert_eq!(parse_game_type_list("vanilla tbc wrath"), FLAVOR_CLASSIC_ERA | FLAVOR_CLASSIC);
         assert_eq!(parse_game_type_list("tbc,  wrath"), FLAVOR_CLASSIC);
@@ -555,12 +583,12 @@ mod tests {
                    FLAVOR_CLASSIC | FLAVOR_CLASSIC_ERA);
         // Family names count as all of their members.
         assert_eq!(parse_excluded_flavors("classic"), FLAVOR_CLASSIC | FLAVOR_CLASSIC_ERA);
-        assert_eq!(parse_excluded_flavors("mainline"), FLAVOR_RETAIL | FLAVOR_FOREVER);
+        assert_eq!(parse_excluded_flavors("mainline"), RETAIL_GAME | FLAVOR_FOREVER);
         // Forever is the one game type behind its bit; excluding every retail
         // game type leaves it loading.
         assert_eq!(parse_excluded_flavors("camelot"), FLAVOR_FOREVER);
         assert_eq!(parse_excluded_flavors("Forever"), FLAVOR_FOREVER);
-        assert_eq!(parse_excluded_flavors("standard, plunderstorm, wowhack"), FLAVOR_RETAIL);
+        assert_eq!(parse_excluded_flavors("standard, plunderstorm, wowhack"), RETAIL_GAME);
         // `standard` leaves the event game types, which share the retail bit.
         assert_eq!(parse_excluded_flavors("standard"), 0);
         assert_eq!(parse_excluded_flavors("classic, camelot"),
@@ -577,7 +605,7 @@ mod tests {
         // Allow-list narrows; exclude removes.
         assert_eq!(apply_load_game_type(FLAVOR_ALL, FLAVOR_RETAIL, 0), FLAVOR_RETAIL);
         assert_eq!(apply_load_game_type(FLAVOR_ALL, 0, FLAVOR_CLASSIC_ERA),
-                   FLAVOR_RETAIL | FLAVOR_CLASSIC | FLAVOR_FOREVER);
+                   RETAIL_GAME | FLAVOR_CLASSIC | FLAVOR_FOREVER);
         // Exclude wins over allow when both name the same flavor.
         assert_eq!(apply_load_game_type(FLAVOR_ALL, FLAVOR_RETAIL, FLAVOR_RETAIL), 0);
         // Exclusion is clamped to the base flavors.

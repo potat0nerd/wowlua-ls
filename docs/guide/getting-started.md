@@ -188,7 +188,7 @@ Workspace settings and project files can't set either one: it names a program to
 Open a WoW addon folder in your editor. wowlua-ls will automatically:
 
 1. Scan all `.lua`, `.xml`, and `.toc` files in the workspace
-2. Load the built-in WoW API stubs (retail, classic, classic era, and WoW Forever)
+2. Load the built-in WoW API stubs (retail, its PTR, classic, classic era, and WoW Forever)
 3. Resolve cross-file classes, globals, and addon namespaces
 4. Extract frame and template types from XML files
 5. Provide [interactive editing support](/guide/toc-files) for TOC files

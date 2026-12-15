@@ -3064,10 +3064,8 @@ impl<'a> Analysis<'a> {
                             has_unresolvable = true;
                         }
                     }
-                    if has_unresolvable && skip_primary
-                        && !types.contains(&ValueType::Any)
-                    {
-                        types.push(ValueType::Any);
+                    if has_unresolvable {
+                        super::widen_untyped_write(&mut types, skip_primary);
                     }
                     if types.is_empty() { None } else { Some(ValueType::make_union(types)) }
                 });
@@ -5597,14 +5595,12 @@ impl<'a> Analysis<'a> {
                             has_unresolvable = true;
                         }
                     }
-                    // If the primary was a nil placeholder (skipped) and
-                    // any reassignment couldn't be resolved, the field
-                    // could hold any type — widen to Any.
-                    if has_unresolvable && skip_primary
-                        && !field_types.contains(&ValueType::Any)
-                    {
-                        field_types.push(ValueType::Any);
-                    } else if has_unresolvable && has_extras {
+                    if has_unresolvable {
+                        let mut own = field_types.split_off(pre_len);
+                        super::widen_untyped_write(&mut own, skip_primary);
+                        field_types.extend(own);
+                    }
+                    if has_unresolvable && has_extras && !skip_primary {
                         // The primary resolved (e.g. a `function() end`
                         // placeholder) but a reassignment couldn't. Don't let a
                         // placeholder function lock the field's callable type to

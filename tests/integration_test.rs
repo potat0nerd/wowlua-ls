@@ -3886,6 +3886,15 @@ fn flavor_filter_multi_flavor() {
 }
 
 #[test]
+fn flavor_filter_ptr_config() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/flavor-filter/ptr-config/test.lua",
+        with_stubs: true,
+        scan_dir: None,
+    });
+}
+
+#[test]
 fn flavor_filter_wow_project_guard() {
     run_annotation_tests(&TestConfig {
         lua_file: "tests/flavor-filter/wow-project-guard/test.lua",
@@ -7823,7 +7832,7 @@ fn quick_fix_wrong_flavor_api_wraps_in_guard() {
 #[test]
 fn quick_fix_wrong_flavor_api_guard_follows_active_flavors() {
     use lsp_types::{DiagnosticSeverity, NumberOrString, Position, Range, Uri};
-    use wowlua_ls::flavor::{FLAVOR_CLASSIC, FLAVOR_CLASSIC_ERA, FLAVOR_FOREVER, FLAVOR_RETAIL};
+    use wowlua_ls::flavor::{FLAVOR_CLASSIC, FLAVOR_CLASSIC_ERA, FLAVOR_FOREVER, FLAVOR_PTR, FLAVOR_RETAIL};
     // The guard keeps each flavor the call runs under that has the API, one
     // `WOW_PROJECT_*` constant per flavor, so it never names a flavor the
     // project doesn't target.
@@ -7870,6 +7879,11 @@ fn quick_fix_wrong_flavor_api_guard_follows_active_flavors() {
     let guarded = "if WOW_PROJECT_ID ~= WOW_PROJECT_CLASSIC then\n    C_Foo.Bar()\nend\n";
     assert_eq!(guard_for(guarded, not_classic, "Forever", "Retail, Classic Era").as_deref(),
         Some("if WOW_PROJECT_ID ~= WOW_PROJECT_CLASSIC then\n    if WOW_PROJECT_ID == WOW_PROJECT_MAINLINE then\n        C_Foo.Bar()\n    end\nend\n"));
+    // Retail and the PTR both report `WOW_PROJECT_MAINLINE`: it guards an API both
+    // have, and no guard is offered for one only the PTR does.
+    assert_eq!(guard_for(call, FLAVOR_RETAIL | FLAVOR_PTR | FLAVOR_CLASSIC, "Classic", "Retail, PTR"),
+        wrapped("WOW_PROJECT_ID == WOW_PROJECT_MAINLINE"));
+    assert_eq!(guard_for(call, FLAVOR_RETAIL | FLAVOR_PTR, "Retail", "PTR"), None);
     // No one constant covers the rolling Classic flavor.
     assert_eq!(guard_for(call, FLAVOR_RETAIL | FLAVOR_CLASSIC, "Retail", "Classic, Classic Era"), None);
 }
@@ -7967,6 +7981,34 @@ fn quick_fix_secret_wraps_statement_in_guard() {
     let edit = find_action_edit(&actions, "Guard with `canaccessvalue(hp)`").expect("expected a secret guard fix");
     assert_eq!(apply_text_edit(src, edit),
         "---@type secret<number>\nlocal hp\nif canaccessvalue(hp) then\n    if hp > 0 then\n        doStuff()\n    end\nend\n");
+}
+
+#[test]
+fn quick_fix_secret_any_names_the_any_operand() {
+    // Beside a value typed secret, the `any` one is named only where `any` is checked.
+    let src = "---@type any\nlocal id\n---@type secret<number>\nlocal hp\nf(id == 5, hp > 0)\n";
+    let (tree, analysis) = build_analysis_for_quickfix(src);
+    let uri: lsp_types::Uri = "file:///test.lua".parse().unwrap();
+    let fixed = |code: &str| {
+        let diag = find_lsp_diagnostic(src, &tree, &analysis, code).expect(code);
+        let actions = lsp::compute_quick_fixes(&uri, src, &diag, Some((&tree, &analysis)), None);
+        apply_text_edit(src, find_action_edit(&actions, "Guard with").expect("expected a secret guard fix"))
+    };
+    let secret_only = fixed("secret-comparison");
+    assert!(secret_only.contains("if canaccessvalue(hp) then"), "{secret_only}");
+    let both = fixed("secret-any");
+    assert!(both.contains("if canaccessallvalues(") && both.contains("id") && both.contains("hp"), "{both}");
+}
+
+#[test]
+fn quick_fix_secret_any_names_an_element() {
+    let src = "---@type any[]\nlocal list\nif list[1] == true then f() end\n";
+    let (tree, analysis) = build_analysis_for_quickfix(src);
+    let uri: lsp_types::Uri = "file:///test.lua".parse().unwrap();
+    let diag = find_lsp_diagnostic(src, &tree, &analysis, "secret-any").expect("expected a secret-any diagnostic");
+    let actions = lsp::compute_quick_fixes(&uri, src, &diag, Some((&tree, &analysis)), None);
+    let edit = find_action_edit(&actions, "Guard with `canaccessvalue(list[1])`").expect("expected a secret guard fix");
+    assert!(apply_text_edit(src, edit).contains("if canaccessvalue(list[1]) then"));
 }
 
 #[test]
@@ -9912,6 +9954,25 @@ fn secrets_guards_no_config() {
     // still scope the diagnostics (they narrow from `flavor::guard_base`).
     run_annotation_tests(&TestConfig {
         lua_file: "tests/secrets/guards-no-config/test.lua",
+        with_stubs: true,
+        scan_dir: None,
+    });
+}
+
+#[test]
+fn secrets_any() {
+    // `secret-any`: `any` values are held to the rules for secrets until guarded.
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/secrets/any/test.lua",
+        with_stubs: true,
+        scan_dir: None,
+    });
+}
+
+#[test]
+fn index_any() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/index-any/test.lua",
         with_stubs: true,
         scan_dir: None,
     });

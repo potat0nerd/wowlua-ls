@@ -172,7 +172,7 @@ fn substitute_annotation_type_inner(
 /// or any serialized type changes shape — or when serialized data changes
 /// meaning, like a new flavor bit in the `flavors` masks.
 pub const BLOB_MAGIC: u32 = 0x574F575F; // "WOW_"
-pub const BLOB_VERSION: u32 = 51;
+pub const BLOB_VERSION: u32 = 52;
 
 /// Wrapper for the precomputed stubs blob: the PreResolvedGlobals, plus what the
 /// workspace scans read of the stub declarations it was built from.
@@ -1744,7 +1744,7 @@ fn is_typed_field_write(g: &crate::annotations::ExternalGlobal) -> bool {
 }
 
 fn is_framexml_path(path: &Option<std::path::PathBuf>) -> bool {
-    path.as_ref().is_some_and(|p| p.to_string_lossy().contains("/Annotations/FrameXML/"))
+    path.as_ref().is_some_and(|p| p.to_string_lossy().replace('\\', "/").contains("/Annotations/FrameXML/"))
 }
 
 struct GlobalLookupCtx<'a> {

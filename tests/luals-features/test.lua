@@ -115,3 +115,44 @@ print("a\tb")
 --     ^ hover: (string) 3 characters
 print("é")
 --     ^ hover: (string) 1 characters, 2 bytes
+
+-- ── Callbacks: the arguments each caller passes ──
+
+local ticker = { count = 0 }
+function ticker:Tick() self.count = self.count + 1 end
+
+-- `After` calls its callback with nothing, `NewTimer` with the timer.
+C_Timer.After(1, ticker.Tick)
+--                      ^ diag: method-without-self
+C_Timer.After(1, function() ticker:Tick() end)
+
+---@param onDone fun()
+---@param onValue fun(value: table)
+---@param onEither? fun()|string
+local function runLater(onDone, onValue, onEither) onDone(); onValue({}); print(onEither) end
+runLater(ticker.Tick, ticker.Tick, "Tick")
+--              ^ diag: method-without-self
+runLater(print, print, ticker.Tick)
+--                            ^ diag: method-without-self
+
+---@class SecureState
+---@field step number
+
+---@param owner Frame
+---@param state SecureState
+---@return number
+local function onSecure(owner, state) return state.step + owner:GetWidth() end
+
+---@type SecureState
+local secureState = { step = 1 }
+local secureResult = securecallfunction(onSecure, UIParent, secureState)
+--    ^ hover: (local) secureResult: number
+local secureOther = securecall(onSecure, UIParent, secureState)
+--    ^ hover: (local) secureOther: number
+securecall("ToggleBackpack", 1, "x")
+print(secureResult, secureOther)
+
+-- A frame type in another case is that frame type, as `CreateFrame` reads it.
+local upperFrame = CreateFrame("BUTTON")
+--    ^ hover: (local) upperFrame: Button {
+print(upperFrame)

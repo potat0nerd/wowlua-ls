@@ -70,6 +70,20 @@ impl AnalysisResult {
         super::structural_mismatch_details_impl(&self.ir, &self.resolved_expr_cache, actual, expected)
     }
 
+    /// [`Self::structural_mismatch_details`] for a value inside a table being described,
+    /// where a `{field: type}` shape explains a mismatch as a class does.
+    pub fn nested_mismatch_details(&self, actual: &ValueType, expected: &ValueType) -> Option<Vec<super::StructuralMismatchDetail>> {
+        if let (ValueType::Table(Some(a)), ValueType::Table(Some(b))) = (actual, &expected.strip_nil())
+            && self.table(*a).class_name.is_none()
+            && self.table(*b).class_name.is_none()
+            && !self.table(*b).fields.is_empty()
+        {
+            let details = super::check_fields_impl(&self.ir, &self.resolved_expr_cache, *a, *b);
+            return (!details.is_empty()).then_some(details);
+        }
+        self.structural_mismatch_details(actual, expected)
+    }
+
     pub fn check_excess_structural_fields(
         &self,
         excess_inject: &mut Vec<InjectFieldCheck>,

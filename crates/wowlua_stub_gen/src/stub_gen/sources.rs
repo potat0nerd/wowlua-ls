@@ -176,11 +176,16 @@ pub(in crate::stub_gen) fn urlencoding(s: &str) -> String {
 
 
 impl ResourceCommits {
-    /// Look up the commit each of `RESOURCE_BRANCHES` points to now.
-    pub(in crate::stub_gen) fn resolve() -> Result<Self, String> {
+    /// Look up the commit each of `RESOURCE_BRANCHES`, and the `ptr` branch, points
+    /// to now.
+    pub(in crate::stub_gen) fn resolve(ptr: &str) -> Result<Self, String> {
+        let mut branches = RESOURCE_BRANCHES.to_vec();
+        if !branches.contains(&ptr) {
+            branches.push(ptr);
+        }
         let output = git_network_command(HTTP_STALL_TIMEOUT)
             .args(["ls-remote", "--heads", BLIZZARD_RESOURCES_REPO])
-            .args(RESOURCE_BRANCHES)
+            .args(&branches)
             .output()
             .map_err(|e| format!("git ls-remote {BLIZZARD_RESOURCES_REPO}: {e}"))?;
         if !output.status.success() {
@@ -189,10 +194,10 @@ impl ResourceCommits {
                 String::from_utf8_lossy(&output.stderr).trim(),
             ));
         }
-        parse_ls_remote_heads(&String::from_utf8_lossy(&output.stdout), RESOURCE_BRANCHES).map(Self)
+        parse_ls_remote_heads(&String::from_utf8_lossy(&output.stdout), &branches).map(Self)
     }
 
-    /// `(branch, commit)` for each of `RESOURCE_BRANCHES`, in order.
+    /// `(branch, commit)` for each branch, in order.
     pub(in crate::stub_gen) fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
         self.0.iter().map(|(branch, commit)| (branch.as_str(), commit.as_str()))
     }
@@ -201,9 +206,81 @@ impl ResourceCommits {
     pub(in crate::stub_gen) fn fetch(&self, branch: &str, file: &str) -> Result<String, String> {
         let (_, commit) = self.0.iter()
             .find(|(b, _)| b == branch)
-            .unwrap_or_else(|| panic!("{branch} is not one of RESOURCE_BRANCHES"));
+            .unwrap_or_else(|| panic!("{branch} is not a resolved branch"));
         fetch_url(&RESOURCE_URL_TEMPLATE.replace("{commit}", commit).replace("{file}", file), None)
     }
+}
+
+
+/// What the branch diff reads of the PTR besides its BlizzardInterfaceResources files.
+pub(in crate::stub_gen) struct PtrBranch<'a> {
+    pub branch: &'a str,
+    /// The functions its docs document.
+    pub documented: HashSet<String>,
+    /// The functions its deprecation fallbacks define (`deprecation_fallbacks`).
+    pub fallbacks: HashSet<String>,
+}
+
+
+/// The functions `ui_dir`'s `Deprecated` AddOns define for the retail client: an API a
+/// patch takes out of C stays callable there for a while (`BNIsSelf = C_BattleNet.IsSelf`),
+/// and GlobalAPI.lua doesn't list it.
+pub(in crate::stub_gen) fn deprecation_fallbacks(ui_dir: &Path) -> HashSet<String> {
+    let Ok(addons) = std::fs::read_dir(ui_dir.join("Interface").join("AddOns")) else { return HashSet::default() };
+    let mut paths = Vec::new();
+    for addon in addons.flatten().filter(|a| a.file_name().to_string_lossy().contains("Deprecated")) {
+        collect_lua_paths(&addon.path(), &mut paths);
+    }
+    paths.iter()
+        .filter(|path| !path.components().any(|part| part.as_os_str() == "Classic"))
+        .filter_map(|path| std::fs::read_to_string(path).ok())
+        .flat_map(|source| parse_fallback_names(&source))
+        .collect()
+}
+
+
+/// The globals and namespace functions a deprecation file defines at its top level or
+/// inside its `do` blocks, by qualified name.
+pub(in crate::stub_gen) fn parse_fallback_names(source: &str) -> Vec<String> {
+    let definition = regex_lite::Regex::new(r"(?m)^\s*(?:function\s+([A-Za-z_][\w.]*)\s*\(|([A-Za-z_][\w.]*)\s*=[^=])").unwrap();
+    definition.captures_iter(source)
+        .filter_map(|found| found.get(1).or_else(|| found.get(2)))
+        .map(|name| name.as_str().to_string())
+        .collect()
+}
+
+
+/// The branch of both sources with the PTR's next patch: whichever of `TEST_BRANCHES`
+/// is furthest ahead of `live`, or `live` itself while none is (between test cycles
+/// they keep builds retail has passed, which would make new retail APIs look removed).
+pub(in crate::stub_gen) fn newest_test_branch() -> Result<&'static str, String> {
+    let version = |branch: &str| {
+        let text = fetch_url(&UI_VERSION_URL_TEMPLATE.replace("{branch}", branch), None)
+            .map_err(|e| format!("wow-ui-source {branch}/version.txt: {e}"))?;
+        parse_patch_version(&text).ok_or_else(|| format!("wow-ui-source {branch}/version.txt: no version in {text:?}"))
+    };
+    let live = version("live")?;
+    let mut tests = Vec::new();
+    for &branch in TEST_BRANCHES {
+        tests.push((branch, version(branch)?));
+    }
+    Ok(furthest_ahead(live, &tests))
+}
+
+
+/// The branch of `tests` with the highest patch above `live`'s, else `live`.
+pub(in crate::stub_gen) fn furthest_ahead(live: [u32; 3], tests: &[(&'static str, [u32; 3])]) -> &'static str {
+    tests.iter()
+        .filter(|(_, patch)| *patch > live)
+        .max_by_key(|(_, patch)| *patch)
+        .map_or("live", |(branch, _)| branch)
+}
+
+
+/// The patch of a `12.2.0.71371` client version, without its build number.
+pub(in crate::stub_gen) fn parse_patch_version(text: &str) -> Option<[u32; 3]> {
+    let mut parts = text.trim().split('.').map(|part| part.parse().ok());
+    Some([parts.next()??, parts.next()??, parts.next()??])
 }
 
 
@@ -781,20 +858,26 @@ pub(in crate::stub_gen) fn parse_lua_enum_le_values(content: &str) -> HashMap<St
 /// `documented_methods` as `(class, methods)` per ScriptObject API (see
 /// [`documented_widget_method_keys`]). So do the `lua_widget_methods` (`Type:Method`)
 /// retail defines in Lua, which its WidgetAPI.lua doesn't list.
+///
+/// `ptr` is the PTR's branch; the functions its docs document count as the PTR's the same
+/// way, as do retail's that it keeps as deprecation fallbacks.
 pub(in crate::stub_gen) fn fetch_branch_resources(
     stubs_dir: &Path,
     documented_functions: &HashSet<String>,
     documented_methods: &[(&str, Vec<&str>)],
     lua_widget_methods: &HashSet<String>,
     resources: &ResourceCommits,
+    ptr: &PtrBranch<'_>,
 ) -> BranchResourceData {
     use crate::flavor::FLAVOR_RETAIL;
+    let (ptr_branch, ptr_documented) = (ptr.branch, &ptr.documented);
+    let ptr_fallbacks = &ptr.fallbacks;
     log::info!("Downloading BlizzardInterfaceResources (parallel)...");
 
-    // Fetch resources in parallel: 4 branches × 2 file types (GlobalAPI, FrameXML)
+    // Fetch resources in parallel: 5 branches × 2 file types (GlobalAPI, FrameXML)
     let specs: &[(&str, &str)] = &[
-        ("live", "GlobalAPI.lua"), ("classic_era", "GlobalAPI.lua"), ("classic", "GlobalAPI.lua"), ("forever", "GlobalAPI.lua"),
-        ("live", "FrameXML.lua"),  ("classic_era", "FrameXML.lua"),  ("classic", "FrameXML.lua"),  ("forever", "FrameXML.lua"),
+        ("live", "GlobalAPI.lua"), ("classic_era", "GlobalAPI.lua"), ("classic", "GlobalAPI.lua"), ("forever", "GlobalAPI.lua"), (ptr_branch, "GlobalAPI.lua"),
+        ("live", "FrameXML.lua"),  ("classic_era", "FrameXML.lua"),  ("classic", "FrameXML.lua"),  ("forever", "FrameXML.lua"),  (ptr_branch, "FrameXML.lua"),
     ];
     let results: Vec<HashSet<String>> = std::thread::scope(|s| {
         let handles: Vec<_> = specs.iter()
@@ -806,16 +889,20 @@ pub(in crate::stub_gen) fn fetch_branch_resources(
         .filter(|(_, names)| names.is_empty())
         .map(|((branch, file), _)| format!("{branch}/{file}"))
         .collect();
-    // Unpack: [retail, classic_era, classic, forever] × [GlobalAPI, FrameXML]
-    let [retail, classic_era, classic, forever,
-         retail_fxml, classic_era_fxml, classic_fxml, forever_fxml]: [_; 8] =
+    // Unpack: [retail, classic_era, classic, forever, ptr] × [GlobalAPI, FrameXML]
+    let [retail, classic_era, classic, forever, ptr,
+         retail_fxml, classic_era_fxml, classic_fxml, forever_fxml, ptr_fxml]: [_; 10] =
         results.try_into().unwrap();
 
     // Retail global name universe: GlobalAPI ∪ FrameXML
     let retail_all_names: HashSet<String> = retail.union(&retail_fxml).cloned().collect();
     log::info!("  Retail globals from BlizzardInterfaceResources: {} names", retail_all_names.len());
 
-    let retail_present = retail_presence(&retail, documented_functions, &[&classic, &classic_era, &forever]);
+    let retail_present = retail_presence(&retail, documented_functions, &[&classic, &classic_era, &forever, &ptr]);
+    // What only the PTR documents is the PTR's even before any dump lists it.
+    let mut ptr_present = retail_presence(&ptr, ptr_documented, &[&retail, &classic, &classic_era, &forever]);
+    ptr_present.extend(ptr_documented.difference(documented_functions).cloned());
+    ptr_present.extend(ptr_fallbacks.intersection(&retail_present).cloned());
 
     // Flavor map for GlobalAPI.lua names, present where either file lists them (see doc comment)
     let flavor_map = compute_flavor_map(&[
@@ -823,17 +910,18 @@ pub(in crate::stub_gen) fn fetch_branch_resources(
         (FLAVOR_CLASSIC, &classic, &classic_fxml),
         (FLAVOR_CLASSIC_ERA, &classic_era, &classic_era_fxml),
         (FLAVOR_FOREVER, &forever, &forever_fxml),
+        (FLAVOR_PTR, &ptr_present, &ptr_fxml),
     ]);
     log::info!("  Flavor map: {} non-universal entries", flavor_map.len());
 
     // Classic-only API diff
-    let mut all_classic_only: Vec<_> = classic_era.iter().chain(&classic).chain(&forever)
+    let mut all_classic_only: Vec<_> = classic_era.iter().chain(&classic).chain(&forever).chain(&ptr)
         .filter(|name| !retail_present.contains(*name))
         .cloned().collect::<HashSet<_>>().into_iter().collect();
     all_classic_only.sort();
     log::info!("  Found {} classic-only APIs", all_classic_only.len());
 
-    let mut classic_only_fxml: Vec<_> = classic_era_fxml.iter().chain(&classic_fxml).chain(&forever_fxml)
+    let mut classic_only_fxml: Vec<_> = classic_era_fxml.iter().chain(&classic_fxml).chain(&forever_fxml).chain(&ptr_fxml)
         .filter(|name| !retail_fxml.contains(*name))
         .cloned().collect::<HashSet<_>>().into_iter().collect();
     classic_only_fxml.sort();
@@ -861,15 +949,16 @@ pub(in crate::stub_gen) fn fetch_branch_resources(
     // WidgetAPI.lua lists per-type method names; methods absent from retail but
     // present in classic branches need stubs added to the GameTooltip class etc.
     log::info!("Downloading WidgetAPI.lua for all branches (parallel)...");
-    let (widget_live, widget_classic_era, widget_classic, widget_forever) = std::thread::scope(|s| {
+    let (widget_live, widget_classic_era, widget_classic, widget_forever, widget_ptr) = std::thread::scope(|s| {
         let h1 = s.spawn(|| fetch_widget_api(resources, "live"));
         let h2 = s.spawn(|| fetch_widget_api(resources, "classic_era"));
         let h3 = s.spawn(|| fetch_widget_api(resources, "classic"));
         let h4 = s.spawn(|| fetch_widget_api(resources, "forever"));
-        (h1.join().unwrap(), h2.join().unwrap(), h3.join().unwrap(), h4.join().unwrap())
+        let h5 = s.spawn(|| fetch_widget_api(resources, ptr_branch));
+        (h1.join().unwrap(), h2.join().unwrap(), h3.join().unwrap(), h4.join().unwrap(), h5.join().unwrap())
     });
     for (branch, methods) in [
-        ("live", &widget_live), ("classic_era", &widget_classic_era), ("classic", &widget_classic), ("forever", &widget_forever),
+        ("live", &widget_live), ("classic_era", &widget_classic_era), ("classic", &widget_classic), ("forever", &widget_forever), (ptr_branch, &widget_ptr),
     ] {
         if methods.is_empty() {
             empty_resources.push(format!("{branch}/WidgetAPI.lua"));
@@ -882,7 +971,7 @@ pub(in crate::stub_gen) fn fetch_branch_resources(
     let existing_widget_methods = get_existing_names_with(stubs_dir, &colon_method_re, replaced_vendor_files);
     log::info!("  Existing widget methods in stubs: {}", existing_widget_methods.len());
 
-    // Compute classic-only widget methods: present in (classic_era ∪ classic ∪ forever)
+    // Compute classic-only widget methods: present in (classic_era ∪ classic ∪ forever ∪ ptr)
     // but absent from retail WidgetAPI.lua AND absent from vendor stubs (which cover
     // retail APIs not listed in retail's WidgetAPI.lua, like GameTooltip:SetHyperlink).
     //
@@ -895,6 +984,7 @@ pub(in crate::stub_gen) fn fetch_branch_resources(
         let all_widget_types: HashSet<String> = widget_classic_era.keys()
             .chain(widget_classic.keys())
             .chain(widget_forever.keys())
+            .chain(widget_ptr.keys())
             .cloned()
             .collect();
         let empty_set: HashSet<String> = HashSet::default();
@@ -904,6 +994,7 @@ pub(in crate::stub_gen) fn fetch_branch_resources(
                 (FLAVOR_CLASSIC_ERA, widget_classic_era.get(type_name).unwrap_or(&empty_set)),
                 (FLAVOR_CLASSIC, widget_classic.get(type_name).unwrap_or(&empty_set)),
                 (FLAVOR_FOREVER, widget_forever.get(type_name).unwrap_or(&empty_set)),
+                (FLAVOR_PTR, widget_ptr.get(type_name).unwrap_or(&empty_set)),
             ];
             let retail_methods = widget_live.get(type_name).unwrap_or(&empty_set);
 

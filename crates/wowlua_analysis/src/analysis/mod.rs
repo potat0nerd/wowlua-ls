@@ -80,7 +80,8 @@ pub enum AccessKind {
     Call,
 }
 
-/// A value that is indexed or called, for `secret-access`.
+/// A value that is indexed (read or written) or called, for `secret-access` and
+/// `index-any`.
 #[derive(Debug, Clone, Copy)]
 pub struct AccessSite {
     /// The indexed value, or the callee.
@@ -89,6 +90,8 @@ pub struct AccessSite {
     pub start: u32,
     pub end: u32,
     pub kind: AccessKind,
+    /// On the left of an assignment: `t`, and `t.x`, in `t.x.y = v`.
+    pub in_target: bool,
 }
 
 /// A tracked condition site for `redundant-condition` diagnostics.
@@ -1106,6 +1109,9 @@ pub struct Ir {
     /// as their names' starts: the argument is more than that type, so
     /// `undefined-field` leaves them alone.
     pub reads_beyond_inferred_params: HashMap<SymbolIndex, Vec<u32>>,
+    /// Unannotated parameters whose type backward inference guessed from how the
+    /// body uses them: a hint, not something the author declared.
+    pub body_typed_params: HashSet<SymbolIndex>,
     /// The `[k] = v` constructors among those written over the scan's type
     /// (`mark_unknown_element_tables`), or to a field other files read through the
     /// table-field harvest (`mark_harvested_field_maps`). Their writes type their
@@ -1245,6 +1251,20 @@ pub enum SlotWrites {
     Own(Option<ExprId>),
     /// The other files' writes, else the scan's value for it.
     Scanned(Option<ExprId>),
+}
+
+/// Widen the types a field's writes give it, where one of them has no known type:
+/// the field could hold anything when the others only say `nil` (`self.cb = cb`,
+/// cleared with `self.cb = nil`), or when its `nil` initializer was skipped
+/// ([`field_union_exprs`]). `types` are the field's own.
+pub fn widen_untyped_write(types: &mut Vec<ValueType>, skip_primary: bool) {
+    let only_nil = !types.is_empty() && types.iter().all(|ty| *ty == ValueType::Nil);
+    if only_nil {
+        types.clear();
+    }
+    if (only_nil || skip_primary) && !types.contains(&ValueType::Any) {
+        types.push(ValueType::Any);
+    }
 }
 
 /// The writes a field with `primary` and `extras` unions, given whether a `nil`
@@ -2754,6 +2774,14 @@ impl Ir {
                 own.retain(|&e| !resolve(e).is_some_and(|ty| shapeless(&ty)));
             }
             let all = own.into_iter().chain(others).collect::<Vec<_>>();
+            // Resets beside a write of what the file can't type (`self.cb = cb` with an
+            // untyped `cb`), and no other file's: the field holds that too.
+            if others.is_none() && !all.is_empty()
+                && writes.iter().any(|&e| !self.self_reads.contains(&e) && resolve(e).is_none())
+                && all.iter().all(|&e| matches!(resolve(e), Some(ValueType::Nil)))
+            {
+                return (writes, true);
+            }
             // Nothing saying more than `any` but resets: the workspace's value, as
             // other files read it.
             if primary.is_external() && all.iter().all(|&e| matches!(self.expr(e), Expr::Literal(ValueType::Nil))) {
@@ -5420,6 +5448,7 @@ impl<'a> Analysis<'a> {
                 deferred_element_writes: Vec::new(),
                 unknown_element_tables: HashSet::default(),
                 reads_beyond_inferred_params: HashMap::default(),
+                body_typed_params: HashSet::default(),
                 scanned_field_maps: HashSet::default(),
                 overlay: HashMap::default(),
                 symbol_overlay: HashMap::default(),

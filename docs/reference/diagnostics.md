@@ -65,6 +65,8 @@ Complete reference of every diagnostic code. For an introduction to how diagnost
 | `secret-table-key` | Using a value that may be [secret](/guide/secrets) as a table key (retail) |
 | `secret-argument` | Passing a value that may be [secret](/guide/secrets) to an API that rejects secrets from addon code (retail) |
 | `secret-access` | Indexing (including a method call), calling, or taking the length of a value that may be [secret](/guide/secrets) (retail) |
+| `secret-any` | One of the operations above on an `any` value, or a parameter without a declared type, that no guard has proven readable (retail) **(off by default)** |
+| `index-any` | Indexing an `any` value, or a parameter without a declared type, without a `type()` check **(off by default)** |
 | `redundant-class-generic` | Method redeclares class-level `@generic` |
 | `cannot-call` | Calling a value whose type is not callable |
 | `invalid-op` | Arithmetic, concatenation, or `<`/`>`/`<=`/`>=` applied to incompatible types (e.g. `+` on strings instead of `..`), or `#` on a value that has no length **(off by default)** |

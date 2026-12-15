@@ -42,7 +42,7 @@
       "type": "array",
       "items": {
         "type": "string",
-        "enum": ["retail", "mainline", "classic", "classic_era", "forever"]
+        "enum": ["retail", "mainline", "classic", "classic_era", "forever", "ptr"]
       },
       "default": [],
       "description": "WoW flavor names the project targets. Enables the wrong-flavor-api diagnostic when non-empty. 'mainline' is an alias for 'retail'."
@@ -269,7 +269,7 @@
           "type": "array",
           "items": { "$ref": "#/$defs/diagnosticCode" },
           "default": [],
-          "description": "Diagnostic codes to enable. Used for default-off diagnostics (need-check-nil, nil-index, implicit-nil-return, invalid-op, unused-vararg, unused-function, incomplete-signature-doc, missing-param-annotation, missing-return-annotation, redundant-or, redundant-and, redundant-condition, non-boolean-condition, unnecessary-assert, unknown-callback-event, unknown-param-type, unknown-return-type, unknown-local-type, unknown-field-type) or to counteract a disable entry in this same config. Nested configs do not inherit it."
+          "description": "Diagnostic codes to enable. Used for default-off diagnostics (need-check-nil, nil-index, implicit-nil-return, invalid-op, unused-vararg, unused-function, incomplete-signature-doc, missing-param-annotation, missing-return-annotation, redundant-or, redundant-and, redundant-condition, non-boolean-condition, unnecessary-assert, unknown-callback-event, unknown-param-type, unknown-return-type, unknown-local-type, unknown-field-type, secret-any, index-any) or to counteract a disable entry in this same config. Nested configs do not inherit it."
         },
         "severity": {
           "type": "object",
@@ -348,6 +348,8 @@
         "return-self-class-name",
         "safety-limit",
         "secret-access",
+        "secret-any",
+        "index-any",
         "secret-argument",
         "secret-arithmetic",
         "secret-comparison",

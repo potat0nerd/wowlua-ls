@@ -405,6 +405,7 @@ fn resolve_expr_type_uncleared(
                     let primary = fi.expr;
                     let extras: Vec<ExprId> = fi.extra_exprs.clone();
                     let annotation = fi.annotation.clone();
+                    let pre_len = field_types.len();
                     if matches!(annotation, Some(ValueType::Any)) {
                         // An `Any` field annotation is a placeholder (scan-injected
                         // existence-only self-field, or an `Any` inherited from a
@@ -437,13 +438,10 @@ fn resolve_expr_type_uncleared(
                                 has_unresolvable = true;
                             }
                         }
-                        // If the primary was a nil placeholder (skipped) and
-                        // any reassignment couldn't be resolved, the field
-                        // could hold any type — widen to Any.
-                        if has_unresolvable && skip_primary
-                            && !field_types.contains(&ValueType::Any)
-                        {
-                            field_types.push(ValueType::Any);
+                        if has_unresolvable {
+                            let mut own = field_types.split_off(pre_len);
+                            super::super::widen_untyped_write(&mut own, skip_primary);
+                            field_types.extend(own);
                         }
                     }
                     // If own field resolved only to Table(None) placeholders and the
@@ -522,9 +520,11 @@ fn resolve_expr_type_uncleared(
             let table_type = resolve_expr_type_impl(ir, resolved_expr_cache, table, visited, depth + 1)?;
             let table_type = table_type.into_strip_opaque();
             match &table_type {
+                // As `Analysis::resolve_bracket_index`: an element of `any` is `any`.
+                ValueType::Any => Some(ValueType::Any),
                 ValueType::Table(Some(idx)) => ir.table(*idx).value_type.clone(),
                 ValueType::Union(types) => {
-                    if types.iter().any(|t| matches!(t, ValueType::Table(None))) {
+                    if types.iter().any(|t| matches!(t, ValueType::Any | ValueType::Table(None))) {
                         return Some(ValueType::Any);
                     }
                     let mut vts: Vec<ValueType> = Vec::new();

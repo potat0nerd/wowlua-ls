@@ -269,3 +269,24 @@ local _ = fields.d
 fields.e, fields.f = untypedPair() ---@type boolean, number
 local _ = fields.f
 --               ^ hover: (field) f: number
+
+-- ── `@type` on a plain reassignment types the variable from there ──
+
+do
+    ---@type any
+    local library
+    local function show(...) end
+    local laterTyped
+    ---@type string[]
+    laterTyped = library.list
+    show(laterTyped)
+    --    ^ hover: (local) laterTyped: string[]
+
+    local firstOfTwo, secondOfTwo
+    ---@type number, string
+    firstOfTwo, secondOfTwo = library.pair()
+    show(firstOfTwo)
+    --    ^ hover: (local) firstOfTwo: number
+    show(secondOfTwo)
+    --    ^ hover: (local) secondOfTwo: string
+end

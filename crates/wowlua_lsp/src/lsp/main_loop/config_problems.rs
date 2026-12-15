@@ -256,7 +256,7 @@ mod tests {
             warning("\"need-check-nill\"", "unknown diagnostic code 'need-check-nill'"),
             warning("\"unused-locl\"", "unknown diagnostic code 'unused-locl'"),
             warning("\"fatal\"", "unknown severity 'fatal' (the severities are error, warning, info and hint)"),
-            warning("\"wotlk\"", "unknown flavor 'wotlk' (the flavors are retail, classic, classic_era and forever)"),
+            warning("\"wotlk\"", "unknown flavor 'wotlk' (the flavors are retail, classic, classic_era, forever and ptr)"),
             warning("\"paramNames\"", "unknown setting 'hint.paramNames'"),
         ]);
         let _ = std::fs::remove_dir_all(&dir);

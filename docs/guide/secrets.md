@@ -61,6 +61,44 @@ if UnitIsAFK("target") then end  -- secret-condition
 local short = UnitName("target"):sub(1, 3)  -- secret-access
 ```
 
+## Values typed `any`
+
+An `any` value can hold a secret number, string, boolean, table or function, and assigning a known secret to `any` hides it from the checks above. A parameter without an annotation is no different. To have both checked too, enable `secret-any`:
+
+```json
+{
+  "diagnostics": {
+    "enable": ["secret-any"]
+  }
+}
+```
+
+Each operation in the table above is then reported on such a value until a [guard](#guarding) proves it readable:
+
+```lua
+---@param v any
+local function describe(v)
+    if v == nil then return "none" end        -- fine: comparing with nil never errors
+    if type(v) == "number" then
+        return v + 1                          -- secret-any: type() sees through a secret
+    end
+    if canaccessvalue(v) and v == "x" then    -- fine
+        return v
+    end
+end
+```
+
+- Testing one (`if v then`) is reported because it may be a secret boolean. Compare it with `nil` if that is what you mean.
+- Calling an `any` value isn't reported.
+- A guard doesn't prove the value is a table. Enable [`index-any`](/guide/diagnostics#index-any) to have that checked too.
+- A parameter counts as undeclared even where hover shows a type guessed from how the function uses it (`v + 1` suggests a number). One typed by its context, such as the arguments of a `SetScript` handler, doesn't.
+- A guard covers the value it names. The fields of a table it proves readable are values of their own.
+- `canaccesstable` isn't recognized as a guard; `canaccessvalue` covers tables too.
+- Values read or returned from an undeclared parameter count too, and so do the values a `for ... in` loop over one gives (not its keys, which can't be secret). Other values of unknown type don't. `unknown-local-type` finds those.
+- The result of `tostring(v)` or `v .. ""` is typed as a string, so it isn't followed.
+
+Giving the value its real type is usually the better fix: `secret<number>` where it can be secret, `number` where it can't.
+
 ## Guarding
 
 The builtins `issecretvalue`, `canaccessvalue`, `canaccessallvalues`, and `hasanysecretvalues` narrow their arguments:
@@ -198,9 +236,9 @@ The retail API stubs are generated from Blizzard's API documentation, which mark
 
 ## Flavors
 
-Secret values only exist on the retail client (retail and [Forever](/guide/flavor-filtering#world-of-warcraft-forever)), so the checks follow the same flavor signals as [flavor filtering](/guide/flavor-filtering):
+Secret values only exist on the retail client (retail, its [PTR](/guide/flavor-filtering#public-test-realm), and [Forever](/guide/flavor-filtering#world-of-warcraft-forever)), so the checks follow the same flavor signals as [flavor filtering](/guide/flavor-filtering):
 
-- **Declared flavors.** A `.wowluarc.json` `flavors` list, or the `.toc` files (`## Interface:` versions, `_Vanilla`/`_Classic` suffixes, `AllowLoadGameType`, and the files a listed `.xml` includes). A file that never loads on retail or Forever sees plain types, no **Secrecy** hover section, and no `secret-*` diagnostics. No flavor signal at all counts as retail.
+- **Declared flavors.** A `.wowluarc.json` `flavors` list, or the `.toc` files (`## Interface:` versions, `_Vanilla`/`_Classic` suffixes, `AllowLoadGameType`, and the files a listed `.xml` includes). A file that never loads on retail, the PTR or Forever sees plain types, no **Secrecy** hover section, and no `secret-*` diagnostics. No flavor signal at all counts as retail.
 - **Guards.** Nothing is reported inside `if WOW_PROJECT_ID == WOW_PROJECT_CLASSIC then`, after an early exit like `if WOW_PROJECT_ID == WOW_PROJECT_MAINLINE or WOW_PROJECT_ID == WOW_PROJECT_CAMELOT then return end` (the code above the exit is still checked), under a [`@flavor-narrows`](/guide/flavor-filtering#conditional-narrowing) guard or a boolean initialized from a `WOW_PROJECT_ID` comparison (`local isClassicEra = WOW_PROJECT_ID == WOW_PROJECT_CLASSIC`) or from a `@flavor-narrows` function, or on the right side of an `and` whose left side is such a guard (`if isClassicEra and hp > 0 then`). This works with or without a `flavors` declaration, and hover, inlay hints, completion, and signature help hide secrecy there too. A flag of your own that the LS can't trace to a `WOW_PROJECT_ID` comparison needs `@flavor-narrows` where it is tested; see [Boolean flavor guards](/guide/flavor-filtering#boolean-flavor-guards).
 
 ## Testing

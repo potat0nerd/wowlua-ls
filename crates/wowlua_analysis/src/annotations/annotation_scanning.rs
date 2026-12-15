@@ -2219,7 +2219,7 @@ pub fn scan_diagnostic_directives(root: SyntaxNode<'_>) -> Vec<DiagnosticSuppres
         // disable: foo`) and when it trails other annotation content in the same
         // single-line comment (`---@class Foo ---@diagnostic disable-line: bar`).
         if let Some((marker, body)) = find_diagnostic_directive(text) {
-            let rest = body.trim();
+            let rest = diagnostic_directive_arguments(body).trim();
             // Compute the line from the marker's own offset (not the comment
             // start) so an embedded directive is attributed to its real line.
             let offset = u32::from(tok.text_range().start()) as usize + marker;
@@ -2230,6 +2230,19 @@ pub fn scan_diagnostic_directives(root: SyntaxNode<'_>) -> Vec<DiagnosticSuppres
         }
     }
     suppressions
+}
+
+/// What a `@diagnostic` directive says, without the description that may follow it
+/// (`disable-next-line: unused-local # kept for X`, `disable-line -- why`), as after
+/// any other tag's arguments.
+pub fn diagnostic_directive_arguments(body: &str) -> &str {
+    let end = body.char_indices()
+        .find(|&(i, c)| {
+            (c == '#' || body[i..].starts_with("--"))
+                && body[..i].chars().next_back().is_some_and(char::is_whitespace)
+        })
+        .map_or(body.len(), |(i, _)| i);
+    &body[..end]
 }
 
 fn parse_diagnostic_directive(rest: &str, line: u32) -> Option<DiagnosticSuppression> {

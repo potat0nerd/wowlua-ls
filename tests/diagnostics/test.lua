@@ -4777,3 +4777,17 @@ _consume(spacedMalformed)
 -- ^ diag: malformed-annotation
 local spacedMalformed2 = {}
 _consume(spacedMalformed2)
+
+-- ── A description after a @diagnostic directive ─────────────────────────
+
+---@diagnostic disable-next-line: deprecated # kept for old saves
+oldFunc()
+---@diagnostic disable-next-line # the result is logged elsewhere
+mustUse()
+---@diagnostic disable-next-line -- the result is logged elsewhere
+mustUse()
+oldFunc() ---@diagnostic disable-line: deprecated -- kept for old saves
+---@diagnostic disable-next-line deprecated
+-- ^ diag: malformed-annotation
+oldFunc()
+-- ^ diag: deprecated

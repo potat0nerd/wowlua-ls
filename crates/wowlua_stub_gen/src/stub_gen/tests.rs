@@ -1936,14 +1936,14 @@ fn test_merge_tooltip_accessor_signatures() {
     let pvp_talent = tooltip_getter("GetPvpTalent", &[("talentID", "number", false), ("isInspect", "bool", true), ("groupIndex", "luaIndex", true), ("talentIndex", "number", true)]);
     let bag_item = tooltip_getter("GetBagItem", &[("bagIndex", "BagIndex", false), ("slotIndex", "luaIndex", false)]);
     let trait_entry = tooltip_getter("GetTraitEntry", &[("entryID", "number", false), ("rank", "number", true)]);
-    let accessors: Vec<(String, &BlizzardFunction)> = [
+    let accessors: Vec<(String, BlizzardFunction)> = [
         ("SetInboxItem", &inbox),
         ("SetHyperlink", &hyperlink),
         ("SetInventoryItem", &inventory),
         ("SetPvpTalent", &pvp_talent),
         ("SetBagItem", &bag_item),
         ("SetTraitEntry", &trait_entry),
-    ].into_iter().map(|(method, getter)| (method.to_string(), getter)).collect();
+    ].into_iter().map(|(method, getter)| (method.to_string(), getter.clone())).collect();
     let known_enums: HashSet<String> = ["BagIndex".to_string()].into_iter().collect();
     let text = "\
 ---@class GameTooltip : Frame
@@ -2029,7 +2029,7 @@ fn test_apply_tooltip_accessor_signatures() {
     std::fs::write(dir.join("Frame.lua"), "---@class Frame\nFrame = {}\n").unwrap();
     let known_enums = HashSet::default();
     let inbox = tooltip_getter("GetInboxItem", &[("messageIndex", "luaIndex", false), ("attachmentIndex", "luaIndex", true)]);
-    let accessors = vec![("SetInboxItem".to_string(), &inbox)];
+    let accessors = vec![("SetInboxItem".to_string(), inbox)];
 
     let err = apply_tooltip_accessor_signatures(&dir, &accessors, &known_enums).unwrap_err();
     assert!(err.contains("declares GameTooltip"), "{err}");
@@ -2044,7 +2044,7 @@ fn test_apply_tooltip_accessor_signatures() {
 
 #[test]
 fn test_compute_flavor_map_from_branch_sets() {
-    use crate::flavor::{FLAVOR_RETAIL, FLAVOR_CLASSIC, FLAVOR_CLASSIC_ERA, FLAVOR_FOREVER};
+    use crate::flavor::{FLAVOR_RETAIL, FLAVOR_CLASSIC, FLAVOR_CLASSIC_ERA, FLAVOR_FOREVER, FLAVOR_PTR};
 
     let set = |names: &[&str]| -> HashSet<String> { names.iter().map(|s| s.to_string()).collect() };
     let retail = set(&["GetItemInfo", "C_Map.GetBestMapForUnit", "RetailOnly", "SharedRetailClassicEra", "OnRetailClient", "tContains", "CNotOnClassicEra"]);
@@ -2058,35 +2058,73 @@ fn test_compute_flavor_map_from_branch_sets() {
     let classic_era_fxml = set(&["tContains", "Clamp", "ClassicEraFrameXMLOnly"]);
     let forever_fxml = set(&[]);
 
+    // The PTR has the next patch: everything retail lists but what it removes.
+    let mut ptr = retail.clone();
+    ptr.remove("SharedRetailClassicEra");
+    ptr.insert("NextPatchOnly".to_string());
+
     let map = compute_flavor_map(&[
         (FLAVOR_RETAIL, &retail, &retail_fxml),
         (FLAVOR_CLASSIC, &classic, &classic_fxml),
         (FLAVOR_CLASSIC_ERA, &classic_era, &classic_era_fxml),
         (FLAVOR_FOREVER, &forever, &forever_fxml),
+        (FLAVOR_PTR, &ptr, &retail_fxml),
     ]);
 
     // A C function some clients define in FrameXML is available on all of them.
     assert!(!map.contains_key("tContains"));
     assert!(!map.contains_key("Clamp"));
     // ...and on only those: Classic's FrameXML adds Classic, Classic Era lists neither.
-    assert_eq!(map["CNotOnClassicEra"], FLAVOR_RETAIL | FLAVOR_CLASSIC | FLAVOR_FOREVER);
+    assert_eq!(map["CNotOnClassicEra"], FLAVOR_RETAIL | FLAVOR_CLASSIC | FLAVOR_FOREVER | FLAVOR_PTR);
     // A name no client implements in C gets no mask, wherever FrameXML defines it.
     assert!(!map.contains_key("RetailFrameXMLOnly"));
     assert!(!map.contains_key("ClassicEraFrameXMLOnly"));
-    // GetItemInfo is in all four → FLAVOR_ALL → not stored
+    // GetItemInfo is in every one → FLAVOR_ALL → not stored
     assert!(!map.contains_key("GetItemInfo"));
-    assert_eq!(map["OnRetailClient"], FLAVOR_RETAIL | FLAVOR_FOREVER);
+    assert_eq!(map["OnRetailClient"], FLAVOR_RETAIL | FLAVOR_FOREVER | FLAVOR_PTR);
     assert_eq!(map["ForeverOnly"], FLAVOR_FOREVER);
-    // RetailOnly → only retail
-    assert_eq!(map["RetailOnly"], FLAVOR_RETAIL);
+    // RetailOnly → retail and the PTR ahead of it
+    assert_eq!(map["RetailOnly"], FLAVOR_RETAIL | FLAVOR_PTR);
+    assert_eq!(map["NextPatchOnly"], FLAVOR_PTR);
     // ClassicOnly → only classic
     assert_eq!(map["ClassicOnly"], FLAVOR_CLASSIC);
     // ClassicEraOnly → only classic_era
     assert_eq!(map["ClassicEraOnly"], FLAVOR_CLASSIC_ERA);
-    // C_Map.GetBestMapForUnit → retail only
-    assert_eq!(map["C_Map.GetBestMapForUnit"], FLAVOR_RETAIL);
-    // SharedRetailClassicEra → two-flavor mask (retail + classic_era)
+    assert_eq!(map["C_Map.GetBestMapForUnit"], FLAVOR_RETAIL | FLAVOR_PTR);
+    // SharedRetailClassicEra → two-flavor mask (retail + classic_era), gone from the PTR
     assert_eq!(map["SharedRetailClassicEra"], FLAVOR_RETAIL | FLAVOR_CLASSIC_ERA);
+}
+
+#[test]
+fn test_ptr_branch_is_the_one_furthest_ahead_of_live() {
+    assert_eq!(parse_patch_version("12.2.0.71371\n"), Some([12, 2, 0]));
+    assert_eq!(parse_patch_version("404: Not Found"), None);
+    // A branch holding the patch retail has, whatever its build, is not ahead.
+    assert_eq!(furthest_ahead([12, 1, 7], &[("ptr", [12, 1, 7]), ("ptr2", [12, 2, 0])]), "ptr2");
+    assert_eq!(furthest_ahead([12, 1, 7], &[("ptr", [12, 10, 0]), ("ptr2", [12, 2, 0])]), "ptr");
+    // Between test cycles there is none.
+    assert_eq!(furthest_ahead([12, 2, 0], &[("ptr", [12, 1, 7]), ("ptr2", [12, 2, 0])]), "live");
+}
+
+#[test]
+fn test_newly_documented_apis_join_retails() {
+    let parse = |content: &str| {
+        let mut docs = BlizzardApiDocs::default();
+        parse_blizzard_api_doc_file(content, &mut docs, &BlizzardDocRegexes::new());
+        docs
+    };
+    let source = |functions: &str| format!("local Doc =\n{{\n\tName = \"Doc\",\n\tType = \"System\",\n\tNamespace = \"C_Doc\",\n\n\tFunctions =\n\t{{\n{functions}\t}},\n}};\n");
+    let function = |name: &str, arg: &str| format!("\t\t{{\n\t\t\tName = \"{name}\",\n\t\t\tType = \"Function\",\n\n\t\t\tArguments =\n\t\t\t{{\n\t\t\t\t{{ Name = \"{arg}\", Type = \"number\", Nilable = false }},\n\t\t\t}},\n\t\t}},\n");
+    let mut docs = parse(&source(&function("Shared", "retailArg")));
+    add_newly_documented(&mut docs, parse(&source(&(function("Shared", "ptrArg") + &function("Added", "id")))));
+
+    let signatures: Vec<(String, String)> = docs.functions.iter()
+        .map(|f| (f.qualified_name(), f.arguments[0].name.clone()))
+        .collect();
+    assert_eq!(signatures, [
+        ("C_Doc.Shared".to_string(), "retailArg".to_string()),
+        ("C_Doc.Added".to_string(), "id".to_string()),
+    ]);
 }
 
 #[test]
@@ -4574,3 +4612,21 @@ fn a_case_insensitive_alias_no_stub_declares_fails_the_run() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+
+#[test]
+fn test_stub_path_keys_use_forward_slashes() {
+    let root = Path::new("root");
+    let file = root.join("clone").join("Annotations").join("FrameXML").join("File.lua");
+    assert_eq!(
+        make_relative_path(&file, &root.join("clone"), &root.join("overrides"), &root.join("gen")).as_deref(),
+        Some("vendor/Annotations/FrameXML/File.lua"),
+    );
+}
+
+#[test]
+fn test_deprecation_fallback_names() {
+    let source = "if not GetCVarBool(\"loadDeprecationFallbacks\") then\n\treturn;\nend\n\n\
+        OldGlobal = C_Doc.New;\nC_Doc.Old = C_Doc.New;\nC_Doc.Wrapped = function(text)\n\tC_Doc.New(text);\nend\n\
+        function OldWrapper(a)\n\tif a == 1 then return C_Doc.New(a); end\nend\n";
+    assert_eq!(parse_fallback_names(source), ["OldGlobal", "C_Doc.Old", "C_Doc.Wrapped", "OldWrapper"]);
+}

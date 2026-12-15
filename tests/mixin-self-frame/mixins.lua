@@ -47,3 +47,25 @@ function InlineMixin:Setup()
   --             ^ hover: (field) label: true
   return l
 end
+
+-- (4) Two mixins of one template: `self` in a method of either is a frame made from
+-- the template, so it has the other mixin too, and fits the pool of those frames.
+PoolBaseMixin = {}
+function PoolBaseMixin:Enable() self.enabled = true end
+
+local pool = CreateFramePool("FRAME", UIParent, "PooledTemplate")
+local otherPool = CreateFramePool("Frame", UIParent, "NamedTemplate")
+
+---@class PooledRow : Frame
+PooledRowMixin = {}
+
+function PooledRowMixin:Enable()
+  PoolBaseMixin.Enable(self)
+end
+
+function PooledRowMixin:Discard()
+  pool:Release(self)
+  -- Not one of that template's frames.
+  otherPool:Release(self)
+--                  ^ diag: type-mismatch
+end

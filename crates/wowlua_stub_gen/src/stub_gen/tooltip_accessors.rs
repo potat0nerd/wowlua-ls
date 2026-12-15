@@ -34,12 +34,12 @@ pub(in crate::stub_gen) fn parse_tooltip_data_accessors(source: &str) -> Vec<(St
 /// signature. Returns the new text and the counts of widened and appended methods.
 pub(in crate::stub_gen) fn merge_tooltip_accessor_signatures(
     text: &str,
-    accessors: &[(String, &BlizzardFunction)],
+    accessors: &[(String, BlizzardFunction)],
     known_enums: &HashSet<String>,
 ) -> (String, usize, usize) {
     let def_re = regex_lite::Regex::new(&format!(r"^function {TOOLTIP_CLASS}:(\w+)\(([^)]*)\)(.*)$")).unwrap();
     let param_re = regex_lite::Regex::new(r"^---@param\s+(\w+)(\??)\s+(\S+)").unwrap();
-    let getters: HashMap<&str, &BlizzardFunction> = accessors.iter().map(|(method, getter)| (method.as_str(), *getter)).collect();
+    let getters: HashMap<&str, &BlizzardFunction> = accessors.iter().map(|(method, getter)| (method.as_str(), getter)).collect();
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
     let mut defined: HashSet<String> = HashSet::default();
     let mut widened = 0;
@@ -109,7 +109,7 @@ pub(in crate::stub_gen) fn merge_tooltip_accessor_signatures(
         i += inserted + 1;
     }
 
-    let missing: Vec<&(String, &BlizzardFunction)> = accessors.iter()
+    let missing: Vec<&(String, BlizzardFunction)> = accessors.iter()
         .filter(|(method, _)| !defined.contains(method))
         .collect();
     if !missing.is_empty() {
@@ -135,10 +135,10 @@ pub(in crate::stub_gen) fn merge_tooltip_accessor_signatures(
 
 /// Retail's tooltip data accessors: the `(method, getter)` pairs of `TooltipDataHandler.lua`'s
 /// accessor table whose getter `C_TooltipInfo` documents.
-pub(in crate::stub_gen) fn collect_tooltip_accessors<'a>(
+pub(in crate::stub_gen) fn collect_tooltip_accessors(
     retail_ui_dir: &Path,
-    docs: &'a BlizzardApiDocs,
-) -> Vec<(String, &'a BlizzardFunction)> {
+    docs: &BlizzardApiDocs,
+) -> Vec<(String, BlizzardFunction)> {
     let handler_path = retail_ui_dir.join(TOOLTIP_DATA_HANDLER_PATH);
     let source = match std::fs::read_to_string(&handler_path) {
         Ok(s) => s,
@@ -153,14 +153,14 @@ pub(in crate::stub_gen) fn collect_tooltip_accessors<'a>(
         .collect();
     let mut seen: HashSet<String> = HashSet::default();
     parse_tooltip_data_accessors(&source).into_iter()
-        .filter_map(|(method, getter)| Some((method, *getters.get(getter.as_str())?)))
+        .filter_map(|(method, getter)| Some((method, (*getters.get(getter.as_str())?).clone())))
         .filter(|(method, _)| seen.insert(method.clone()))
         .collect()
 }
 
 /// The accessors' `Type:Method` keys. Retail's WidgetAPI.lua lists only C methods, so
 /// the classic-only widget method diff needs these to know retail has them.
-pub(in crate::stub_gen) fn tooltip_accessor_keys(accessors: &[(String, &BlizzardFunction)]) -> HashSet<String> {
+pub(in crate::stub_gen) fn tooltip_accessor_keys(accessors: &[(String, BlizzardFunction)]) -> HashSet<String> {
     accessors.iter().map(|(method, _)| format!("{TOOLTIP_CLASS}:{method}")).collect()
 }
 
@@ -168,7 +168,7 @@ pub(in crate::stub_gen) fn tooltip_accessor_keys(accessors: &[(String, &Blizzard
 /// `widget_dir` that declares `GameTooltip`.
 pub(in crate::stub_gen) fn apply_tooltip_accessor_signatures(
     widget_dir: &Path,
-    accessors: &[(String, &BlizzardFunction)],
+    accessors: &[(String, BlizzardFunction)],
     known_enums: &HashSet<String>,
 ) -> Result<(), String> {
     let class_re = regex_lite::Regex::new(&format!(r"(?m)^---@class {TOOLTIP_CLASS}\b")).unwrap();

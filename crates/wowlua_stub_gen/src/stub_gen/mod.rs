@@ -11,7 +11,7 @@
 pub(in crate::stub_gen) use crate::collections::{HashMap, HashSet};
 pub(in crate::stub_gen) use std::path::{Path, PathBuf};
 
-pub(in crate::stub_gen) use crate::flavor::{FLAVOR_CLASSIC, FLAVOR_CLASSIC_ERA, FLAVOR_FOREVER};
+pub(in crate::stub_gen) use crate::flavor::{FLAVOR_CLASSIC, FLAVOR_CLASSIC_ERA, FLAVOR_FOREVER, FLAVOR_PTR};
 
 mod sources;
 mod blizzard;
@@ -72,7 +72,7 @@ pub(in crate::stub_gen) struct ClassicOnlyItems {
 
 // ── Blizzard APIDocumentationGenerated full parser ───────────────────────────
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(in crate::stub_gen) struct BlizzardParam {
     name: String,
     type_name: String,
@@ -156,7 +156,7 @@ pub(in crate::stub_gen) struct BlizzardPredicate {
     secret_table: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(in crate::stub_gen) struct BlizzardFunction {
     name: String,
     namespace: Option<String>,
@@ -251,7 +251,8 @@ const VSCODE_WOW_API_REPO: &str = "https://github.com/Ketho/vscode-wow-api.git";
 const VSCODE_WOW_API_BRANCH: &str = "master";
 
 const BLIZZARD_RESOURCES_REPO: &str = "https://github.com/Ketho/BlizzardInterfaceResources.git";
-/// The BlizzardInterfaceResources branches the pipeline reads.
+/// The BlizzardInterfaceResources branches the pipeline reads, besides the PTR's
+/// (`newest_test_branch`).
 const RESOURCE_BRANCHES: &[&str] = &["live", "classic_era", "classic", "forever"];
 const RESOURCE_URL_TEMPLATE: &str =
     "https://raw.githubusercontent.com/Ketho/BlizzardInterfaceResources/{commit}/Resources/{file}";
@@ -289,6 +290,12 @@ const WOW_UI_SOURCE_REPO: &str = "https://github.com/Gethe/wow-ui-source.git";
 /// Non-retail branches to union when diffing against retail: the Classic flavors
 /// and Forever.
 const NON_RETAIL_UI_BRANCHES: &[&str] = &["classic_era", "classic", "forever"];
+
+/// The branches of both sources that hold retail's test realms. Blizzard moves the
+/// upcoming patch between them, and one can hold a build retail already has, so each
+/// run reads the one furthest ahead (`newest_test_branch`).
+const TEST_BRANCHES: &[&str] = &["ptr", "ptr2"];
+const UI_VERSION_URL_TEMPLATE: &str = "https://raw.githubusercontent.com/Gethe/wow-ui-source/{branch}/version.txt";
 
 // ── Validation thresholds ─────────────────────────────────────────────────────
 // Minimum expected counts — set well below actual values to catch major data loss

@@ -8,7 +8,7 @@ local hp = UnitHealth("target")
 --    ^ hover: (local) hp: secret<number>
 
 local name, realm = UnitName("target")
---          ^ hover: (local) realm: secret<string>
+--          ^ hover: (local) realm: secret<string>?
 
 -- NeverSecret returns stay plain.
 local _, _, _, _, _, isTradeskill, _, _, _, castBarID = UnitCastingInfo("target")

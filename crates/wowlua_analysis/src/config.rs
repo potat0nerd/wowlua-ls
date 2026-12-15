@@ -620,7 +620,8 @@ impl ProjectConfigs {
     /// Forever `## Interface:` version: the client loads mainline-family TOCs and
     /// files there too (`_Mainline`, `mainline`, `[Family]`), but an addon that
     /// never declares Forever doesn't target it. One that does is held to the
-    /// flavors its `## Interface:` lines declare.
+    /// flavors its `## Interface:` lines declare. The PTR, whose interface version
+    /// is retail's next one, counts only for a config naming it.
     pub fn flavors_for(&self, file_path: &Path) -> u8 {
         use crate::flavor::{FLAVOR_FOREVER, IMPLICIT_FLAVORS};
         let project_flavors = self.nearest_config(file_path)
@@ -1441,7 +1442,7 @@ fn config_from_raw(dir: &Path, raw: RawConfig, spans: &report::Spans, report: &m
             if crate::flavor::parse_flavor_name(name).is_none() {
                 report.warn(
                     spans.value(&[Step::key("flavors"), Step::Index(index)]).unwrap_or(0..0),
-                    format!("unknown flavor '{name}' (the flavors are retail, classic, classic_era and forever)"),
+                    format!("unknown flavor '{name}' (the flavors are {})", crate::flavor::FLAVOR_NAMES),
                 );
             }
         }
@@ -2662,8 +2663,8 @@ mod tests {
 
     #[test]
     fn test_extract_toc_suffix() {
-        use crate::flavor::{FLAVOR_RETAIL, FLAVOR_CLASSIC, FLAVOR_CLASSIC_ERA, FLAVOR_FOREVER};
-        assert_eq!(extract_toc_suffix("MyAddon_Mainline"), Some(("MyAddon", "Mainline", FLAVOR_RETAIL | FLAVOR_FOREVER)));
+        use crate::flavor::{RETAIL_GAME, FLAVOR_CLASSIC, FLAVOR_CLASSIC_ERA, FLAVOR_FOREVER};
+        assert_eq!(extract_toc_suffix("MyAddon_Mainline"), Some(("MyAddon", "Mainline", RETAIL_GAME | FLAVOR_FOREVER)));
         assert_eq!(extract_toc_suffix("MyAddon_Classic"), Some(("MyAddon", "Classic", FLAVOR_CLASSIC | FLAVOR_CLASSIC_ERA)));
         assert_eq!(extract_toc_suffix("MyAddon_Vanilla"), Some(("MyAddon", "Vanilla", FLAVOR_CLASSIC_ERA)));
         assert_eq!(extract_toc_suffix("MyAddon_Cata"), Some(("MyAddon", "Cata", FLAVOR_CLASSIC)));
@@ -2671,7 +2672,7 @@ mod tests {
         assert_eq!(extract_toc_suffix("MyAddon_Options"), None);
         assert_eq!(extract_toc_suffix("MyAddon"), None);
         // Multi-word addon names
-        assert_eq!(extract_toc_suffix("My_Addon_Mainline"), Some(("My_Addon", "Mainline", FLAVOR_RETAIL | FLAVOR_FOREVER)));
+        assert_eq!(extract_toc_suffix("My_Addon_Mainline"), Some(("My_Addon", "Mainline", RETAIL_GAME | FLAVOR_FOREVER)));
     }
 
     #[test]
@@ -2696,12 +2697,12 @@ Shared.lua
         let result = parse_toc_files(&dir);
         // Forever loads `_Mainline` TOCs too (see `flavors_for` for when it counts).
         assert_eq!(*result.file_flavors.get(&dir.join("RetailOnly.lua")).unwrap(),
-                   crate::flavor::FLAVOR_RETAIL | crate::flavor::FLAVOR_FOREVER);
+                   crate::flavor::RETAIL_GAME | crate::flavor::FLAVOR_FOREVER);
         assert_eq!(*result.file_flavors.get(&dir.join("ClassicOnly.lua")).unwrap(),
                    crate::flavor::FLAVOR_CLASSIC_ERA);
         // Shared.lua is in both TOCs: retail | forever | classic_era
         assert_eq!(*result.file_flavors.get(&dir.join("Shared.lua")).unwrap(),
-                   crate::flavor::FLAVOR_RETAIL | crate::flavor::FLAVOR_FOREVER | crate::flavor::FLAVOR_CLASSIC_ERA);
+                   crate::flavor::RETAIL_GAME | crate::flavor::FLAVOR_FOREVER | crate::flavor::FLAVOR_CLASSIC_ERA);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2720,7 +2721,7 @@ Shared.lua
         let result = parse_toc_files(&dir);
         // RetailFile.lua → the mainline family: retail + forever
         assert_eq!(*result.file_flavors.get(&dir.join("RetailFile.lua")).unwrap(),
-                   crate::flavor::FLAVOR_RETAIL | crate::flavor::FLAVOR_FOREVER);
+                   crate::flavor::RETAIL_GAME | crate::flavor::FLAVOR_FOREVER);
         // BaseFile.lua → classic + classic_era (all remaining)
         assert_eq!(*result.file_flavors.get(&dir.join("BaseFile.lua")).unwrap(),
                    crate::flavor::FLAVOR_CLASSIC | crate::flavor::FLAVOR_CLASSIC_ERA);
@@ -2748,7 +2749,7 @@ Shared.lua
 
     #[test]
     fn test_toc_specific_suffix_beats_family() {
-        use crate::flavor::{FLAVOR_RETAIL, FLAVOR_CLASSIC, FLAVOR_CLASSIC_ERA, FLAVOR_FOREVER};
+        use crate::flavor::{RETAIL_GAME, FLAVOR_CLASSIC, FLAVOR_CLASSIC_ERA, FLAVOR_FOREVER};
         let dir = std::env::temp_dir().join("wowlua_ls_test_toc_specific_suffix");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -2764,15 +2765,42 @@ Shared.lua
 
         let result = parse_toc_files(&dir);
         let flavors = |f: &str| *result.file_flavors.get(&dir.join(f)).unwrap();
-        assert_eq!(flavors("Retail.lua"), FLAVOR_RETAIL);
+        assert_eq!(flavors("Retail.lua"), RETAIL_GAME);
         assert_eq!(flavors("Forever.lua"), FLAVOR_FOREVER);
-        assert_eq!(flavors("Shared.lua"), FLAVOR_RETAIL | FLAVOR_FOREVER);
+        assert_eq!(flavors("Shared.lua"), RETAIL_GAME | FLAVOR_FOREVER);
         assert_eq!(flavors("Classic.lua"), FLAVOR_CLASSIC);
         assert_eq!(flavors("Vanilla.lua"), FLAVOR_CLASSIC_ERA);
         assert_eq!(flavors("OtherClassic.lua"), FLAVOR_CLASSIC | FLAVOR_CLASSIC_ERA);
         assert_eq!(flavors("OtherMists.lua"), FLAVOR_CLASSIC);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_ptr_counts_only_for_a_config_naming_it() {
+        use crate::flavor::{FLAVOR_RETAIL, FLAVOR_CLASSIC_ERA, FLAVOR_PTR};
+        let root = std::env::temp_dir().join("wowlua_ls_test_toc_ptr");
+        let _ = std::fs::remove_dir_all(&root);
+        let (plain, configured) = (root.join("Plain"), root.join("Configured"));
+        let mut configs = ProjectConfigs::default();
+        for dir in [&plain, &configured] {
+            std::fs::create_dir_all(dir).unwrap();
+            // The PTR's interface version says no more than that retail gets it next.
+            std::fs::write(dir.join("MyAddon_Mainline.toc"), "## Interface: 120107, 120200\nRetail.lua\nShared.lua\n").unwrap();
+            std::fs::write(dir.join("MyAddon_Vanilla.toc"), "## Interface: 11508\nShared.lua\nEra.lua\n").unwrap();
+            if dir == &configured {
+                std::fs::write(dir.join(".wowluarc.json"), r#"{ "flavors": ["retail", "ptr", "classic_era"] }"#).unwrap();
+            }
+            configs.try_load(dir);
+            configs.try_load_toc(dir);
+        }
+        assert_eq!(configs.flavors_for(&plain.join("Retail.lua")), FLAVOR_RETAIL);
+        assert_eq!(configs.addon_flavors_for(&plain.join("Unlisted.lua")), FLAVOR_RETAIL | FLAVOR_CLASSIC_ERA);
+        // The PTR loads what retail does, and nothing else.
+        assert_eq!(configs.flavors_for(&configured.join("Retail.lua")), FLAVOR_RETAIL | FLAVOR_PTR);
+        assert_eq!(configs.flavors_for(&configured.join("Shared.lua")), FLAVOR_RETAIL | FLAVOR_PTR | FLAVOR_CLASSIC_ERA);
+        assert_eq!(configs.flavors_for(&configured.join("Era.lua")), FLAVOR_CLASSIC_ERA);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2835,7 +2863,7 @@ Shared.lua
 
     #[test]
     fn test_toc_camelot_path_variables() {
-        use crate::flavor::{FLAVOR_RETAIL, FLAVOR_FOREVER};
+        use crate::flavor::{RETAIL_GAME, FLAVOR_FOREVER};
         let dir = std::env::temp_dir().join("wowlua_ls_test_toc_camelot_vars");
         let _ = std::fs::remove_dir_all(&dir);
         for sub in ["Standard", "Camelot", "Mainline"] {
@@ -2849,7 +2877,7 @@ Shared.lua
 
         let result = parse_toc_files(&dir);
         assert_eq!(*result.file_flavors.get(&dir.join("Camelot/Init.lua")).unwrap(), FLAVOR_FOREVER);
-        assert_eq!(*result.file_flavors.get(&dir.join("Standard/Init.lua")).unwrap(), FLAVOR_RETAIL);
+        assert_eq!(*result.file_flavors.get(&dir.join("Standard/Init.lua")).unwrap(), RETAIL_GAME);
         assert_eq!(*result.file_flavors.get(&dir.join("Mainline/Init.lua")).unwrap(), FLAVOR_FOREVER);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -2857,7 +2885,7 @@ Shared.lua
 
     #[test]
     fn test_toc_forever_alias() {
-        use crate::flavor::{FLAVOR_RETAIL, FLAVOR_FOREVER};
+        use crate::flavor::{RETAIL_GAME, FLAVOR_FOREVER};
         let dir = std::env::temp_dir().join("wowlua_ls_test_toc_forever_alias");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("Forever")).unwrap();
@@ -2871,17 +2899,17 @@ Shared.lua
 
         let result = parse_toc_files(&dir);
         let flavors = |f: &str| *result.file_flavors.get(&dir.join(f)).unwrap();
-        assert_eq!(flavors("Retail.lua"), FLAVOR_RETAIL);
+        assert_eq!(flavors("Retail.lua"), RETAIL_GAME);
         assert_eq!(flavors("Forever/Init.lua"), FLAVOR_FOREVER);
         assert_eq!(result.file_flavors.get(&dir.join("Shared.lua")), None);
-        assert_eq!(flavors("Other.lua"), FLAVOR_RETAIL | FLAVOR_FOREVER);
+        assert_eq!(flavors("Other.lua"), RETAIL_GAME | FLAVOR_FOREVER);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn test_toc_camelot_and_forever_suffixes_together() {
-        use crate::flavor::{FLAVOR_RETAIL, FLAVOR_FOREVER};
+        use crate::flavor::{RETAIL_GAME, FLAVOR_FOREVER};
         let dir = std::env::temp_dir().join("wowlua_ls_test_toc_camelot_and_forever");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -2893,9 +2921,9 @@ Shared.lua
 
         let result = parse_toc_files(&dir);
         let flavors = |f: &str| *result.file_flavors.get(&dir.join(f)).unwrap();
-        assert_eq!(flavors("Retail.lua"), FLAVOR_RETAIL);
+        assert_eq!(flavors("Retail.lua"), RETAIL_GAME);
         assert_eq!(flavors("Forever.lua"), FLAVOR_FOREVER);
-        assert_eq!(flavors("Shared.lua"), FLAVOR_RETAIL | FLAVOR_FOREVER);
+        assert_eq!(flavors("Shared.lua"), RETAIL_GAME | FLAVOR_FOREVER);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2938,7 +2966,7 @@ NormalFile.lua
         assert!(!result.file_flavors.contains_key(&dir.join("NormalFile.lua")));
         // RetailOnly: the mainline family (retail + forever)
         assert_eq!(*result.file_flavors.get(&dir.join("RetailOnly.lua")).unwrap(),
-                   crate::flavor::FLAVOR_RETAIL | crate::flavor::FLAVOR_FOREVER);
+                   crate::flavor::RETAIL_GAME | crate::flavor::FLAVOR_FOREVER);
         // MixedFile: vanilla (classic_era) + cata (classic)
         assert_eq!(*result.file_flavors.get(&dir.join("MixedFile.lua")).unwrap(),
                    crate::flavor::FLAVOR_CLASSIC | crate::flavor::FLAVOR_CLASSIC_ERA);
@@ -2963,10 +2991,10 @@ RetailOnly.lua [ExcludeLoadGameType classic]
         let result = parse_toc_files(&dir);
         // Header excludes classic_era → retail + classic + forever
         assert_eq!(*result.file_flavors.get(&dir.join("Everywhere.lua")).unwrap(),
-                   crate::flavor::FLAVOR_RETAIL | crate::flavor::FLAVOR_CLASSIC | crate::flavor::FLAVOR_FOREVER);
+                   crate::flavor::RETAIL_GAME | crate::flavor::FLAVOR_CLASSIC | crate::flavor::FLAVOR_FOREVER);
         // Per-line `classic` also covers classic_era → only retail + forever are left
         assert_eq!(*result.file_flavors.get(&dir.join("RetailOnly.lua")).unwrap(),
-                   crate::flavor::FLAVOR_RETAIL | crate::flavor::FLAVOR_FOREVER);
+                   crate::flavor::RETAIL_GAME | crate::flavor::FLAVOR_FOREVER);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2993,7 +3021,7 @@ Excluded.lua
         assert_eq!(*result.file_flavors.get(&dir.join("Allowed.lua")).unwrap(),
                    crate::flavor::FLAVOR_CLASSIC | crate::flavor::FLAVOR_CLASSIC_ERA);
         assert_eq!(*result.file_flavors.get(&dir.join("Excluded.lua")).unwrap(),
-                   crate::flavor::FLAVOR_RETAIL | crate::flavor::FLAVOR_CLASSIC_ERA | crate::flavor::FLAVOR_FOREVER);
+                   crate::flavor::RETAIL_GAME | crate::flavor::FLAVOR_CLASSIC_ERA | crate::flavor::FLAVOR_FOREVER);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3017,9 +3045,9 @@ Display/AuraIconClassic.lua [AllowLoadGameType classic]
         let result = parse_toc_files(&dir);
         // mainline → retail + forever
         assert_eq!(*result.file_flavors.get(&dir.join("Display/AuraFromItem.lua")).unwrap(),
-                   crate::flavor::FLAVOR_RETAIL | crate::flavor::FLAVOR_FOREVER);
+                   crate::flavor::RETAIL_GAME | crate::flavor::FLAVOR_FOREVER);
         assert_eq!(*result.file_flavors.get(&dir.join("Display/AuraIconRetail.lua")).unwrap(),
-                   crate::flavor::FLAVOR_RETAIL | crate::flavor::FLAVOR_FOREVER);
+                   crate::flavor::RETAIL_GAME | crate::flavor::FLAVOR_FOREVER);
         // classic → classic | classic_era
         assert_eq!(*result.file_flavors.get(&dir.join("Display/AuraIconClassic.lua")).unwrap(),
                    crate::flavor::FLAVOR_CLASSIC | crate::flavor::FLAVOR_CLASSIC_ERA);
@@ -3040,17 +3068,17 @@ UI\\Panel.lua
 
         let result = parse_toc_files(&dir);
         assert_eq!(*result.file_flavors.get(&dir.join("Core/Init.lua")).unwrap(),
-                   crate::flavor::FLAVOR_RETAIL | crate::flavor::FLAVOR_FOREVER);
+                   crate::flavor::RETAIL_GAME | crate::flavor::FLAVOR_FOREVER);
         // Backslash paths are normalized to forward slashes
         assert_eq!(*result.file_flavors.get(&dir.join("UI/Panel.lua")).unwrap(),
-                   crate::flavor::FLAVOR_RETAIL | crate::flavor::FLAVOR_FOREVER);
+                   crate::flavor::RETAIL_GAME | crate::flavor::FLAVOR_FOREVER);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn test_toc_xml_includes_carry_flavor() {
-        use crate::flavor::{FLAVOR_CLASSIC, FLAVOR_CLASSIC_ERA, FLAVOR_FOREVER, FLAVOR_RETAIL};
+        use crate::flavor::{FLAVOR_CLASSIC, FLAVOR_CLASSIC_ERA, FLAVOR_FOREVER, RETAIL_GAME};
         let dir = std::env::temp_dir().join("wowlua_ls_test_toc_xml_includes");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("Core")).unwrap();
@@ -3086,7 +3114,7 @@ UI\\Panel.lua
         let flavor = |p: &str| result.file_flavors.get(&dir.join(p)).copied();
         let classic = FLAVOR_CLASSIC | FLAVOR_CLASSIC_ERA;
         // The unsuffixed TOC loads on the retail client: Retail and Forever.
-        let mainline = FLAVOR_RETAIL | FLAVOR_FOREVER;
+        let mainline = RETAIL_GAME | FLAVOR_FOREVER;
         assert_eq!(flavor("Init.lua"), Some(mainline), "listed by the retail TOC");
         assert_eq!(flavor("Core/Prototype.lua"), Some(mainline), "through the retail XML");
         assert_eq!(flavor("Core/Prototype_Classic.lua"), Some(classic), "through the Classic XML");
@@ -3099,7 +3127,7 @@ UI\\Panel.lua
         let mut configs = ProjectConfigs::default();
         configs.try_load_toc(&dir);
         assert_eq!(configs.flavors_for(&dir.join("Core/Prototype_Classic.lua")), classic);
-        assert_eq!(configs.addon_flavors_for(&dir.join("Core/Prototype.lua")), FLAVOR_RETAIL);
+        assert_eq!(configs.addon_flavors_for(&dir.join("Core/Prototype.lua")), crate::flavor::FLAVOR_RETAIL);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3134,13 +3162,13 @@ UI\\Panel.lua
                    crate::flavor::FLAVOR_CLASSIC | crate::flavor::FLAVOR_CLASSIC_ERA);
         // MyAddon_Mainline → retail + forever
         assert_eq!(*result.file_flavors.get(&dir.join("Retail.lua")).unwrap(),
-                   crate::flavor::FLAVOR_RETAIL | crate::flavor::FLAVOR_FOREVER);
+                   crate::flavor::RETAIL_GAME | crate::flavor::FLAVOR_FOREVER);
         // MyAddon_Options base → remaining after Options_Mainline = classic + classic_era
         assert_eq!(*result.file_flavors.get(&dir.join("Options.lua")).unwrap(),
                    crate::flavor::FLAVOR_CLASSIC | crate::flavor::FLAVOR_CLASSIC_ERA);
         // MyAddon_Options_Mainline → retail + forever
         assert_eq!(*result.file_flavors.get(&dir.join("OptionsRetail.lua")).unwrap(),
-                   crate::flavor::FLAVOR_RETAIL | crate::flavor::FLAVOR_FOREVER);
+                   crate::flavor::RETAIL_GAME | crate::flavor::FLAVOR_FOREVER);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3205,16 +3233,16 @@ UI\\Panel.lua
         assert_eq!(parse("Normal.lua"), ("Normal.lua".to_string(), crate::flavor::FLAVOR_ALL));
         // Prefix form (directive before the path)
         assert_eq!(parse("[AllowLoadGameType mainline] Retail.lua"),
-                   ("Retail.lua".to_string(), crate::flavor::FLAVOR_RETAIL | crate::flavor::FLAVOR_FOREVER));
+                   ("Retail.lua".to_string(), crate::flavor::RETAIL_GAME | crate::flavor::FLAVOR_FOREVER));
         assert_eq!(parse("[AllowLoadGameType standard] Standard.lua"),
-                   ("Standard.lua".to_string(), crate::flavor::FLAVOR_RETAIL));
+                   ("Standard.lua".to_string(), crate::flavor::RETAIL_GAME));
         assert_eq!(parse("Forever.lua [AllowLoadGameType camelot]"),
                    ("Forever.lua".to_string(), crate::flavor::FLAVOR_FOREVER));
         assert_eq!(parse("[AllowLoadGameType vanilla, cata] Mixed.lua"),
                    ("Mixed.lua".to_string(), crate::flavor::FLAVOR_CLASSIC_ERA | crate::flavor::FLAVOR_CLASSIC));
         // Suffix form (the wiki-documented syntax: path first, directive after)
         assert_eq!(parse("Display/AuraIconRetail.lua [AllowLoadGameType mainline]"),
-                   ("Display/AuraIconRetail.lua".to_string(), crate::flavor::FLAVOR_RETAIL | crate::flavor::FLAVOR_FOREVER));
+                   ("Display/AuraIconRetail.lua".to_string(), crate::flavor::RETAIL_GAME | crate::flavor::FLAVOR_FOREVER));
         assert_eq!(parse("Display/AuraIconClassic.lua [AllowLoadGameType classic]"),
                    ("Display/AuraIconClassic.lua".to_string(),
                     crate::flavor::FLAVOR_CLASSIC | crate::flavor::FLAVOR_CLASSIC_ERA));
@@ -3223,14 +3251,14 @@ UI\\Panel.lua
                     crate::flavor::FLAVOR_CLASSIC_ERA | crate::flavor::FLAVOR_CLASSIC));
         // Suffix directive with a [Family] path variable preserved for expansion
         assert_eq!(parse("Locale/[Family].lua [AllowLoadGameType mainline]"),
-                   ("Locale/[Family].lua".to_string(), crate::flavor::FLAVOR_RETAIL | crate::flavor::FLAVOR_FOREVER));
+                   ("Locale/[Family].lua".to_string(), crate::flavor::RETAIL_GAME | crate::flavor::FLAVOR_FOREVER));
 
         // `ExcludeLoadGameType` is the inverse: everything but the listed types.
         // Blizzard's own TOCs separate these with spaces rather than commas.
         // `vanilla tbc wrath` still loads on Cata and Mists, so Classic survives.
         assert_eq!(parse("TableBuilder.lua [ExcludeLoadGameType vanilla tbc wrath]"),
                    ("TableBuilder.lua".to_string(),
-                    crate::flavor::FLAVOR_RETAIL | crate::flavor::FLAVOR_CLASSIC | crate::flavor::FLAVOR_FOREVER));
+                    crate::flavor::RETAIL_GAME | crate::flavor::FLAVOR_CLASSIC | crate::flavor::FLAVOR_FOREVER));
         // Excluding one of the game types sharing the Classic bit changes nothing.
         assert_eq!(parse("PetCollection.lua [ExcludeLoadGameType mists]"),
                    ("PetCollection.lua".to_string(), crate::flavor::FLAVOR_ALL));
@@ -3242,11 +3270,11 @@ UI\\Panel.lua
                    ("Both.lua".to_string(), crate::flavor::FLAVOR_CLASSIC));
         // Two exclusions on one line resolve together, not as separate masks.
         assert_eq!(parse("Split.lua [ExcludeLoadGameType vanilla tbc] [ExcludeLoadGameType wrath cata mists]"),
-                   ("Split.lua".to_string(), crate::flavor::FLAVOR_RETAIL | crate::flavor::FLAVOR_FOREVER));
+                   ("Split.lua".to_string(), crate::flavor::RETAIL_GAME | crate::flavor::FLAVOR_FOREVER));
         // Blizzard's shape for a file Forever replaces with its own copy.
         assert_eq!(parse("[Family]\\Constants.lua [ExcludeLoadGameType camelot]"),
                    ("[Family]\\Constants.lua".to_string(),
-                    crate::flavor::FLAVOR_RETAIL | crate::flavor::FLAVOR_CLASSIC | crate::flavor::FLAVOR_CLASSIC_ERA));
+                    crate::flavor::RETAIL_GAME | crate::flavor::FLAVOR_CLASSIC | crate::flavor::FLAVOR_CLASSIC_ERA));
 
         // Non-flavor conditions are stripped but don't restrict the flavor mask,
         // in either position.
@@ -3261,7 +3289,7 @@ UI\\Panel.lua
         // A flavor condition combined with a locale condition on one line: the
         // path is recovered and only the game-type mask is applied.
         assert_eq!(parse("Core.lua [AllowLoadGameType mainline] [AllowLoadTextLocale enUS]"),
-                   ("Core.lua".to_string(), crate::flavor::FLAVOR_RETAIL | crate::flavor::FLAVOR_FOREVER));
+                   ("Core.lua".to_string(), crate::flavor::RETAIL_GAME | crate::flavor::FLAVOR_FOREVER));
     }
 
     #[test]
@@ -3306,7 +3334,7 @@ Real.lua
 
         let result = parse_toc_files(&dir);
         assert_eq!(*result.file_flavors.get(&compat.join("Standard/Init.lua")).unwrap(),
-                   crate::flavor::FLAVOR_RETAIL);
+                   crate::flavor::RETAIL_GAME);
         assert_eq!(*result.file_flavors.get(&compat.join("Vanilla/Init.lua")).unwrap(),
                    crate::flavor::FLAVOR_CLASSIC_ERA);
         assert_eq!(*result.file_flavors.get(&compat.join("Cata/Init.lua")).unwrap(),
@@ -3330,7 +3358,7 @@ Real.lua
         let result = parse_toc_files(&dir);
         // Forever's `[Family]` is `Mainline`.
         assert_eq!(*result.file_flavors.get(&dir.join("Mainline/Compat.lua")).unwrap(),
-                   crate::flavor::FLAVOR_RETAIL | crate::flavor::FLAVOR_FOREVER);
+                   crate::flavor::RETAIL_GAME | crate::flavor::FLAVOR_FOREVER);
         assert_eq!(*result.file_flavors.get(&dir.join("Classic/Compat.lua")).unwrap(),
                    crate::flavor::FLAVOR_CLASSIC | crate::flavor::FLAVOR_CLASSIC_ERA);
 
@@ -3352,7 +3380,7 @@ Real.lua
         // Only Standard expansion is included
         assert_eq!(result.file_flavors.len(), 1);
         assert_eq!(*result.file_flavors.get(&dir.join("Standard/Init.lua")).unwrap(),
-                   crate::flavor::FLAVOR_RETAIL);
+                   crate::flavor::RETAIL_GAME);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3501,7 +3529,7 @@ Real.lua
         let result = parse_toc_files(&dir);
         assert_eq!(result.saved_variables, HashSet::from_iter(["MyAddonDB".to_string(), "CharDB".to_string()]));
         assert_ne!(result.interface_flavor & crate::flavor::FLAVOR_CLASSIC_ERA, 0, "the first line's `## Interface:`");
-        assert_eq!(result.file_flavors.get(&dir.join("Retail.lua")), Some(&(crate::flavor::FLAVOR_RETAIL | crate::flavor::FLAVOR_FOREVER)));
+        assert_eq!(result.file_flavors.get(&dir.join("Retail.lua")), Some(&(crate::flavor::RETAIL_GAME | crate::flavor::FLAVOR_FOREVER)));
         assert_eq!(result.file_flavors.get(&dir.join("Shared.lua")), Some(&(crate::flavor::FLAVOR_CLASSIC | crate::flavor::FLAVOR_CLASSIC_ERA)));
         assert!(result.unreadable.is_empty());
 

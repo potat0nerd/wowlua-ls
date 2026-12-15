@@ -1503,9 +1503,9 @@ impl<'a> Analysis<'a> {
     }
 
     /// Record that `receiver`, lowered from `node`, is indexed or called (`secret-access`).
-    fn record_access(&mut self, receiver: ExprId, node: SyntaxNode<'_>, kind: AccessKind) {
+    pub(super) fn record_access(&mut self, receiver: ExprId, node: SyntaxNode<'_>, kind: AccessKind) {
         let start = u32::from(node.text_range().start());
-        self.ir.access_sites.push(AccessSite { receiver, start, end: trimmed_node_end(node), kind });
+        self.ir.access_sites.push(AccessSite { receiver, start, end: trimmed_node_end(node), kind, in_target: false });
     }
 }
 

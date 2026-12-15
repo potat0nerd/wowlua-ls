@@ -1,4 +1,5 @@
 use crate::analysis::{AnalysisResult, NarrowTarget};
+use crate::collections::HashSet;
 use crate::types::*;
 use super::{DiagnosticPass, RelatedInfo, WowDiagnostic};
 
@@ -37,6 +38,43 @@ fn is_class_table_for_func(actual: &ValueType, expected: &ValueType, analysis: &
         }),
         _ => false,
     }
+}
+
+/// Whether `arg` is the `self` of a mixin's method, and some XML template built
+/// with that mixin is an `expected`. The methods run on frames made from such a
+/// template, so `self` is one of those: it may be released to the pool of them, or
+/// passed to a method of another mixin they have (`BaseMixin.Enable(self)`).
+fn is_template_self(analysis: &AnalysisResult, arg: ExprId, arg_type: &ValueType, expected: &ValueType) -> bool {
+    let ValueType::Table(Some(mixin)) = arg_type else { return false };
+    let Some(NarrowTarget::Symbol(sym)) = analysis.ir.narrow_target(arg) else { return false };
+    if !matches!(&analysis.sym(sym).id, SymbolIdentifier::Name(name) if name == "self") { return false; }
+    let ext = &analysis.ir.ext;
+    let is_xml = |idx: TableIndex| analysis.table(idx).class_name.as_ref()
+        .and_then(|name| ext.class_locations.get(name))
+        .is_some_and(|loc| loc.path.extension().is_some_and(|e| e.eq_ignore_ascii_case("xml")));
+    // A class this file declares is the workspace's of the same name, which is the
+    // one other files' classes name as their parent.
+    let workspace = analysis.table(*mixin).class_name.as_ref().and_then(|name| ext.classes.get(name)).copied();
+    // `---@class Edit` on the global `EditMixin`, which the XML names.
+    let names = analysis.ir.scope0_local_symbols().filter_map(|(id, sym)| {
+        let SymbolIdentifier::Name(name) = id else { return None };
+        let class = ext.classes.get(name).copied()?;
+        analysis.sym(sym).versions.iter()
+            .any(|v| v.resolved_type.as_ref() == Some(arg_type))
+            .then_some(class)
+    });
+    let subclasses = analysis.direct_subclasses();
+    let mut seen: HashSet<TableIndex> = HashSet::default();
+    let mut queue: Vec<TableIndex> = std::iter::once(*mixin).chain(workspace).chain(names).collect();
+    while let Some(idx) = queue.pop() {
+        if !seen.insert(idx) { continue; }
+        let instance = ValueType::Table(Some(idx));
+        if is_xml(idx) && (instance.is_assignable_to(expected) || analysis.is_table_subtype(&instance, expected)) {
+            return true;
+        }
+        queue.extend(subclasses.get(&idx).into_iter().flatten().copied());
+    }
+    false
 }
 
 /// A type argument that conveys no constraint (an unresolved generic or `Any`),
@@ -207,6 +245,7 @@ impl DiagnosticPass for TypeMismatch {
                     {
                         continue;
                     }
+                    if is_template_self(analysis, check.arg_expr, &arg_type, expected_type) { continue; }
                     if is_nil_union_compatible {
                         super::need_check_nil::check_param(
                             diags, &check.param_name,

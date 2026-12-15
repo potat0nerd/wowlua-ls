@@ -67,6 +67,13 @@ When the diagnostic lands on an annotation line itself (for example `class-shado
 local unused = computeSomething()
 ```
 
+A reason may follow the directive, after `#` or `--`:
+
+```lua
+---@diagnostic disable-next-line: unused-local # read by the debugger
+local unused = computeSomething()
+```
+
 ### Per-block
 
 ```lua
@@ -958,6 +965,33 @@ API call not available in all declared project flavors. See [Flavor Filtering](/
 ### `secret-arithmetic` / `secret-comparison` / `secret-condition` / `secret-table-key` / `secret-argument` / `secret-access` <Badge type="warning" text="Warning" />
 
 Retail 12.x only. Flags operations that error when a value is secret: arithmetic, comparisons (including numeric `for` bounds), testing a secret boolean, using it as a table key, passing it to an API that rejects secrets from addon code (most of the API, `math.*` included), and indexing it (`name:upper()` included), calling it, or taking its length. Guard with `canaccessvalue` or `issecretvalue`. See [Secret Values](/guide/secrets).
+
+### `index-any` <Badge type="warning" text="Warning" /> <Badge type="info" text="Off by default" />
+
+Indexing, writing a field of, or calling a method on a value typed `any`, or a parameter without an annotation. If it turns out to be a number, boolean, function or `nil`, that errors.
+
+```lua
+---@param v any
+local function name(v)
+    if v then return v.name end                    -- index-any: `v` could be a number
+    if type(v) == "table" then return v.name end   -- fine
+end
+```
+
+Check `type(v) == "table"` first, or give the value a type. `canaccessvalue` and `issecretvalue` don't clear it: they say whether a value is secret, not what it is. Of a chain such as `v.a.b`, the first unproven value is reported.
+
+### `secret-any` <Badge type="warning" text="Warning" /> <Badge type="info" text="Off by default" />
+
+Retail only. Holds values typed `any`, and parameters without an annotation, to the same rules: either accepts a secret, and nothing in the type says so afterwards.
+
+```lua
+---@param v any
+local function isFive(v)
+    return v == 5 -- secret-any
+end
+```
+
+Guard with `canaccessvalue(v)`, or give the value a type. See [Values typed `any`](/guide/secrets#values-typed-any).
 
 ### `access-private` / `access-protected` / `access-package` <Badge type="warning" text="Warning" />
 

@@ -13,6 +13,7 @@
 //! and unwrap `secret<T>` there. Which predicates an inactive restriction
 //! clears is `crate::secrets::predicate_restrictions`.
 
+use super::narrowing::boolean_comparison;
 use crate::ast::*;
 use crate::syntax::SyntaxKind;
 use crate::types::*;
@@ -465,6 +466,9 @@ impl<'a> Analysis<'a> {
     }
 
     fn collect_secret_context(&self, expr: &Expression<'_>, scope: ScopeIndex, truthy: bool, out: &mut SecretContext) {
+        if let Some((inner, same)) = boolean_comparison(expr) {
+            return ensure_sufficient_stack(|| self.collect_secret_context(&inner, scope, truthy == same, out));
+        }
         match expr {
             Expression::GroupedExpression(g) => {
                 if let Some(inner) = g.get_expression() {

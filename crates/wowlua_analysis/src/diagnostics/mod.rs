@@ -19,6 +19,7 @@ mod function_annotation_checks;
 mod generic_constraint_mismatch;
 mod grouped_return_mismatch;
 mod incomplete_signature_doc;
+mod index_any;
 mod inject_field;
 mod invalid_op;
 mod lua_strings;
@@ -181,6 +182,7 @@ pub const DISCARDED_PCALL: DiagnosticDef = DiagnosticDef { code: "discarded-pcal
 pub const INVALID_SORT_COMPARATOR: DiagnosticDef = DiagnosticDef { code: "invalid-sort-comparator", severity: DiagnosticSeverity::WARNING };
 pub const FALSY_TERNARY: DiagnosticDef = DiagnosticDef { code: "falsy-ternary", severity: DiagnosticSeverity::WARNING };
 pub const MAP_AS_LIST: DiagnosticDef = DiagnosticDef { code: "map-as-list", severity: DiagnosticSeverity::WARNING };
+pub const INDEX_ANY: DiagnosticDef = DiagnosticDef { code: "index-any", severity: DiagnosticSeverity::WARNING };
 pub const UNCHECKED_INDEX: DiagnosticDef = DiagnosticDef { code: "unchecked-index", severity: DiagnosticSeverity::WARNING };
 pub const MODIFIED_IN_LOOP: DiagnosticDef = DiagnosticDef { code: "modified-in-loop", severity: DiagnosticSeverity::WARNING };
 pub const NIL_IN_LIST: DiagnosticDef = DiagnosticDef { code: "nil-in-list", severity: DiagnosticSeverity::WARNING };
@@ -213,6 +215,7 @@ pub const SECRET_CONDITION: DiagnosticDef         = DiagnosticDef { code: "secre
 pub const SECRET_TABLE_KEY: DiagnosticDef         = DiagnosticDef { code: "secret-table-key",         severity: DiagnosticSeverity::WARNING };
 pub const SECRET_ARGUMENT: DiagnosticDef          = DiagnosticDef { code: "secret-argument",          severity: DiagnosticSeverity::WARNING };
 pub const SECRET_ACCESS: DiagnosticDef            = DiagnosticDef { code: "secret-access",            severity: DiagnosticSeverity::WARNING };
+pub const SECRET_ANY: DiagnosticDef               = DiagnosticDef { code: "secret-any",               severity: DiagnosticSeverity::WARNING };
 pub const SAFETY_LIMIT: DiagnosticDef            = DiagnosticDef { code: "safety-limit",             severity: DiagnosticSeverity::ERROR };
 
 const CATALOG: &[&DiagnosticDef] = &[
@@ -236,10 +239,10 @@ const CATALOG: &[&DiagnosticDef] = &[
     &MIXED_ENUM_VALUES, &INVALID_CLASS_PARENT, &INVALID_OP, &NIL_TABLE_KEY, &SAFETY_LIMIT,
     &REDUNDANT_OR, &REDUNDANT_AND, &REDUNDANT_CONDITION, &NON_BOOLEAN_CONDITION, &UNKNOWN_CALLBACK_EVENT,
     &CLASS_SHADOWS_BUILTIN, &SECRET_COMPARISON, &SECRET_ARITHMETIC, &SECRET_CONDITION,
-    &SECRET_TABLE_KEY, &SECRET_ARGUMENT, &SECRET_ACCESS,
+    &SECRET_TABLE_KEY, &SECRET_ARGUMENT, &SECRET_ACCESS, &SECRET_ANY,
     &UNKNOWN_EVENT, &UNKNOWN_SCRIPT, &INVALID_FORMAT, &INVALID_PATTERN,
     &EXPANDED_ARGUMENT, &METHOD_WITHOUT_SELF, &DISCARDED_PCALL, &INVALID_SORT_COMPARATOR,
-    &FALSY_TERNARY, &MAP_AS_LIST, &UNCHECKED_INDEX, &MODIFIED_IN_LOOP,
+    &FALSY_TERNARY, &MAP_AS_LIST, &UNCHECKED_INDEX, &INDEX_ANY, &MODIFIED_IN_LOOP,
     &NIL_IN_LIST, &LOOP_VARIABLE_ASSIGNMENT, &OVERWRITTEN_GLOBAL, &DUPLICATE_CONDITION,
     &IDENTICAL_BRANCHES, &SELF_ASSIGNMENT, &CONSTANT_COMPARISON, &INFINITE_RECURSION,
     &INFINITE_LOOP, &NEWLINE_CALL,
@@ -255,13 +258,9 @@ pub fn append_structural_details_suffix(
     let mut wrong = Vec::new();
     for d in details {
         match d {
-            StructuralMismatchDetail::Missing { field } => missing.push(field.as_str()),
-            StructuralMismatchDetail::WrongType { field, expected: exp_ty, actual: act_ty } => {
-                wrong.push(format!("'{}' (expected `{}`, got `{}`)",
-                    field,
-                    analysis.format_value_type_depth(exp_ty, 1),
-                    analysis.format_value_type_depth(act_ty, 1),
-                ));
+            StructuralMismatchDetail::Missing { field } => missing.push(field.clone()),
+            StructuralMismatchDetail::WrongType { field, expected, actual } => {
+                push_mismatch_leaves(analysis, field.clone(), actual, expected, 0, &mut missing, &mut wrong);
             }
         }
     }
@@ -281,13 +280,91 @@ pub fn append_structural_details_suffix(
     }
 }
 
+/// How deep into nested tables a mismatch is followed to the field that causes it.
+const MAX_MISMATCH_DEPTH: usize = 8;
+/// How many of one array's elements a message describes.
+const MAX_MISMATCH_ELEMENTS: usize = 3;
+
+/// Describe why the value at `path` isn't an `expected`, as the fields inside it
+/// that are missing or wrong (`cards[1].rows[2].opts`): a table built of nested
+/// tables says no more about itself than `table[]`. The value itself is described
+/// when nothing inside it explains the mismatch.
+fn push_mismatch_leaves(
+    analysis: &AnalysisResult,
+    path: String,
+    actual: &ValueType,
+    expected: &ValueType,
+    depth: usize,
+    missing: &mut Vec<String>,
+    wrong: &mut Vec<String>,
+) {
+    if depth < MAX_MISMATCH_DEPTH {
+        if let Some(details) = analysis.nested_mismatch_details(actual, expected) {
+            for detail in details {
+                match detail {
+                    StructuralMismatchDetail::Missing { field } => missing.push(join_field_path(&path, &field)),
+                    StructuralMismatchDetail::WrongType { field, expected, actual } => {
+                        push_mismatch_leaves(analysis, join_field_path(&path, &field), &actual, &expected, depth + 1, missing, wrong);
+                    }
+                }
+            }
+            return;
+        }
+        let elements = mismatched_elements(analysis, actual, expected);
+        if !elements.is_empty() {
+            for (index, actual, expected) in elements {
+                push_mismatch_leaves(analysis, format!("{path}[{index}]"), &actual, &expected, depth + 1, missing, wrong);
+            }
+            return;
+        }
+    }
+    wrong.push(format!("'{}' (expected `{}`, got `{}`)",
+        path,
+        analysis.format_value_type_depth(expected, 1),
+        analysis.format_value_type_depth(actual, 1),
+    ));
+}
+
+/// `path.field`, or `path[N]` for a positional field, which is named `[N]`.
+fn join_field_path(path: &str, field: &str) -> String {
+    if path.is_empty() || field.starts_with('[') { format!("{path}{field}") } else { format!("{path}.{field}") }
+}
+
+/// The first elements of the list constructor `actual` that don't fit the element
+/// type of the array `expected` (`T[]`, or `T[]?`), as `(index, type, element type)`.
+fn mismatched_elements(analysis: &AnalysisResult, actual: &ValueType, expected: &ValueType) -> Vec<(usize, ValueType, ValueType)> {
+    let ValueType::Table(Some(list)) = actual else { return Vec::new() };
+    let mut arrays = match expected {
+        ValueType::Union(members) => members.as_slice(),
+        other => std::slice::from_ref(other),
+    }.iter().filter_map(|t| match t {
+        ValueType::Table(Some(idx)) => Some(analysis.table(*idx)),
+        _ => None,
+    });
+    // One table type to fit: between several, which the list was meant for is a guess.
+    let (Some(array), None) = (arrays.next(), arrays.next()) else { return Vec::new() };
+    let (Some(ValueType::Number), Some(element), None) = (&array.key_type, &array.value_type, &array.class_name) else {
+        return Vec::new();
+    };
+    analysis.table(*list).array_fields.iter().enumerate()
+        .filter_map(|(i, &expr)| Some((i + 1, analysis.resolve_expr_type(expr)?)))
+        .filter(|(_, ty)| !ty.is_assignable_to(element) && !analysis.is_table_subtype(ty, element))
+        .map(|(i, ty)| (i, ty, element.clone()))
+        .take(MAX_MISMATCH_ELEMENTS)
+        .collect()
+}
+
 pub fn append_structural_mismatch_suffix(
     message: &mut String,
     analysis: &AnalysisResult,
     actual: &ValueType,
     expected: &ValueType,
 ) {
-    let Some(details) = analysis.structural_mismatch_details(actual, expected) else { return };
+    let details = analysis.structural_mismatch_details(actual, expected).unwrap_or_else(|| {
+        mismatched_elements(analysis, actual, expected).into_iter()
+            .map(|(index, actual, expected)| StructuralMismatchDetail::WrongType { field: format!("[{index}]"), expected, actual })
+            .collect()
+    });
     append_structural_details_suffix(message, analysis, &details);
 }
 
@@ -356,6 +433,7 @@ pub fn run_all(analysis: &AnalysisResult, tree: &SyntaxTree) -> Vec<WowDiagnosti
         &undefined_field::UndefinedField,
         &need_check_nil::NeedCheckNil,
         &nil_index::NilIndex,
+        &index_any::IndexAny,
         &duplicate_set_field::DuplicateSetField,
         &missing_fields::MissingFields,
         &generic_constraint_mismatch::GenericConstraintMismatch,
@@ -540,6 +618,8 @@ pub const DEFAULT_DISABLED_CODES: &[&str] = &[
     UNKNOWN_RETURN_TYPE.code,
     UNKNOWN_LOCAL_TYPE.code,
     UNKNOWN_FIELD_TYPE.code,
+    SECRET_ANY.code,
+    INDEX_ANY.code,
     INVALID_OP.code,
     REDUNDANT_OR.code,
     REDUNDANT_AND.code,

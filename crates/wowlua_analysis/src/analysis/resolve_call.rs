@@ -767,7 +767,7 @@ impl<'a> Analysis<'a> {
                             } else {
                             // For backtick params (`T` or unions containing `T`), resolve the string literal to a type
                             let inferred = if param_annotations.get(i + self_offset).is_some_and(crate::annotations::annotation_contains_backtick) {
-                                self.resolve_backtick_arg(arg_expr_id, &arg_type)
+                                self.resolve_backtick_arg(arg_expr_id, &arg_type, param_type.as_ref())
                             } else if matches!(&arg_type, ValueType::String(None))
                                 && let Some(literal) = self.ir.string_literals.get(arg_expr_id)
                                 && self.func(func_idx).generic_constraints_raw.iter().any(|(n, c)| n == name && c.as_ref().is_some_and(|s| crate::annotations::parse_keyof_constraint(s).is_some()))
@@ -828,7 +828,7 @@ impl<'a> Analysis<'a> {
                                     let inferred = if param_annotations.get(i + self_offset)
                                         .is_some_and(crate::annotations::annotation_contains_backtick)
                                     {
-                                        self.resolve_backtick_arg(arg_expr_id, &stripped)
+                                        self.resolve_backtick_arg(arg_expr_id, &stripped, param_type.as_ref())
                                     } else {
                                         stripped
                                     };
@@ -4714,6 +4714,7 @@ impl<'a> Analysis<'a> {
                 if current.as_ref() == Some(&inferred) { continue; }
                 if let Some(ver) = self.ir.symbols[sym_idx.val()].versions.first_mut() {
                     ver.resolved_type = Some(inferred);
+                    self.ir.body_typed_params.insert(sym_idx);
                     iter_progress = true;
                     overall_progress = true;
                 }
@@ -5816,11 +5817,18 @@ impl<'a> Analysis<'a> {
     /// 1. Direct string literal lookup on the expression
     /// 2. Trace through SymbolRef to find the variable's string literal value
     /// 3. Fall back to `resolve_string_type_as_class`, or `Any` for bare strings
-    fn resolve_backtick_arg(&self, arg_expr_id: &ExprId, arg_type: &ValueType) -> ValueType {
+    ///
+    /// `param_type` is the parameter's type: where it also lists the names as a
+    /// case-insensitive enum (`` `T` | FrameType ``), a literal names the member it
+    /// matches, so `CreateFramePool("FRAME")` pools `Frame`s.
+    fn resolve_backtick_arg(&self, arg_expr_id: &ExprId, arg_type: &ValueType, param_type: Option<&ValueType>) -> ValueType {
+        let canonical = |name: &str| {
+            param_type.and_then(|t| t.case_insensitive_spelling(name)).unwrap_or_else(|| name.to_string())
+        };
         if let Some(class_name) = self.ir.string_literals.get(arg_expr_id) {
-            self.resolve_backtick_class_name(class_name)
+            self.resolve_backtick_class_name(&canonical(class_name))
         } else if let Some(class_name) = self.resolve_string_literal_through_expr(arg_expr_id) {
-            self.resolve_backtick_class_name(&class_name)
+            self.resolve_backtick_class_name(&canonical(&class_name))
         } else if let Some(constraint) = self.backtick_type_var_constraint(arg_expr_id, arg_type) {
             // The argument is a class name bound to a constrained type variable
             // `T: C` (`@param x \`T\`` + `@generic T: C` on the enclosing function),
