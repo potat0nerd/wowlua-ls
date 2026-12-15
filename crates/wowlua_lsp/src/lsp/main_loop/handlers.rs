@@ -2217,6 +2217,7 @@ pub(super) fn rescan_workspace_from_disk(
         file_callback_registries,
         file_string_consts,
         xml_bound_names: _,
+        xml_script_names: _,
         unreadable,
     } = scan_directory_tracked(
         &ws.roots,

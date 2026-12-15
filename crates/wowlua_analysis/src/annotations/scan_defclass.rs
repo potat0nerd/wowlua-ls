@@ -258,10 +258,12 @@ pub fn file_string_locals(block: &Block<'_>) -> HashMap<String, String> {
     for stmt in block.statements() {
         let Statement::LocalAssign(la) = stmt else { continue };
         let (Some(names), Some(exprs)) = (la.name_list(), la.expression_list()) else { continue };
-        if let ([name], [Expression::Literal(lit)]) = (names.names().as_slice(), exprs.expressions().as_slice())
-            && let Some(s) = lit.get_string()
-        {
-            strings.insert(name.clone(), s.trim_matches(|c: char| c == '"' || c == '\'').to_string());
+        for (name, expr) in names.names().into_iter().zip(exprs.expressions()) {
+            if let Expression::Literal(lit) = expr
+                && let Some(s) = lit.get_string()
+            {
+                strings.insert(name, s.trim_matches(|c: char| c == '"' || c == '\'').to_string());
+            }
         }
     }
     if strings.is_empty() {

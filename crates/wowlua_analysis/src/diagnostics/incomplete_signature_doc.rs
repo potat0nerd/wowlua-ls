@@ -16,14 +16,19 @@ impl DiagnosticPass for IncompleteSignatureDoc {
 
         let sentinel = crate::annotations::AnnotationType::Simple(String::new());
 
-        for (_func_idx, func) in analysis.local_functions() {
+        for (func_idx, func) in analysis.local_functions() {
             let Some(nid) = func.def_node.node_id else { continue };
 
-            let has_return_ann = !func.return_annotations.is_empty()
+            // A callback's return type from the parameter it is passed for has no raw form.
+            let has_return_ann = !func.return_annotations_raw.is_empty()
                 || func.returns_self
                 || func.returns_built;
-            let has_param_ann = func.param_annotations.iter().any(|a| a != &sentinel)
-                || func.vararg_annotation.is_some();
+            // Nor does the call a handler is passed to annotate its event parameter or
+            // varargs (an author who types the event's payload annotates both).
+            let has_vararg_ann = analysis.vararg_user_annotated_fns.contains(&func_idx);
+            let event_param = func.event_params.as_ref().filter(|_| !has_vararg_ann).map(|&(_, i)| i);
+            let has_param_ann = func.param_annotations.iter().enumerate().any(|(i, a)| a != &sentinel && Some(i) != event_param)
+                || has_vararg_ann;
             if !has_param_ann && !has_return_ann { continue; }
 
             let func_node = SyntaxNode { tree, id: nid };

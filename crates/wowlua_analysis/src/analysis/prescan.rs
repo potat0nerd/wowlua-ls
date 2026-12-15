@@ -1228,7 +1228,8 @@ impl<'a> Analysis<'a> {
                     let Some(expr_list) = la.expression_list() else { continue };
                     let names = name_list.names();
                     let exprs = expr_list.expressions();
-                    if names.len() != 1 || exprs.len() != 1 { continue; }
+                    // `local lib, oldMinor = LibStub:NewLibrary(...)`: the first is the class.
+                    if names.is_empty() || exprs.len() != 1 { continue; }
                     let Expression::FunctionCall(c) = &exprs[0] else { continue };
                     (Some(names[0].clone()), *c)
                 }

@@ -1236,6 +1236,33 @@ impl<'a> Analysis<'a> {
         self.ir.bracket_key_fields.contains_key(&table_idx) || !self.call_element_writes(table_idx).is_empty()
     }
 
+    /// Whether table `table_idx` holds elements of unknown type, which writes by a
+    /// variable key leave in a table reached through a field (`local db = ns.defaults`,
+    /// `db[name] = v`): which table that is shows only once the locals resolve.
+    fn holds_unknown_elements(&mut self, table_idx: TableIndex) -> bool {
+        if self.ir.unknown_element_tables.contains(&table_idx) {
+            return true;
+        }
+        let held = self.is_written_elements(&ValueType::Table(Some(table_idx)));
+        if held {
+            self.ir.unknown_element_tables.insert(table_idx);
+        }
+        held
+    }
+
+    /// Whether this file writes elements by a variable key through a local of type `record`.
+    fn is_written_elements(&mut self, record: &ValueType) -> bool {
+        for (table, key, value) in self.ir.deferred_element_writes.clone() {
+            if matches!(self.expr(value), Expr::Literal(ValueType::Nil)) || self.ir.string_literals.contains_key(&key) {
+                continue;
+            }
+            if self.resolve_expr(table).as_ref() == Some(record) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// The element types the writes into table `table_idx` give it before
     /// `infer_bracket_field_types` folds them into `value_type`: each bracket
     /// write's (`bracket_written_element`) and stored value's
@@ -3381,6 +3408,11 @@ impl<'a> Analysis<'a> {
                 .receiver_version
                 .min(self.ir.sym(sym_idx).versions.len().saturating_sub(1));
             let Some(mut table_idx) = self.deferred_write_table(sym_idx, ver_idx, &assign.field_name, assign.expr_id) else {
+                // A frame of several classes (`Frame & Template`) that has the field
+                // keeps its type: nothing else is written.
+                if !matches!(self.ir.sym(sym_idx).versions[ver_idx].resolved_type, Some(ValueType::Intersection(_))) {
+                    self.ir.unplaced_field_writes.insert(assign.field_name);
+                }
                 continue;
             };
             // A field write through a value of a workspace class this file declares
@@ -5822,7 +5854,7 @@ impl<'a> Analysis<'a> {
                         for lit in &key_literals {
                             if let Some(fi) = self.get_field(*idx, lit).cloned()
                                 && let Some(vt) = fi.annotation.or_else(|| self.resolve_expr(fi.expr))
-                                && !field_types.iter().any(|existing| self.types_equivalent(existing, &vt))
+                                && !self.is_structurally_duplicate_type(&field_types, &vt)
                             {
                                 field_types.push(vt);
                             }
@@ -5845,27 +5877,27 @@ impl<'a> Analysis<'a> {
                     // every written key and value resolves (constructor elements
                     // first, which that pass types before any later write). A
                     // table of elements alone waits for the pass. Once settled,
-                    // elements nothing typed in a table that took a scanned
-                    // field's place read as through the scan's `table`.
+                    // elements nothing typed (`t[k] = fill(t[k] or {})`) hold
+                    // anything, whatever the named fields do.
                     if !self.table(*idx).fields.is_empty() && self.has_element_writes(*idx) {
                         if self.elements_settled {
-                            if self.ir.unknown_element_tables.contains(idx) {
-                                return Some(ValueType::Any);
-                            }
-                        } else {
-                            if !self.table(*idx).array_fields.is_empty() {
-                                return None;
-                            }
-                            let keys: Vec<ExprId> = self.ir.bracket_key_fields.get(idx)
-                                .map(|writes| writes.iter().map(|&(key, _)| key).collect())
-                                .unwrap_or_default();
-                            if !keys.into_iter().all(|key| self.resolve_expr(key).is_some()) {
-                                return None;
-                            }
-                            if let Some(vt) = Self::union_of(self.written_element_types(*idx, false)?) {
-                                return Some(vt);
-                            }
+                            return Some(ValueType::Any);
                         }
+                        if !self.table(*idx).array_fields.is_empty() {
+                            return None;
+                        }
+                        let keys: Vec<ExprId> = self.ir.bracket_key_fields.get(idx)
+                            .map(|writes| writes.iter().map(|&(key, _)| key).collect())
+                            .unwrap_or_default();
+                        if !keys.into_iter().all(|key| self.resolve_expr(key).is_some()) {
+                            return None;
+                        }
+                        if let Some(vt) = Self::union_of(self.written_element_types(*idx, false)?) {
+                            return Some(vt);
+                        }
+                    }
+                    if !self.table(*idx).fields.is_empty() && self.holds_unknown_elements(*idx) {
+                        return self.elements_settled.then_some(ValueType::Any);
                     }
                     let names: Vec<String> = {
                         let t = self.table(*idx);
@@ -5887,9 +5919,12 @@ impl<'a> Analysis<'a> {
                         for (expr, ann) in field_data {
                             if let Some(field_vt) = ann.or_else(|| self.resolve_expr(expr))
                                 && !field_vt.contains_type_variable()
-                                && !inferred.iter().any(|existing| self.types_equivalent(existing, &field_vt)) {
+                                && !self.is_structurally_duplicate_type(&inferred, &field_vt) {
                                     inferred.push(field_vt);
                                 }
+                        }
+                        if Self::are_unlike(&inferred) {
+                            return Some(ValueType::Any);
                         }
                         if !inferred.is_empty() {
                             inferred.push(ValueType::Nil);
@@ -5975,6 +6010,9 @@ impl<'a> Analysis<'a> {
         if !types.is_empty() {
             return Some(ValueType::make_union(types));
         }
+        if self.is_written_elements(&ValueType::TableShape(Box::new(shape.clone()))) {
+            return Some(ValueType::Any);
+        }
         for (_, vt) in &shape.fields {
             if !vt.contains_type_variable() && !types.iter().any(|existing| self.types_equivalent(existing, vt)) {
                 types.push(vt.clone());
@@ -5983,8 +6021,33 @@ impl<'a> Analysis<'a> {
         if types.is_empty() {
             return None;
         }
+        if Self::are_unlike(&types) {
+            return Some(ValueType::Any);
+        }
         types.push(ValueType::Nil);
         Some(ValueType::make_union(types))
+    }
+
+    /// Whether `types`, a record's fields, are values of different kinds (`{ size = 1,
+    /// font = "x" }`). Which one `defaults[name]` reads depends on the name, so their
+    /// union would say that a size may be a string.
+    fn are_unlike(types: &[ValueType]) -> bool {
+        fn kinds(ty: &ValueType, out: &mut Vec<&'static str>) {
+            let kind = match ty {
+                ValueType::Union(members) => return members.iter().for_each(|member| kinds(member, out)),
+                ValueType::OpaqueAlias(_, inner) | ValueType::Secret(inner) | ValueType::CaseInsensitive(inner) => return kinds(inner, out),
+                ValueType::Number | ValueType::NumberLiteral(_) => "number",
+                ValueType::String(_) => "string",
+                ValueType::Boolean(_) => "boolean",
+                ValueType::Function(_) | ValueType::FunctionSig(_) => "function",
+                ValueType::Table(_) | ValueType::TableShape(_) | ValueType::Intersection(_) => "table",
+                _ => return,
+            };
+            if !out.contains(&kind) { out.push(kind); }
+        }
+        let mut found = Vec::new();
+        types.iter().for_each(|ty| kinds(ty, &mut found));
+        found.len() > 1
     }
 
     /// What `t[key]` reads from a table carried across files inline

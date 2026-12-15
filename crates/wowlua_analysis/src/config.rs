@@ -339,6 +339,8 @@ pub struct ProjectConfigs {
     /// attributes and handler function names from `<On* function="...">` attributes.
     /// Merged into both `allowed_read_globals_for` and `allowed_write_globals_for`.
     xml_bound_globals: AllowedGlobals,
+    /// Every name the workspace's XML scripts use ([`crate::xml_scan::XmlScanResult::script_names`]).
+    xml_script_names: HashSet<String>,
     /// The `.wowluarc.json` and `.toc` files found but not read, whose settings
     /// the rest is without.
     unreadable: Vec<UnreadableFile>,
@@ -458,6 +460,16 @@ impl ProjectConfigs {
     pub fn set_xml_bound_globals(&mut self, names: impl IntoIterator<Item = String>) {
         self.xml_bound_globals = AllowedGlobals::default();
         self.xml_bound_globals.extend_from_strings(names);
+    }
+
+    /// Register the names the workspace's XML scripts use.
+    pub fn set_xml_script_names(&mut self, names: HashSet<String>) {
+        self.xml_script_names = names;
+    }
+
+    /// Whether some XML script uses a function or member `name`.
+    pub fn is_used_by_xml(&self, name: &str) -> bool {
+        self.xml_script_names.contains(name)
     }
 
     /// Check if a path is ignored. Built-in default-ignored directories (e.g.

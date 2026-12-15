@@ -5963,18 +5963,19 @@ fn build_per_addon_tables_from_globals(
 #[test]
 fn repeated_analysis_infers_the_same_type() {
     // Regression: analysing the same source twice used to produce different
-    // types, because a dynamic `t[key]` unions the field types of `t` by walking
+    // types, because a dynamic `t[key]` unions the field types of `t` (values of
+    // one kind: a mixed record reads `any`) by walking
     // a hash map whose iteration order was reseeded per map. That flipped the
     // union's member order — and, when it changed which expression the fixpoint
     // resolved first, whether the type resolved at all — so the same binary
     // reported a diagnostic on one run and not the next.
     let src = "\
 local registry = {
-    alpha = 1,
-    bravo = \"two\",
-    charlie = true,
-    delta = {},
-    echo = 5.5,
+    alpha = { 1 },
+    bravo = { \"two\" },
+    charlie = { true },
+    delta = { {} },
+    echo = { print },
 }
 local function pick(key)
     return registry[key]
@@ -9605,6 +9606,7 @@ fn test_unused_function_cross_file() {
         &pre_globals,
         &file_refs,
         &|p| project_configs.is_library(p),
+        &|name| project_configs.is_used_by_xml(name),
     );
     let unused_names: HashSet<&str> = unused.iter().map(|u| u.name.as_str()).collect();
 
@@ -9617,6 +9619,19 @@ fn test_unused_function_cross_file() {
         unused_names.contains("UnusedAssignFunc"),
         "UnusedAssignFunc should be flagged as unused, got: {:?}", unused_names,
     );
+
+    // Used by XML scripts, on a frame built by another function, on a value of
+    // unknown type, and locals defined with `function name()`.
+    for used in [
+        "UnusedFnRowMixin:CalledByHandler", "UnusedFnRowMixin:CalledByScript",
+        "UnusedFnRowMixin:CalledOnBuiltRow", "UnusedFnRowMixin:CalledOnUnknown",
+        "forwardOne", "forwardTwo", "UnusedFnHandlers.PLAYER_LOGIN", "UnusedFnFromMacro",
+    ] {
+        assert!(!unused_names.contains(used), "{used} should not be flagged, got: {unused_names:?}");
+    }
+    for unused in ["UnusedFnRowMixin:CalledByNothing", "UnusedFnHandlers.NOT_AN_EVENT"] {
+        assert!(unused_names.contains(unused), "{unused} should be flagged, got: {unused_names:?}");
+    }
 
     // UsedGlobal and UsedAssignFunc should NOT be flagged (referenced from user.lua).
     assert!(
@@ -10110,4 +10125,23 @@ fn package_visibility_crossfile() {
     for lua_file in ["tests/luals-features/declares.lua", "tests/luals-features/uses.lua"] {
         run_annotation_tests(&TestConfig { lua_file, with_stubs: true, scan_dir: Some("tests/luals-features") });
     }
+}
+
+/// Addon code without annotations, whose patterns the checks must not report.
+#[test]
+fn untyped_addon() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/untyped-addon/test.lua",
+        with_stubs: true,
+        scan_dir: Some("tests/untyped-addon"),
+    });
+}
+
+#[test]
+fn embedded_library() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/embedded-library/test.lua",
+        with_stubs: true,
+        scan_dir: Some("tests/embedded-library"),
+    });
 }

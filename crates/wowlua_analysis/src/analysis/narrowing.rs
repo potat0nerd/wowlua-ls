@@ -4581,6 +4581,50 @@ impl<'a> Analysis<'a> {
         }
     }
 
+    /// Add the field guards of an `and`/`or` chain's operand `expr`, which is truthy
+    /// (`holds`) or falsy where the rest of the chain runs.
+    fn push_field_guards(&self, expr: &Expression<'_>, scope_idx: ScopeIndex, holds: bool, guards: &mut FieldGuards) {
+        let field = if holds {
+            self.detect_and_lhs_field_guard(expr, scope_idx)
+        } else {
+            self.detect_or_lhs_field_guard(expr, scope_idx)
+        };
+        if let Some(guard) = field {
+            push_guard(guards, guard);
+        }
+        if let Some(guard) = self.variable_key_guard(expr, scope_idx, holds) {
+            push_guard(guards, guard);
+        }
+    }
+
+    /// The element `expr` tests by a variable key (`t.list[k] and ...`,
+    /// `t.list[k] == nil or ...`). The field guards only take the table's own path
+    /// (`t.list`) from it, which the test proves too.
+    fn variable_key_guard(&self, expr: &Expression<'_>, scope_idx: ScopeIndex, holds: bool) -> Option<(SymbolIndex, Vec<String>, GuardNarrow)> {
+        let recurse = |inner: &Expression<'_>, holds| ensure_sufficient_stack(|| self.variable_key_guard(inner, scope_idx, holds));
+        let (ident, narrow) = match expr {
+            Expression::GroupedExpression(g) => return recurse(&g.get_expression()?, holds),
+            Expression::UnaryExpression(u) if u.kind() == Operator::Not => return recurse(u.get_terms().first()?, !holds),
+            Expression::Identifier(ident) if holds => (*ident, GuardNarrow::StripFalsy),
+            Expression::BinaryExpression(bin) if bin.kind() == if holds { Operator::NotEquals } else { Operator::Equals } => {
+                match bin.get_terms().as_slice() {
+                    [Expression::Identifier(ident), nil] | [nil, Expression::Identifier(ident)] if Self::is_nil_literal(nil) => {
+                        (*ident, GuardNarrow::StripNil)
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        if !ident.has_any_dynamic_bracket() || ident.has_complex_dynamic_bracket() {
+            return None;
+        }
+        let names = ident.names_with_brackets();
+        let (root, chain) = names.split_first()?;
+        let sym_idx = self.get_symbol(&SymbolIdentifier::Name(root.clone()), scope_idx)?;
+        (!chain.is_empty()).then(|| (sym_idx, chain.to_vec(), narrow))
+    }
+
     /// Detect field access guards in `and` LHS. Returns `(sym_idx, field_chain, GuardNarrow)`:
     /// - `self.field and ...` → `StripFalsy` (bare truthiness)
     /// - `self.field ~= nil and ...` → `StripNil`
@@ -4835,9 +4879,7 @@ impl<'a> Analysis<'a> {
                         Some(earlier) => guards.extend(earlier),
                         None => ensure_sufficient_stack(|| self.collect_and_chain_field_guards_inner(lhs, scope_idx, guards)),
                     }
-                    if let Some(g) = self.detect_and_lhs_field_guard(rhs, scope_idx) {
-                        push_guard(guards, g);
-                    }
+                    self.push_field_guards(rhs, scope_idx, true, guards);
                 }
                 return;
             }
@@ -4848,20 +4890,14 @@ impl<'a> Analysis<'a> {
                         ensure_sufficient_stack(|| self.collect_and_chain_field_guards_inner(lhs, scope_idx, guards));
                         let rhs_terms = rhs_bin.get_terms();
                         if let [mid, rhs_of_and] = rhs_terms.as_slice() {
-                            if let Some(g) = self.detect_and_lhs_field_guard(mid, scope_idx) {
-                                push_guard(guards, g);
-                            }
-                            if let Some(g) = self.detect_and_lhs_field_guard(rhs_of_and, scope_idx) {
-                                push_guard(guards, g);
-                            }
+                            self.push_field_guards(mid, scope_idx, true, guards);
+                            self.push_field_guards(rhs_of_and, scope_idx, true, guards);
                         }
                         return;
                     }
             }
         }
-        if let Some(g) = self.detect_and_lhs_field_guard(expr, scope_idx) {
-            push_guard(guards, g);
-        }
+        self.push_field_guards(expr, scope_idx, true, guards);
     }
 
     /// Collect flavor-guard masks from all intermediate `and` operands.
@@ -5199,8 +5235,8 @@ impl<'a> Analysis<'a> {
         let cache = &self.chain_prefixes.or_field_guards;
         let (earlier, operands) = cached_chain_operands(cache, *lhs, Operator::Or, scope_idx, false);
         let mut guards = earlier.unwrap_or_default();
-        for guard in operands.iter().filter_map(|operand| self.detect_or_lhs_field_guard(operand, scope_idx)) {
-            push_guard(&mut guards, guard);
+        for operand in &operands {
+            self.push_field_guards(operand, scope_idx, false, &mut guards);
         }
         cache.set(lhs, scope_idx, false, &guards);
         guards

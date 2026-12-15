@@ -1375,3 +1375,13 @@ local function forwardDefaultCount(count)
     return nilDefaultCount(count)
 end
 forwardDefaultCount(1)
+
+-- ── A parameter tested before any use accepts nil ──
+local function setWatches(watches, old)
+    if old == watches then return end
+    local kept = { watches }
+    if not watches then return end
+    for _, watch in ipairs(watches) do print(watch) end
+end
+setWatches(nil, 1)
+setWatches({ 1 }, 2)

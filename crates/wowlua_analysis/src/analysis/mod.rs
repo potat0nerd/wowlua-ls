@@ -1112,6 +1112,14 @@ pub struct Ir {
     /// Unannotated parameters whose type backward inference guessed from how the
     /// body uses them: a hint, not something the author declared.
     pub body_typed_params: HashSet<SymbolIndex>,
+    /// Fields written through a local whose table isn't known (an untyped
+    /// parameter) or isn't written (an element of a list, whose type is every
+    /// element's). `undefined-field` can't tell which values have them.
+    pub unplaced_field_writes: HashSet<String>,
+    /// The scope each read of a global the file assigns is in.
+    pub own_global_reads: HashMap<ExprId, ScopeIndex>,
+    /// Reads of a global through the environment (`_G.X`, `_G["X"]`).
+    pub global_env_reads: HashSet<ExprId>,
     /// The `[k] = v` constructors among those written over the scan's type
     /// (`mark_unknown_element_tables`), or to a field other files read through the
     /// table-field harvest (`mark_harvested_field_maps`). Their writes type their
@@ -5449,6 +5457,9 @@ impl<'a> Analysis<'a> {
                 unknown_element_tables: HashSet::default(),
                 reads_beyond_inferred_params: HashMap::default(),
                 body_typed_params: HashSet::default(),
+                unplaced_field_writes: HashSet::default(),
+                own_global_reads: HashMap::default(),
+                global_env_reads: HashSet::default(),
                 scanned_field_maps: HashSet::default(),
                 overlay: HashMap::default(),
                 symbol_overlay: HashMap::default(),

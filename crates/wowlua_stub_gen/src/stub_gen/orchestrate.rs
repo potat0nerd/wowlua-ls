@@ -606,6 +606,10 @@ pub fn regenerate_stubs() {
     if let Err(e) = apply_case_insensitive_aliases_to_dir(&clone_dir.join("Annotations/Core")) {
         source_errors.push(e);
     }
+    // Text the client takes a number for.
+    if let Err(e) = apply_number_text_params_to_dir(&clone_dir.join("Annotations/Core")) {
+        source_errors.push(e);
+    }
 
     // Step 4b2: Collect the final set of (class, method) pairs from Ketho's vendor stubs
     // (after wiki enrichment). Used to filter ScriptObject stubs to only new methods.

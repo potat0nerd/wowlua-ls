@@ -1994,8 +1994,8 @@ local _entranceLen = _entrancePos:GetLength()
 -- diagnostic's absence; the hovers pin the recovered second return type. The plain
 -- table argument draws missing-fields exactly as it does with a single target.
 local _continentID, _worldPos = C_Map.GetWorldPosFromMapPos(84, { x = 0.5, y = 0.5 })
---    ^ hover: (local) _continentID: number
---                  ^ hover: (local) _worldPos: Vector2DMixin
+--    ^ hover: (local) _continentID: number?
+--                  ^ hover: (local) _worldPos: Vector2DMixin?
 --                                                              ^ diag: missing-fields
 
 -- ── UiMapPoint static factories return the nominal UiMapPoint (not an anon shape) ──
@@ -2369,3 +2369,16 @@ local function UseStubGlobalReturns()
     local _ = gCount
     --        ^ hover: (local) gCount: number
 end
+
+-- A string an overload's literals don't include takes the base signature.
+local clockText = date("%H:%M")
+--    ^ hover: (local) clockText: string
+local clockChoice = date(clockText == "" and "%H" or "%Y")
+--    ^ hover: (local) clockChoice: string
+local clockYear = date("*t").year
+--    ^ hover: (local) clockYear: number
+-- The player always exists; another unit may not.
+local _, playerFile = UnitClass("player")
+--       ^ hover: (local) playerFile: string
+local _, targetFile = UnitClass("target")
+--       ^ hover: (local) targetFile: secret<string>?

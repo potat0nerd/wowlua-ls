@@ -108,6 +108,9 @@ fn union_receiver_declares_field(
 ) -> bool {
     let Some(sym) = root_symbol else { return false };
     let Some(rt) = analysis.symbol_resolved_type_at(sym, ident_start) else { return false };
+    // `any & Template` (a frame of a type no stub declares): the unknown part may
+    // be what has the field.
+    if matches!(rt, ValueType::Intersection(parts) if parts.iter().any(super::is_type_permissive)) { return true; }
     if !matches!(rt, ValueType::Union(_)) { return false; }
     let mut indices = Vec::new();
     super::collect_class_indices(rt, &mut indices);

@@ -276,3 +276,20 @@ local function writesElement(members, name)
     members[name] = members[name] or {}
     members[name].online = true
 end
+
+-- An element tested or set earlier in the function was thought of.
+---@type table<string, {online: boolean}>
+local members = {}
+---@param key string
+local function testedElement(key)
+    local online = members[key] and members[key].online
+    if not members[key] then members[key] = { online = true } end
+    return members[key].online, online
+end
+testedElement("a")
+---@param key string
+local function untestedElement(key)
+    return members[key].online
+    --     ^ diag: unchecked-index
+end
+untestedElement("a")

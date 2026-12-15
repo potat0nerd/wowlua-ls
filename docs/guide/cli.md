@@ -10,7 +10,7 @@ Scan an addon directory and report all diagnostics:
 wowlua_ls check path/to/addon
 ```
 
-By default (`--severity warning`), errors and warnings are shown. Include hints (unused locals, inject-field, style issues) with `--severity hint`:
+By default (`--severity warning`), errors and warnings are shown, and so is anything the config gives the severity `information` (labelled `info`). Include hints (unused locals, inject-field, style issues) with `--severity hint`:
 
 ```bash
 wowlua_ls check path/to/addon --severity hint

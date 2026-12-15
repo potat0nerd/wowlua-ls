@@ -20,6 +20,10 @@ pub struct XmlScanResult {
     /// These should be auto-allowed so their Lua-side declarations don't trip
     /// `create-global` and reads don't trip `undefined-global`.
     pub xml_bound_names: HashSet<String>,
+    /// Every name the scripts use: handlers (`<OnClick method="Select"/>`) and the
+    /// words of inline code (`self:GetParent():Select()`). What they're read off
+    /// isn't known, so `unused-function` takes a function of that name as used.
+    pub script_names: HashSet<String>,
     /// Names of the `classes` declared `virtual="true"` (templates, not globals).
     pub templates: HashSet<String>,
 }
@@ -32,6 +36,7 @@ struct ScanContext {
     mixin_augments: Vec<ClassDecl>,
     intrinsics: HashMap<String, String>,
     xml_bound_names: HashSet<String>,
+    script_names: HashSet<String>,
     templates: HashSet<String>,
 }
 
@@ -289,6 +294,7 @@ pub fn scan_xml_content(text: &str, path: &Path) -> XmlScanResult {
         mixin_augments: Vec::new(),
         intrinsics: HashMap::default(),
         xml_bound_names: HashSet::default(),
+        script_names: HashSet::default(),
         templates: HashSet::default(),
     };
     let mut script_depth: usize = 0;
@@ -360,6 +366,9 @@ pub fn scan_xml_content(text: &str, path: &Path) -> XmlScanResult {
                 }
             }
             Ok(Event::Text(ref e)) => {
+                if script_depth > 0 {
+                    record_script_names(&mut ctx.script_names, &e.unescape().unwrap_or_default());
+                }
                 // A `<Script>` body is an opaque embedded Lua chunk, not frame
                 // structure: there `self` is a method receiver, not the frame, so a
                 // `Mixin(self, X)` inside one must not be attributed to the enclosing
@@ -372,6 +381,7 @@ pub fn scan_xml_content(text: &str, path: &Path) -> XmlScanResult {
                 // `unescape()` borrows when there are no entities, so the common
                 // whitespace-only text nodes don't allocate before the gate.
                 let text = e.unescape().unwrap_or_default();
+                record_script_names(&mut ctx.script_names, &text);
                 if text.contains("Mixin") {
                     record_inline_mixins(&mut ctx.stack, &mut ctx.xml_bound_names, &text);
                 }
@@ -381,9 +391,13 @@ pub fn scan_xml_content(text: &str, path: &Path) -> XmlScanResult {
             }
             Ok(Event::CData(ref e)) => {
                 if script_depth > 0 {
+                    record_script_names(&mut ctx.script_names, &String::from_utf8_lossy(e.as_ref()));
+                }
+                if script_depth > 0 {
                     continue;
                 }
                 let text = String::from_utf8_lossy(e.as_ref());
+                record_script_names(&mut ctx.script_names, &text);
                 if text.contains("Mixin") {
                     record_inline_mixins(&mut ctx.stack, &mut ctx.xml_bound_names, &text);
                 }
@@ -405,6 +419,7 @@ pub fn scan_xml_content(text: &str, path: &Path) -> XmlScanResult {
         globals: ctx.globals,
         mixin_augments: ctx.mixin_augments,
         xml_bound_names: ctx.xml_bound_names,
+        script_names: ctx.script_names,
         templates: ctx.templates,
     }
 }
@@ -433,6 +448,10 @@ fn process_open_tag(
         frame.onload.methods.push(method);
     }
 
+    if let Some(method) = get_attr(e, b"method").filter(|m| is_valid_global_name(m)) {
+        ctx.script_names.insert(method);
+    }
+
     // Extract handler function names from <On* function="..."> script handler elements
     if tag_name.starts_with("On")
         && let Some(handler) = get_attr(e, b"function")
@@ -444,6 +463,7 @@ fn process_open_tag(
         {
             frame.onload.functions.push(handler.clone());
         }
+        ctx.script_names.insert(handler.clone());
         ctx.xml_bound_names.insert(handler);
     }
 
@@ -975,6 +995,15 @@ fn record_inline_mixins(stack: &mut [StackEntry], bound: &mut HashSet<String>, t
             if !frame.mixins.contains(&name) {
                 frame.mixins.push(name);
             }
+        }
+    }
+}
+
+/// Record every identifier of the Lua code `text` (the only text UI XML holds).
+fn record_script_names(names: &mut HashSet<String>, text: &str) {
+    for word in text.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
+        if !word.is_empty() && !word.starts_with(|c: char| c.is_ascii_digit()) && !names.contains(word) {
+            names.insert(word.to_string());
         }
     }
 }

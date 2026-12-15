@@ -443,6 +443,24 @@ fn classify_body_ctor_entry(field: SyntaxNode<'_>, value: &Expression<'_>, scope
     }
 }
 
+/// Whether the definition `function name()` at `func` gives its value to a local
+/// declared before it, in its block or one around that (`local name`).
+fn assigns_forward_declared_local(func: SyntaxNode<'_>, name: &str) -> bool {
+    let start = func.text_range().start();
+    func.ancestors().skip(1).any(|block| {
+        block.children()
+            .take_while(|stmt| stmt.text_range().start() < start)
+            .any(|stmt| match stmt.kind() {
+                SyntaxKind::LocalAssignStatement => LocalAssign::cast(stmt)
+                    .and_then(|assign| assign.name_list())
+                    .is_some_and(|names| names.names().iter().any(|n| n == name)),
+                SyntaxKind::FunctionDefinition => FunctionDefinition::cast(stmt)
+                    .is_some_and(|f| f.is_local() && f.name().as_deref() == Some(name)),
+                _ => false,
+            })
+    })
+}
+
 /// The names `node` binds as locals (`local`/`local function`/params/for-vars).
 pub(super) fn local_bindings(node: SyntaxNode<'_>) -> Vec<String> {
     match node.kind() {
@@ -1917,6 +1935,7 @@ pub fn scan_file_globals_with_synth(
                 {
                     call_offsets.insert(name.clone(), u32::from(call.syntax().text_range().start()));
                 }
+                let annotated_class = class_name.is_some() || names.first().is_some_and(|name| class_vars.contains_key(name));
                 if let Some(class_name) = class_name {
                     if names.len() == 1 {
                         class_vars.insert(names[0].clone(), class_name);
@@ -1950,16 +1969,20 @@ pub fn scan_file_globals_with_synth(
                         }
                         local_type_vars.insert(names[0].clone(), type_name);
                     }
-                    // Defclass-style calls: `local X = Y:Init("ClassName")` or `local X = DefineClass("ClassName")`.
-                    if exprs.len() == 1
-                        && let Expression::FunctionCall(call) = &exprs[0]
-                        && let Some(cn) = guessed_class(call, &string_locals)
-                    {
-                        class_vars.insert(names[0].clone(), cn);
-                        class_var_guesses.insert(names[0].clone());
-                        if let Some(callee) = call.identifier().and_then(|ident| ident.names().pop()) {
-                            guess_callees.insert(names[0].clone(), callee);
-                        }
+                }
+                // Defclass-style calls: `local X = Y:Init("ClassName")`, `local X = DefineClass("ClassName")`
+                // or `local X, old = Lib:New("ClassName")`, whose first result is the class.
+                if !annotated_class
+                    && exprs.len() == 1
+                    && let Expression::FunctionCall(call) = &exprs[0]
+                    && let Some(first) = names.first()
+                    && (names.len() == 1 || !class_vars.contains_key(first))
+                    && let Some(cn) = guessed_class(call, &string_locals)
+                {
+                    class_vars.insert(first.clone(), cn);
+                    class_var_guesses.insert(first.clone());
+                    if let Some(callee) = call.identifier().and_then(|ident| ident.names().pop()) {
+                        guess_callees.insert(first.clone(), callee);
                     }
                 }
                 // Record the local's value type for cross-file `ns.Field = local`
@@ -2304,7 +2327,11 @@ pub fn scan_file_globals_with_synth(
                     );
                     // Local functions are file-scoped, not cross-file globals
                     // (multi-name branch needs no check — Lua syntax forbids `local function a.b()`)
-                    if names.len() == 1 && !func.is_local() {
+                    if names.len() == 1
+                        && !func.is_local()
+                        && !assigns_forward_declared_local(func.syntax(), &names[0])
+                        && !loop_bound(&names[0], func.syntax().text_range().start().into())
+                    {
                         globals.push(ExternalGlobal { name: names[0].clone(), ..base });
                     } else if names.len() >= 2 {
                         let root_name = &names[0];

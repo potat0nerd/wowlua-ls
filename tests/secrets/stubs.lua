@@ -12,12 +12,12 @@ local name, realm = UnitName("target")
 
 -- NeverSecret returns stay plain.
 local _, _, _, _, _, isTradeskill, _, _, _, castBarID = UnitCastingInfo("target")
---                   ^ hover: (local) isTradeskill: boolean
+--                   ^ hover: (local) isTradeskill: boolean?
 
 -- Structure fields of a secret-returning API.
 local cooldown = C_Spell.GetSpellCooldown(61304)
 local duration = cooldown and cooldown.duration
---    ^ hover: (local) duration: secret<number>
+--    ^ hover: (local) duration: secret<number>?
 
 -- `@secret-unless`: the player's own identity is never secret, also through
 -- `select`.
@@ -29,14 +29,14 @@ local classID = select(3, UnitClass("player"))
 --    ^ hover: (local) classID: number
 -- Cast and max-power secrecy doesn't apply to the player's units either.
 local _, _, _, _, castEndTimeMs = UnitCastingInfo("player")
---                ^ hover: (local) castEndTimeMs: number
+--                ^ hover: (local) castEndTimeMs: number?
 local castRemaining = (castEndTimeMs - GetTime()) / 1000
 local _, _, _, _, channelEndTimeMs = UnitChannelInfo("pet")
---                ^ hover: (local) channelEndTimeMs: number
+--                ^ hover: (local) channelEndTimeMs: number?
 local playerMaxPower = UnitPowerMax("player")
 --    ^ hover: (local) playerMaxPower: number
 local _, _, _, _, focusCastEndTimeMs = UnitCastingInfo("focus")
---                ^ hover: (local) focusCastEndTimeMs: secret<number>
+--                ^ hover: (local) focusCastEndTimeMs: secret<number>?
 
 -- Fields of structures Blizzard's docs don't describe come from the wiki: every
 -- `AuraData` field may be secret except the ones marked NeverSecret.
@@ -293,7 +293,7 @@ local fakeHealth = secretwrap(5)
 local realHealth = secretunwrap(fakeHealth)
 --    ^ hover: (local) realHealth: number
 local plainName = secretunwrap(UnitName("target"))
---    ^ hover: (local) plainName: string
+--    ^ hover: (local) plainName: string?
 
 -- ── Lua library: number parameters reject secrets, string ones are untouched ───
 

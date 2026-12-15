@@ -938,6 +938,12 @@ impl<'a> Analysis<'a> {
             self.symbol_version_at.insert(tok_start, version_idx);
             let sym_ref = self.ir.push_expr(Expr::SymbolRef(symbol_idx, version_idx));
             self.sym_ref_sites.entry(symbol_idx).or_default().push((sym_ref, tok_start));
+            if !symbol_idx.is_external()
+                && self.ir.sym(symbol_idx).scope_idx == ScopeIndex(0)
+                && !self.ir.local_decl_symbols.contains(&symbol_idx)
+            {
+                self.ir.own_global_reads.insert(sym_ref, scope_idx);
+            }
             let narrowed = if !self.is_narrowing_overridden(symbol_idx, scope_idx) {
                 if self.is_symbol_falsy_narrowed(symbol_idx, scope_idx) {
                     self.ir.push_expr(Expr::StripFalsy(sym_ref))
@@ -1078,6 +1084,7 @@ impl<'a> Analysis<'a> {
             self.symbol_version_at.insert(name_token_start, version_idx);
             let sym_ref = self.ir.push_expr(Expr::SymbolRef(symbol_idx, version_idx));
             self.sym_ref_sites.entry(symbol_idx).or_default().push((sym_ref, name_token_start));
+            self.ir.global_env_reads.insert(sym_ref);
             sym_ref
         } else {
             self.ir.push_expr(Expr::Unknown)

@@ -4630,3 +4630,92 @@ fn test_deprecation_fallback_names() {
         function OldWrapper(a)\n\tif a == 1 then return C_Doc.New(a); end\nend\n";
     assert_eq!(parse_fallback_names(source), ["OldGlobal", "C_Doc.Old", "C_Doc.Wrapped", "OldWrapper"]);
 }
+
+#[test]
+fn may_return_nothing_makes_a_functions_returns_nilable() {
+    let mut docs = BlizzardApiDocs::default();
+    parse_blizzard_api_doc_file(r#"
+local ThingDoc =
+{
+	Name = "Thing",
+	Type = "System",
+	Namespace = "C_Thing",
+
+	Functions =
+	{
+		{
+			Name = "GetInfo",
+			Type = "Function",
+			MayReturnNothing = true,
+
+			Returns =
+			{
+				{ Name = "info", Type = "ThingInfo", Nilable = false },
+				{ Name = "icon", Type = "fileID", Nilable = true },
+			},
+		},
+		{
+			Name = "GetCount",
+			Type = "Function",
+
+			Returns =
+			{
+				{ Name = "count", Type = "number", Nilable = false },
+			},
+		},
+	},
+};
+"#, &mut docs, &BlizzardDocRegexes::new());
+    let index = build_secret_index(&docs, &[], &HashSet::default());
+    let stub = "---@return ThingInfo info\n---@return number? icon\nfunction C_Thing.GetInfo() end\n\n---@return number count\nfunction C_Thing.GetCount() end\n";
+    assert_eq!(
+        apply_secret_annotations(stub, &index).expect("stub should change"),
+        "---@return ThingInfo? info\n---@return number? icon\nfunction C_Thing.GetInfo() end\n\n---@return number count\nfunction C_Thing.GetCount() end\n",
+    );
+    // It says nothing about secrecy, which is what the regen alarms on.
+    assert!(index.is_empty());
+}
+
+#[test]
+fn unit_functions_always_answer_for_the_player() {
+    let mut docs = BlizzardApiDocs::default();
+    parse_blizzard_api_doc_file(r#"
+local UnitDoc =
+{
+	Name = "Unit",
+	Type = "System",
+
+	Functions =
+	{
+		{
+			Name = "UnitPowerType",
+			Type = "Function",
+			MayReturnNothing = true,
+
+			Returns =
+			{
+				{ Name = "powerType", Type = "number", Nilable = false },
+			},
+		},
+	},
+};
+"#, &mut docs, &BlizzardDocRegexes::new());
+    let index = build_secret_index(&docs, &[], &HashSet::default());
+    let stub = "---@param unit UnitToken\n---@param index? number Default = 0\n---@return number powerType\nfunction UnitPowerType(unit, index) end\n";
+    assert_eq!(
+        apply_secret_annotations(stub, &index).expect("stub should change"),
+        "---@overload fun(unit: \"player\", index?: number): number\n---@param unit UnitToken\n---@param index? number Default = 0\n---@return number? powerType\nfunction UnitPowerType(unit, index) end\n",
+    );
+}
+
+#[test]
+fn text_params_taking_a_number_are_widened() {
+    let stub = "---@param text? string Default = \nfunction FontString:SetText(text) end\n\n---@param textL string\n---@param textR string?\n---@param rL? number\nfunction GameTooltip:AddDoubleLine(textL, textR, rL) end\n\n---@param text string\nfunction FontString:SetName(text) end\n";
+    let mut found = HashSet::default();
+    let out = widen_number_text_params(stub, &mut found).expect("stub should change");
+    assert_eq!(out, "---@param text? string|number Default = \nfunction FontString:SetText(text) end\n\n---@param textL string|number\n---@param textR string|number|nil\n---@param rL? number\nfunction GameTooltip:AddDoubleLine(textL, textR, rL) end\n\n---@param text string\nfunction FontString:SetName(text) end\n");
+    assert_eq!(found.len(), 3);
+    let mut again = HashSet::default();
+    assert!(widen_number_text_params(&out, &mut again).is_none());
+    assert_eq!(again, found);
+}

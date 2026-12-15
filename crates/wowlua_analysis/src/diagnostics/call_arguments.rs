@@ -21,7 +21,8 @@ impl DiagnosticPass for CallArguments {
             check_method_arguments(analysis, &call, name, diags);
             match name {
                 Some(name @ ("insert" | "tonumber")) => check_expanded(analysis, &call, name, diags),
-                Some("pcall" | "xpcall") if call.discarded => super::DISCARDED_PCALL.emit(
+                // `xpcall` hands them to its handler.
+                Some("pcall") if call.discarded => super::DISCARDED_PCALL.emit(
                     diags,
                     "errors this call catches are lost; check its result".to_string(),
                     call.range.0 as usize,

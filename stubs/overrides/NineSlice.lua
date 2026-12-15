@@ -1,0 +1,15 @@
+---@meta _
+-- `NineSliceUtil.ApplyLayout` creates a nine-slice frame's textures from code and
+-- stores each on the frame by name, so no XML declares them. A layout without one
+-- of the pieces leaves it nil; the standard panel layouts have all nine.
+
+---@class NineSliceCodeTemplate : Frame, NineSlicePanelMixin
+---@field TopLeftCorner Texture
+---@field TopRightCorner Texture
+---@field BottomLeftCorner Texture
+---@field BottomRightCorner Texture
+---@field TopEdge Texture
+---@field BottomEdge Texture
+---@field LeftEdge Texture
+---@field RightEdge Texture
+---@field Center Texture

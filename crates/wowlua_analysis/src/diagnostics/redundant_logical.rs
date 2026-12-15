@@ -1,5 +1,7 @@
 use crate::analysis::AnalysisResult;
-use crate::ast::Operator;
+use crate::ast::{Assign, AstNode, Expression, Operator};
+use crate::collections::HashSet;
+use crate::syntax::tree::{SyntaxNode, SyntaxTree};
 use crate::types::{Expr, ExprId, ScopeIndex, Symbol, SymbolIndex};
 use super::{DiagnosticPass, WowDiagnostic, effective_type, is_type_permissive, unwrap_to_inner_expr, TruthinessUncertainty};
 
@@ -153,9 +155,28 @@ fn lhs_symbol_has_loop_body_reassignment(analysis: &AnalysisResult, lhs: ExprId,
     false
 }
 
+/// Where the value of each `X = X or default` starts. For a global that is how it
+/// gets created: the type the fields set on it give it says nothing about whether
+/// it's there yet.
+fn global_default_starts(tree: &SyntaxTree) -> HashSet<u32> {
+    SyntaxNode::new_root(tree).descendants()
+        .filter_map(Assign::cast)
+        .filter_map(|assign| {
+            let targets = assign.variable_list()?.identifiers();
+            let values = assign.expression_list()?.expressions();
+            let ([target], [value @ Expression::BinaryExpression(bin)]) = (targets.as_slice(), values.as_slice()) else { return None };
+            let first = bin.get_terms().into_iter().next()?;
+            let Expression::Identifier(read) = first else { return None };
+            (bin.kind() == Operator::Or && target.names().len() == 1 && target.names() == read.names())
+                .then(|| u32::from(value.syntax().text_range().start()))
+        })
+        .collect()
+}
+
 impl DiagnosticPass for RedundantLogical {
-    fn run(&self, analysis: &AnalysisResult, _tree: &crate::syntax::tree::SyntaxTree, diags: &mut Vec<WowDiagnostic>) {
+    fn run(&self, analysis: &AnalysisResult, tree: &SyntaxTree, diags: &mut Vec<WowDiagnostic>) {
         let mut uncertainty = TruthinessUncertainty::default();
+        let mut global_defaults: Option<HashSet<u32>> = None;
         for site in &analysis.ir.binary_op_sites {
             let Expr::BinaryOp { op, lhs, .. } = *analysis.expr(site.expr_id) else { continue };
 
@@ -194,6 +215,13 @@ impl DiagnosticPass for RedundantLogical {
             // (`Or`) path — a lateinit/unannotated field won't resolve to a
             // falsy type, making the `And` path a no-op.
             if uncertainty.of(analysis, lhs) { continue; }
+
+            if matches!(op, Operator::Or)
+                && global_defaults.get_or_insert_with(|| global_default_starts(tree)).contains(&site.expr_start)
+                && matches!(analysis.expr(unwrap_to_inner_expr(&analysis.ir, lhs)), Expr::SymbolRef(sym, _) if sym.is_external())
+            {
+                continue;
+            }
 
             // Skip symbols whose initial definition (version 0) was nil/falsy:
             // loop-body branch merges can make a later version appear always

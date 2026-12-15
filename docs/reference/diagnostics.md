@@ -67,6 +67,7 @@ Complete reference of every diagnostic code. For an introduction to how diagnost
 | `secret-access` | Indexing (including a method call), calling, or taking the length of a value that may be [secret](/guide/secrets) (retail) |
 | `secret-any` | One of the operations above on an `any` value, or a parameter without a declared type, that no guard has proven readable (retail) **(off by default)** |
 | `index-any` | Indexing an `any` value, or a parameter without a declared type, without a `type()` check **(off by default)** |
+| `unchecked-index` | Using a list or dictionary element (`list[i].name`, `list[i] + 1`) without checking that it's there. A nil check, or a comparison with the list's length (`if i <= #list then`), passes **(off by default)** |
 | `redundant-class-generic` | Method redeclares class-level `@generic` |
 | `cannot-call` | Calling a value whose type is not callable |
 | `invalid-op` | Arithmetic, concatenation, or `<`/`>`/`<=`/`>=` applied to incompatible types (e.g. `+` on strings instead of `..`), or `#` on a value that has no length **(off by default)** |
@@ -152,7 +153,7 @@ Flags `if`/`elseif`/`while`/`repeat...until` conditions that are provably always
 - **Self-comparison**: `x < x` or `x > x` (always false; NaN-safe). `<=`/`>=`/`==`/`~=` self-comparisons are excluded because NaN breaks them.
 - **Redundant `type()` guard**: `type(x) == "number"` where `x` is already known to be a `number` (always true) or can never be a `number` (always false).
 
-Loop idioms (`while true`, `repeat...until false`) are not flagged. Conditions referencing variables reassigned inside loops are suppressed to avoid false positives.
+Loop idioms (`while true`, `repeat...until false`) are not flagged. Conditions referencing variables reassigned inside loops are suppressed to avoid false positives. So are tests of a global that may not exist yet: one only a function assigns, any global read as `_G.Name`, or one some of the project's flavors lack. The result of a function that looks something up (`return cache[id]`) isn't taken to always be there either, unless a `@return` says so.
 
 ### `non-boolean-condition`
 
@@ -174,6 +175,10 @@ Flags function definitions that are never referenced anywhere in the workspace. 
 - Called anywhere in the workspace, including `self:Method()` calls
 - Referenced as a value (e.g. passed as a callback, stored in a variable or table)
 - Named by a string where the API takes a method name, such as `self:ScheduleTimer("OnTick", 1)` (parameters typed `keyof T`)
+- Called by that name on a value whose type isn't known (`local function refresh(row) row:Update() end`), as it may be this method
+- Named in an XML file's scripts: `<OnLoad method="OnLoad"/>`, `<OnClick function="Addon_OnClick"/>`, or inline code such as `self:GetParent():Update()`
+- Named like a game event (`function Module:PLAYER_LOGIN()`), as an event handler often calls `Module[event](Module, ...)`
+- Called by macro text in a string: `"/run MyAddon_Toggle()"`
 
 **What is skipped (not flagged):**
 

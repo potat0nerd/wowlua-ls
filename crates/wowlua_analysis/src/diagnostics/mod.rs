@@ -69,11 +69,11 @@ pub use lua_strings::unescape as unescape_string;
 
 use lsp_types::DiagnosticSeverity;
 
-use crate::analysis::{AnalysisResult, StructuralMismatchDetail};
+use crate::analysis::{AnalysisResult, NarrowTarget, StructuralMismatchDetail};
 use crate::syntax::SyntaxNode;
 use crate::syntax::stack::ensure_sufficient_stack;
 use crate::syntax::tree::{ParseErrorKind, SyntaxTree};
-use crate::types::{Expr, ExprId, InjectFieldCheck, TableIndex, ValueType};
+use crate::types::{Expr, ExprId, InjectFieldCheck, ScopeIndex, SymbolIdentifier, TableIndex, ValueType};
 
 // ── Diagnostic catalog ─────────────────────────────────────────────────────────
 
@@ -266,10 +266,15 @@ pub fn append_structural_details_suffix(
     }
     if !missing.is_empty() {
         missing.sort_unstable();
+        // A game class has hundreds of members.
+        let unnamed = missing.len().saturating_sub(MAX_MISSING_FIELDS_NAMED);
         message.push_str(&format!("; missing field{}: {}",
             if missing.len() > 1 { "s" } else { "" },
-            missing.iter().map(|f| format!("'{}'", f)).collect::<Vec<_>>().join(", "),
+            missing.iter().take(MAX_MISSING_FIELDS_NAMED).map(|f| format!("'{}'", f)).collect::<Vec<_>>().join(", "),
         ));
+        if unnamed > 0 {
+            message.push_str(&format!(" and {unnamed} more"));
+        }
     }
     if !wrong.is_empty() {
         wrong.sort();
@@ -279,6 +284,9 @@ pub fn append_structural_details_suffix(
         ));
     }
 }
+
+/// How many of a value's missing fields a message names.
+const MAX_MISSING_FIELDS_NAMED: usize = 8;
 
 /// How deep into nested tables a mismatch is followed to the field that causes it.
 const MAX_MISMATCH_DEPTH: usize = 8;
@@ -842,10 +850,13 @@ impl TruthinessUncertainty {
         || is_field_without_direct_annotation(analysis, expr_id)
         || is_dynamic_bracket_index(analysis, expr_id)
         || is_element_read_call(analysis, expr_id)
+        || is_call_of_uncertain_return(analysis, expr_id)
         || is_unannotated_param_ref(analysis, expr_id)
         || is_uninitialized_upvalue_ref(analysis, expr_id)
         || is_symbol_from_uncertain_source(analysis, expr_id)
         || is_flavor_restricted_global(analysis, expr_id)
+        || is_global_set_by_function(analysis, expr_id)
+        || is_global_env_read(analysis, expr_id)
         || is_overridable_method_call(analysis, expr_id)
         || self.logical_chain_with_uncertain_term(analysis, expr_id)
     }
@@ -878,6 +889,12 @@ impl TruthinessUncertainty {
     }
 }
 
+/// Whether `expr` is a plain read of `self`.
+pub(super) fn is_self_read(analysis: &AnalysisResult, expr: ExprId) -> bool {
+    matches!(analysis.ir.narrow_target(expr), Some(NarrowTarget::Symbol(sym))
+        if matches!(&analysis.sym(sym).id, SymbolIdentifier::Name(name) if name == "self"))
+}
+
 /// Field-access call whose receiver class has a subclass that defines its own
 /// version of the same field. The call's resolved return type comes from the
 /// base implementation, but at runtime the actual subclass method may produce
@@ -895,6 +912,10 @@ impl TruthinessUncertainty {
 /// subclass implementation. Walks transitive subclasses via the precomputed
 /// `direct_subclasses()` index — typically a handful of classes — instead of
 /// scanning every class in the workspace.
+///
+/// A `self:M()` whose `M` only ever returns nil (`function Base:M() return nil end`)
+/// is a placeholder for the objects the methods are copied into, which needn't be
+/// subclasses anyone declared.
 fn is_overridable_method_call(analysis: &AnalysisResult, expr_id: ExprId) -> bool {
     let inner = unwrap_to_inner_expr(&analysis.ir, expr_id);
     let Expr::FunctionCall { func, .. } = analysis.expr(inner) else { return false };
@@ -903,6 +924,12 @@ fn is_overridable_method_call(analysis: &AnalysisResult, expr_id: ExprId) -> boo
     let Expr::FieldAccess { table, field, .. } = analysis.expr(func_inner) else { return false };
     let receiver_expr = *table;
     let method_name = field.clone();
+
+    if is_self_read(analysis, receiver_expr)
+        && analysis.resolve_expr_type(inner) == Some(ValueType::Nil)
+    {
+        return true;
+    }
 
     let Some(receiver_ty) = analysis.resolve_expr_type(receiver_expr) else { return false };
     let mut receiver_classes: Vec<TableIndex> = Vec::new();
@@ -989,6 +1016,39 @@ fn is_uninitialized_upvalue_ref(analysis: &AnalysisResult, expr_id: ExprId) -> b
     analysis.ir.upvalue_entries.get(&(*sym_idx, *ver)).is_some_and(|e| e.uninitialized)
 }
 
+/// `_G.Shared`: reading a global through the environment asks whether it's there
+/// yet (`if not _G.Shared then _G.Shared = {} end`), which depends on the order files
+/// load in, and for the game's on the addons it loads on demand
+/// (`_G["EncounterJournal"]`).
+fn is_global_env_read(analysis: &AnalysisResult, expr_id: ExprId) -> bool {
+    let ir = &analysis.ir;
+    ir.global_env_reads.contains(&unwrap_to_inner_expr(ir, expr_id))
+}
+
+/// A read of a global the file assigns only inside functions or blocks (`if not Shared then
+/// Shared = {} end`, a saved variable, a registry several addons share): typed by
+/// those values, but nil until one of them runs.
+fn is_global_set_by_function(analysis: &AnalysisResult, expr_id: ExprId) -> bool {
+    let ir = &analysis.ir;
+    let id = unwrap_to_inner_expr(ir, expr_id);
+    let Expr::SymbolRef(read, read_ver) = *analysis.expr(id) else { return false };
+    let SymbolIdentifier::Name(name) = &analysis.sym(read).id else { return false };
+    let Some(global) = ir.global_env_symbol(name) else { return false };
+    if global.is_external() || (read != global && !read.is_external()) { return false; }
+    // A read below an assignment its own code runs through has that value.
+    if read == global
+        && ir.sym(global).versions.get(read_ver).filter(|ver| ver.type_source.is_some())
+            .and_then(|ver| ir.scope_at_offset(ver.def_node.start))
+            .is_some_and(|assigned| ir.own_global_reads.get(&id).is_none_or(|&scope| ir.is_scope_eq_or_descendant(scope, assigned)))
+    {
+        return false;
+    }
+    let mut assigned = ir.sym(global).versions.iter()
+        .filter(|ver| ver.type_source.is_some())
+        .peekable();
+    assigned.peek().is_some() && assigned.all(|ver| ir.scope_at_offset(ver.def_node.start).is_some_and(|scope| scope != ScopeIndex(0)))
+}
+
 /// External global with flavor restrictions: may not exist in all targeted
 /// flavors, so nil-checking it is valid even though its static type is truthy.
 /// Only suppresses when the global's flavor mask doesn't cover all of the
@@ -1042,6 +1102,35 @@ fn is_dynamic_bracket_index(analysis: &AnalysisResult, expr_id: ExprId) -> bool 
             return false;
     }
     any_table_has_value_type(analysis, &table_type)
+}
+
+/// Call of a function of the workspace whose return type is only inferred, and may
+/// be a lookup that misses (`function M.Get(id) return cache[id] end`), which the
+/// type doesn't show. Another file's function doesn't say what it returns, so any is
+/// taken to.
+fn is_call_of_uncertain_return(analysis: &AnalysisResult, expr_id: ExprId) -> bool {
+    let ir = &analysis.ir;
+    let id = unwrap_to_inner_expr(ir, expr_id);
+    let Expr::FunctionCall { func, ret_index, .. } = *analysis.expr(id) else { return false };
+    let Some(ValueType::Function(Some(func_idx))) = analysis.resolve_expr_type(func).map(ValueType::into_strip_opaque) else {
+        return false;
+    };
+    let f = analysis.func(func_idx);
+    if !f.return_annotations_raw.is_empty() || f.returns_self || f.returns_built { return false; }
+    // `return false` is no lookup.
+    if analysis.resolve_expr_type(id).is_some_and(|ty| ty.is_guaranteed_falsy()) { return false; }
+    if func_idx.is_external() {
+        return func_idx.ext_offset() >= ir.ext.stub_functions_end;
+    }
+    f.rets.get(ret_index).is_some_and(|&ret| !ret.is_external()
+        && ir.sym(ret).versions.iter().filter_map(|ver| ver.type_source).any(|src| {
+            let mut term = unwrap_to_inner_expr(ir, src);
+            // `return cache[id] and Copy(cache[id])`
+            while let Expr::BinaryOp { op: crate::ast::Operator::And, lhs, .. } = *analysis.expr(term) {
+                term = unwrap_to_inner_expr(ir, lhs);
+            }
+            is_dynamic_bracket_index(analysis, term)
+        }))
 }
 
 /// Call returning an element of a list it's passed (`tremove(list)`: a `V`
@@ -1100,12 +1189,34 @@ fn is_symbol_from_uncertain_source(analysis: &AnalysisResult, expr_id: ExprId) -
         let Some(next) = sym.versions.get(*alias_ver).and_then(|v| v.type_source) else { break };
         src = next;
     }
+    is_uncertain_source(analysis, src)
+}
+
+/// [`is_symbol_from_uncertain_source`] for the defining expression `src`. A chain
+/// (`local header = panel and panel.Header`) may be what any of its terms is.
+fn is_uncertain_source(analysis: &AnalysisResult, src: ExprId) -> bool {
+    match *analysis.expr(unwrap_to_inner_expr(&analysis.ir, src)) {
+        Expr::BinaryOp { op: crate::ast::Operator::And, lhs, rhs } => {
+            return is_uncertain_source(analysis, rhs) || ensure_sufficient_stack(|| is_uncertain_source(analysis, lhs));
+        }
+        Expr::BinaryOp { op: crate::ast::Operator::Or, lhs, rhs } => {
+            return is_uncertain_source(analysis, rhs)
+                || (!analysis.resolve_expr_type(rhs).is_some_and(|t| t.is_guaranteed_truthy())
+                    && ensure_sufficient_stack(|| is_uncertain_source(analysis, lhs)));
+        }
+        _ => {}
+    }
     is_lateinit_field_access(analysis, src)
     || is_lateinit_local_ref(analysis, src)
     || is_uninitialized_upvalue_ref(analysis, src)
     || is_field_without_direct_annotation(analysis, src)
     || is_dynamic_bracket_index(analysis, src)
+    || is_call_of_uncertain_return(analysis, src)
+    || is_overridable_method_call(analysis, src)
     || is_unannotated_param_ref(analysis, src)
+    || is_flavor_restricted_global(analysis, src)
+    || is_global_set_by_function(analysis, src)
+    || is_global_env_read(analysis, src)
 }
 
 /// Checks whether any table in a (possibly union/intersection) type either has
