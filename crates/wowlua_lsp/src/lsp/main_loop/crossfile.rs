@@ -95,6 +95,7 @@ pub(super) fn forget_open_references(ws: &mut WorkspaceState, path: &Path) {
 pub(super) fn unused_by_file(ws: &WorkspaceState) -> HashMap<PathBuf, FileUnused> {
     let unused = unused_function::find_unused_from_pre_globals(
         &ws.pre_globals, &ws.crossfile.references, &|path| ws.configs.is_library(path),
+        &|name| ws.configs.is_used_by_xml(name),
     );
     let mut by_file: HashMap<PathBuf, FileUnused> = HashMap::default();
     for function in unused {

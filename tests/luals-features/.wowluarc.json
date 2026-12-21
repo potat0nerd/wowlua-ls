@@ -1,6 +1,6 @@
 {
   "diagnostics": {
-    "enable": ["unnecessary-assert"]
+    "enable": ["unnecessary-assert", "method-without-self"]
   },
   "hint": {
     "parameterNames": false,

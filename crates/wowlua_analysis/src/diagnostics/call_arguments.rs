@@ -21,7 +21,8 @@ impl DiagnosticPass for CallArguments {
             check_method_arguments(analysis, &call, name, diags);
             match name {
                 Some(name @ ("insert" | "tonumber")) => check_expanded(analysis, &call, name, diags),
-                Some("pcall" | "xpcall") if call.discarded => super::DISCARDED_PCALL.emit(
+                // `xpcall` hands them to its handler.
+                Some("pcall") if call.discarded => super::DISCARDED_PCALL.emit(
                     diags,
                     "errors this call catches are lost; check its result".to_string(),
                     call.range.0 as usize,
@@ -138,12 +139,29 @@ fn check_method_arguments(analysis: &AnalysisResult, call: &CallSite<'_>, known:
 
 /// Whether a callback of type `ty` is called without arguments.
 fn takes_no_arguments(analysis: &AnalysisResult, ty: &AnnotationType) -> bool {
-    match analysis.resolve_annotation_type_simple(ty) {
-        Some(ValueType::Function(Some(func))) => {
-            let func = analysis.func(func);
-            func.args.is_empty() && func.param_annotations.is_empty() && !func.is_vararg
+    match ty {
+        // An alternative that isn't a function (`FunctionContainer | fun()`) says
+        // nothing about how one passed is called.
+        AnnotationType::Union(members) => {
+            let callbacks: Vec<bool> = members.iter().filter_map(|m| callback_takes_nothing(analysis, m)).collect();
+            !callbacks.is_empty() && callbacks.into_iter().all(|nothing| nothing)
         }
-        _ => false,
+        _ => callback_takes_nothing(analysis, ty) == Some(true),
+    }
+}
+
+/// Whether the function type `ty` takes no arguments; `None` when it isn't one.
+fn callback_takes_nothing(analysis: &AnalysisResult, ty: &AnnotationType) -> Option<bool> {
+    if let AnnotationType::Fun(params, _, is_vararg) = ty {
+        return Some(params.is_empty() && !is_vararg);
+    }
+    match analysis.resolve_annotation_type_simple(ty)? {
+        ValueType::Function(Some(func)) => {
+            let func = analysis.func(func);
+            Some(func.args.is_empty() && func.param_annotations.is_empty() && !func.is_vararg)
+        }
+        ValueType::Function(None) => Some(false),
+        _ => None,
     }
 }
 

@@ -72,7 +72,7 @@ local basic = Registry.Kinds.Basic
 local aliasA = AliasA
 --    ^ hover: (local) aliasA: Frame & AssignedRowTemplate
 local lateTyped = LateTyped
---    ^ hover: (local) function lateTyped(seconds: number, callback: TimerCallback)
+--    ^ hover: (local) function lateTyped(seconds: number, callback: FunctionContainer | fun())
 
 local scale = AddonDB.profile.scale
 --    ^ hover: (local) scale: number
@@ -90,7 +90,7 @@ local primaryRef = PrimaryColorRef
 local backpack = BackpackRef
 --    ^ hover: (local) backpack: number
 local after = AfterRef
---    ^ hover: (local) function after(seconds: number, callback: TimerCallback)
+--    ^ hover: (local) function after(seconds: number, callback: FunctionContainer | fun())
 local api = ApiRef
 --    ^ hover: (local) api: {\n  version: number\n}
 local version = ApiRef.version

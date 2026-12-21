@@ -1,10 +1,11 @@
 use crate::analysis::{AnalysisResult, NilGuard};
-use crate::ast::{AstNode, BinaryExpression, ForCountLoop, ForInLoop, Operator};
+use crate::analysis::build_ir::trimmed_node_end;
+use crate::ast::{AstNode, BinaryExpression, Block, ForCountLoop, ForInLoop, IfBranch, Operator, Statement};
 use crate::collections::{HashMap, HashSet};
 use crate::syntax::{SyntaxKind, SyntaxNode};
 use crate::syntax::stack::ensure_sufficient_stack;
 use crate::syntax::tree::SyntaxTree;
-use crate::types::{Expr, ExprId, SymbolIdentifier, SymbolIndex, ValueType};
+use crate::types::{Expr, ExprId, SymbolIdentifier, SymbolIndex, TableInfo, ValueType};
 use super::call_sites::{call_sites, known_functions};
 use super::suspicious_code::code;
 use super::{DiagnosticPass, WowDiagnostic, is_dynamic_bracket_index, unwrap_to_inner_expr};
@@ -147,8 +148,8 @@ fn map_type(analysis: &AnalysisResult, expr: ExprId) -> Option<String> {
     };
     let info = analysis.table(table);
     // A class may have a list part it doesn't declare, as a group header's frames.
-    let is_map = info.class_name.is_none() && info.array_fields.is_empty() && info.metatable.is_none() && info.value_type.is_some()
-        && info.key_type.as_ref().is_some_and(never_number);
+    let is_map = info.class_name.is_none() && info.array_fields.is_empty() && info.metatable.is_none() && (info.key_type.as_ref().is_some_and(never_number)
+            || (info.declared_shape && info.key_type.is_none() && info.value_type.is_none() && !info.fields.is_empty()));
     is_map.then(|| analysis.format_type_depth(&ty, 1))
 }
 
@@ -171,13 +172,16 @@ fn enclosing_function(node: SyntaxNode<'_>) -> Option<u32> {
     node.ancestors().skip(1).find(|a| a.kind() == SyntaxKind::FunctionDefinition).map(start_of)
 }
 
-/// The elements each operator or access uses, by its range.
+/// The elements each operator uses, by the operator's range, and each element by
+/// its own, which is what an access to it is recorded at (both without the trivia a
+/// node may end in, as the analysis records them).
 fn element_sites(tree: &SyntaxTree) -> HashMap<(u32, u32), Vec<SyntaxNode<'_>>> {
     let mut sites: HashMap<(u32, u32), Vec<SyntaxNode<'_>>> = HashMap::default();
     for element in SyntaxNode::new_root(tree).descendants().filter(|n| n.kind() == SyntaxKind::BracketAccess) {
-        if let Some(parent) = element.ancestors().skip(1).find(|a| a.kind() != SyntaxKind::GroupedExpression) {
-            let range = parent.text_range();
-            sites.entry((u32::from(range.start()), u32::from(range.end()))).or_default().push(element);
+        let operator = element.ancestors().skip(1).find(|a| a.kind() != SyntaxKind::GroupedExpression)
+            .filter(|parent| parent.kind() == SyntaxKind::BinaryExpression);
+        for node in std::iter::once(element).chain(operator) {
+            sites.entry((start_of(node), trimmed_node_end(node))).or_default().push(element);
         }
     }
     sites
@@ -213,16 +217,199 @@ fn settled_elements(tree: &SyntaxTree) -> HashMap<String, Vec<(u32, Option<u32>)
     settled
 }
 
+/// Whether a comparison with the list's length around `element` (`list[key]`) says
+/// that it has the element: `if i <= #list then`, `#list > 0 and`, or an earlier
+/// `if #list == 0 then return end`.
+fn is_length_guarded(element: SyntaxNode<'_>) -> bool {
+    let text = code(element);
+    // The last bracket pair holds the key.
+    let mut depth = 0;
+    let Some(open) = text.iter().rposition(|&token| {
+        match token {
+            "]" => depth += 1,
+            "[" => depth -= 1,
+            _ => {}
+        }
+        depth == 0
+    }) else { return false };
+    let list = text[..open].concat();
+    let key = text[open + 1..text.len() - 1].concat();
+
+    let mut inside = element;
+    for node in element.ancestors().skip(1) {
+        if node.kind() == SyntaxKind::FunctionDefinition { return false; }
+        let held = if let Some(branch) = IfBranch::cast(node) {
+            inside.kind() != SyntaxKind::Condition && branch.expression().is_some_and(|cond| says_has_element(cond.syntax(), &list, &key, true))
+        } else if let Some(bin) = BinaryExpression::cast(node) {
+            let terms = bin.get_terms();
+            terms.len() == 2 && start_of(terms[0].syntax()) != start_of(inside) && match bin.kind() {
+                Operator::And => says_has_element(terms[0].syntax(), &list, &key, true),
+                Operator::Or => says_has_element(terms[0].syntax(), &list, &key, false),
+                _ => false,
+            }
+        } else if let Some(block) = Block::cast(node) {
+            block.statements().iter().take_while(|stmt| start_of(stmt.syntax()) < start_of(inside)).any(|stmt| {
+                let Statement::If(chain) = stmt else { return false };
+                let branches = chain.if_branches();
+                let [branch] = branches.as_slice() else { return false };
+                chain.else_branch().is_none()
+                    && branch.block().is_some_and(|b| matches!(b.statements().last(), Some(Statement::Return(_))))
+                    && branch.expression().is_some_and(|cond| says_has_element(cond.syntax(), &list, &key, false))
+            })
+        } else {
+            false
+        };
+        if held { return true; }
+        inside = node;
+    }
+    false
+}
+
+/// Whether `condition` being true (or false, `when` says which) means that `list` has
+/// the element at `key`.
+fn says_has_element(condition: SyntaxNode<'_>, list: &str, key: &str, when: bool) -> bool {
+    if condition.kind() == SyntaxKind::GroupedExpression {
+        return condition.children().next().is_some_and(|inner| ensure_sufficient_stack(|| says_has_element(inner, list, key, when)));
+    }
+    let Some(bin) = BinaryExpression::cast(condition) else { return false };
+    let terms = bin.get_terms();
+    let [left, right] = terms.as_slice() else { return false };
+    let op = bin.kind();
+    if matches!((op, when), (Operator::And, true) | (Operator::Or, false)) {
+        return [left, right].into_iter().any(|term| ensure_sufficient_stack(|| says_has_element(term.syntax(), list, key, when)));
+    }
+    let length = format!("#{list}");
+    let (left, right) = (code(left.syntax()).concat(), code(right.syntax()).concat());
+    // As `#list <op> bound`.
+    let (op, bound) = if left == length {
+        (op, right)
+    } else if right == length {
+        let flipped = match op {
+            Operator::LessThan => Operator::GreaterThan,
+            Operator::LessThanOrEquals => Operator::GreaterThanOrEquals,
+            Operator::GreaterThan => Operator::LessThan,
+            Operator::GreaterThanOrEquals => Operator::LessThanOrEquals,
+            other => other,
+        };
+        (flipped, left)
+    } else {
+        return false;
+    };
+    let op = match op {
+        _ if when => op,
+        Operator::LessThan => Operator::GreaterThanOrEquals,
+        Operator::LessThanOrEquals => Operator::GreaterThan,
+        Operator::Equals => Operator::NotEquals,
+        Operator::NotEquals => Operator::Equals,
+        _ => return false,
+    };
+    match (bound.parse::<i64>(), key.parse::<i64>()) {
+        (Ok(bound), Ok(key)) => match op {
+            Operator::Equals | Operator::GreaterThanOrEquals => bound >= key,
+            Operator::GreaterThan => bound + 1 >= key,
+            Operator::NotEquals => bound == 0 && key == 1,
+            _ => false,
+        },
+        _ => bound == key && matches!(op, Operator::Equals | Operator::GreaterThan | Operator::GreaterThanOrEquals),
+    }
+}
+
+/// Whether `key` is `n % #list + 1`, which never leaves a list that has something.
+fn is_wrapped_index(analysis: &AnalysisResult, list: ExprId, key: ExprId) -> bool {
+    let ir = &analysis.ir;
+    let inner = |expr| ir.expr(unwrap_to_inner_expr(ir, expr));
+    let Expr::BinaryOp { op: Operator::Add, lhs, rhs } = *inner(key) else { return false };
+    let wrap = |expr| matches!(*inner(expr), Expr::BinaryOp { op: Operator::Modulo, rhs: count, .. }
+        if matches!(*inner(count), Expr::UnaryOp { op: Operator::ArrayLength, operand }
+            if match (inner(operand), inner(list)) {
+                (Expr::SymbolRef(a, _), Expr::SymbolRef(b, _)) => a == b,
+                _ => false,
+            }));
+    wrap(lhs) || wrap(rhs)
+}
+
+/// Whether `key` is the number of an element the constructor `list` is bound to
+/// lists (`local counts = { 0, 0 }` read as `counts[2]`).
+fn is_listed_element(analysis: &AnalysisResult, list: ExprId, key: ExprId) -> bool {
+    let ir = &analysis.ir;
+    let Some(number) = ir.number_literals.get(&unwrap_to_inner_expr(ir, key)).and_then(|n| n.parse::<usize>().ok()) else { return false };
+    let Expr::SymbolRef(sym, _) = *ir.expr(unwrap_to_inner_expr(ir, list)) else { return false };
+    // Only the one value is ever assigned.
+    let mut values = analysis.sym(sym).versions.iter().filter_map(|ver| ver.type_source);
+    let (Some(value), None) = (values.next(), values.next()) else { return false };
+    matches!(*ir.expr(unwrap_to_inner_expr(ir, value)), Expr::TableConstructor(table)
+        if (1..=analysis.table(table).array_fields.len()).contains(&number))
+}
+
+/// Whether the constructor every value of `list` comes from lists an element at `key`
+/// (`local step = steps[name]`, with `steps = { UP = { 0, 1 }, … }`, read as `step[2]`).
+fn every_list_has_element(analysis: &AnalysisResult, list: ExprId, key: ExprId) -> bool {
+    let ir = &analysis.ir;
+    let Some(number) = ir.number_literals.get(&unwrap_to_inner_expr(ir, key)).and_then(|n| n.parse::<usize>().ok()) else { return false };
+    every_table(analysis, list, |table| (1..=table.array_fields.len()).contains(&number))
+}
+
+/// Whether `key` is known to be one of the names `table` has entries for
+/// (`if side == "LEFT" or side == "RIGHT" then … offsets[side]`).
+fn is_named_entry(analysis: &AnalysisResult, table: ExprId, key: ExprId) -> bool {
+    let names = match analysis.resolve_expr_type(key) {
+        Some(ValueType::Union(members)) => members,
+        Some(name) => vec![name],
+        None => return false,
+    };
+    every_table(analysis, table, |table| names.iter().all(|name| {
+        matches!(name, ValueType::String(Some(name)) if table.fields.contains_key(name))
+    }))
+}
+
+/// Whether `expr` is one or more tables that `holds` is true of. Nil is
+/// `need-check-nil`'s to report.
+fn every_table(analysis: &AnalysisResult, expr: ExprId, holds: impl Fn(&TableInfo) -> bool) -> bool {
+    let members = match analysis.resolve_expr_type(expr).map(|ty| ty.strip_nil()) {
+        Some(ValueType::Union(members)) => members,
+        Some(ty) => vec![ty],
+        None => return false,
+    };
+    !members.is_empty() && members.iter().all(|ty| matches!(ty, ValueType::Table(Some(idx)) if holds(analysis.table(*idx))))
+}
+
 /// `list[1].name`, `list[1] + 1`, …: an element used as if it's always there.
 fn check_indexes(analysis: &AnalysisResult, tree: &SyntaxTree, diags: &mut Vec<WowDiagnostic>) {
     // The variables loops give existing keys: `for i = 1, #list do`.
+    let mut numeric_loops = HashMap::default();
     let mut loop_keys: Vec<(String, u32, u32)> = Vec::new();
     for node in SyntaxNode::new_root(tree).descendants() {
+        if let Some(count) = ForCountLoop::cast(node)
+            && let Some(body) = count.block()
+        {
+            numeric_loops.insert(start_of(node), start_of(body.syntax()));
+        }
         let name = ForCountLoop::cast(node).and_then(|l| l.name())
             .or_else(|| ForInLoop::cast(node)?.name_list()?.names().into_iter().next());
         if let Some(name) = name {
             let range = node.text_range();
             loop_keys.push((name, u32::from(range.start()), u32::from(range.end())));
+        }
+    }
+    // A numeric loop can use a separate count. Match the actual loop
+    // declaration so that a shadowing local or a pairs key does not count.
+    if !numeric_loops.is_empty() {
+        let mut warned = HashSet::default();
+        for &(read, base, start, end) in &analysis.ir.bracket_table_sites {
+            let Expr::BracketIndex { key, .. } = *analysis.expr(read) else { continue };
+            let Expr::SymbolRef(sym, _) = *analysis.expr(unwrap_to_inner_expr(&analysis.ir, key)) else { continue };
+            let Some(header) = analysis.sym(sym).versions.first().map(|v| v.def_node.start) else { continue };
+            let Some(&body) = numeric_loops.get(&header) else { continue };
+            let Some(ty) = map_type(analysis, base) else { continue };
+            // #map in the loop header already has a more direct warning.
+            if let Some(chain) = analysis.ir.extract_field_chain(base) {
+                if !warned.insert((sym, chain.clone())) || analysis.ir.unary_op_sites.iter().any(|&(id, at, _)| {
+                    (header..body).contains(&at) && matches!(*analysis.expr(id),
+                        Expr::UnaryOp { op: Operator::ArrayLength, operand }
+                        if analysis.ir.extract_field_chain(operand).as_ref() == Some(&chain))
+                }) { continue; }
+            }
+            super::MAP_AS_LIST.emit(diags, format!("`{ty}` has no numeric keys. Use 'pairs' to iterate over it"), start as usize, end as usize);
         }
     }
     let settled = settled_elements(tree);
@@ -237,6 +424,13 @@ fn check_indexes(analysis: &AnalysisResult, tree: &SyntaxTree, diags: &mut Vec<W
         _ => false,
     };
 
+    // `list[i - 1]` in `for i = 2, #list do`.
+    let is_previous_of_loop_key = |key: ExprId, at: u32| match *analysis.expr(unwrap_to_inner_expr(&analysis.ir, key)) {
+        Expr::BinaryOp { op: Operator::Subtract, lhs, rhs } =>
+            is_loop_key(lhs, at) && analysis.ir.number_literals.contains_key(&unwrap_to_inner_expr(&analysis.ir, rhs)),
+        _ => false,
+    };
+
     let mut seen = HashSet::default();
     let mut check = |element: ExprId, range: (u32, u32), used: &str| {
         // A nil check wraps what it guards.
@@ -244,16 +438,24 @@ fn check_indexes(analysis: &AnalysisResult, tree: &SyntaxTree, diags: &mut Vec<W
             Expr::Grouped(inner) => *inner,
             _ => element,
         };
-        let Expr::BracketIndex { key, .. } = *analysis.expr(element) else { return };
+        let Expr::BracketIndex { table: list, key, .. } = *analysis.expr(element) else { return };
         // `list[#list]`: code that does that knows the list has something.
         let is_last = matches!(analysis.expr(unwrap_to_inner_expr(&analysis.ir, key)), Expr::UnaryOp { op: Operator::ArrayLength, .. });
-        if is_last || !is_dynamic_bracket_index(analysis, element) || is_loop_key(key, range.0) { return; }
+        if is_last || !is_dynamic_bracket_index(analysis, element) || is_loop_key(key, range.0)
+            || is_previous_of_loop_key(key, range.0)
+            || is_wrapped_index(analysis, list, key)
+            || is_listed_element(analysis, list, key)
+            || every_list_has_element(analysis, list, key)
+            || is_named_entry(analysis, list, key)
+        {
+            return;
+        }
         let Some(ty) = analysis.resolve_expr_type(element) else { return };
         // `need-check-nil` has the ones declared to be nil.
         if super::is_type_permissive(&ty) || falsy_members(&ty).0 { return; }
         let guarded = analysis.scope_at_offset(range.0)
             .is_none_or(|scope| analysis.nil_guard_at(element, scope, range.0) != NilGuard::Unguarded);
-        if guarded || sites.get(&range).is_some_and(|elements| elements.iter().all(|&e| is_settled(range, e))) || !seen.insert(range) {
+        if guarded || sites.get(&range).is_some_and(|elements| elements.iter().all(|&e| is_settled(range, e) || is_length_guarded(e))) || !seen.insert(range) {
             return;
         }
         super::UNCHECKED_INDEX.emit(
@@ -272,7 +474,9 @@ fn check_indexes(analysis: &AnalysisResult, tree: &SyntaxTree, diags: &mut Vec<W
             }
         }
     }
-    for site in &analysis.ir.access_sites {
+    // A write into an element usually follows the line that made sure of it
+    // (`t[k] = t[k] or {}`).
+    for site in analysis.ir.access_sites.iter().filter(|site| !site.in_target) {
         check(site.receiver, (site.start, site.end), "uses");
     }
 }

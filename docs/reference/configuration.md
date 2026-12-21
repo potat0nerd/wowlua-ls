@@ -148,7 +148,7 @@ Whether FrameXML API globals are available. Set to `false` to treat FrameXML-spe
 
 - **Type:** `string[]`
 - **Default:** `[]`
-- **Values:** `"retail"` (alias `"mainline"`), `"classic"`, `"classic_era"`, `"forever"`
+- **Values:** `"retail"` (alias `"mainline"`), `"classic"`, `"classic_era"`, `"forever"`, `"ptr"`
 
 WoW flavor names the project targets. Enables the `wrong-flavor-api` diagnostic when non-empty. Without it, files listed in a flavor-specific `.toc` (e.g. `MyAddon_Vanilla.toc`) are still checked against that `.toc`'s flavors.
 

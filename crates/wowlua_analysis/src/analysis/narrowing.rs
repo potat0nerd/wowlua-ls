@@ -18,6 +18,43 @@ enum OrTermEffect {
     TypeIs(ValueType),
 }
 
+/// The condition `expr` compares with a boolean literal, and whether `expr` holds
+/// when the condition does: `(type(x) == "table") == true` is its operand,
+/// `IsReady(x) == false` the negation of it. Only for an operand that gives a
+/// boolean (a comparison, a `not`, a call to a predicate): a plain `x == true`
+/// says more about `x` than its truthiness.
+pub(super) fn boolean_comparison<'t>(expr: &Expression<'t>) -> Option<(Expression<'t>, bool)> {
+    fn gives_boolean(expr: &Expression<'_>) -> bool {
+        match expr {
+            Expression::GroupedExpression(g) => g.get_expression().is_some_and(|inner| ensure_sufficient_stack(|| gives_boolean(&inner))),
+            Expression::UnaryExpression(u) => u.kind() == Operator::Not,
+            Expression::BinaryExpression(bin) if matches!(bin.kind(), Operator::And | Operator::Or) => {
+                bin.get_terms().iter().all(|term| ensure_sufficient_stack(|| gives_boolean(term)))
+            }
+            Expression::BinaryExpression(bin) => bin.kind().is_comparison(),
+            Expression::FunctionCall(_) => true,
+            _ => false,
+        }
+    }
+    let Expression::BinaryExpression(bin) = expr else { return None };
+    let is_eq = match bin.kind() {
+        Operator::Equals => true,
+        Operator::NotEquals => false,
+        _ => return None,
+    };
+    let [lhs, rhs] = <[Expression<'t>; 2]>::try_from(bin.get_terms()).ok()?;
+    let literal = |e: &Expression<'_>| match e {
+        Expression::Literal(lit) => lit.get_bool(),
+        _ => None,
+    };
+    let (condition, value) = match (literal(&lhs), literal(&rhs)) {
+        (None, Some(value)) => (lhs, value),
+        (Some(value), None) => (rhs, value),
+        _ => return None,
+    };
+    gives_boolean(&condition).then_some((condition, is_eq == value))
+}
+
 /// How an `and`/`or` LHS guard narrows a symbol for the RHS.
 #[derive(Clone, PartialEq)]
 pub(super) enum GuardNarrow {
@@ -223,6 +260,27 @@ pub fn wow_project_guard_mask(expr: &Expression<'_>) -> Option<u8> {
     }
 }
 
+/// [`boolean_comparison`], or the operand of a `not` that isn't a plain name or call
+/// (which its callers read themselves), as the negation of it.
+fn negation_or_comparison<'t>(expr: &Expression<'t>) -> Option<(Expression<'t>, bool)> {
+    match expr {
+        Expression::UnaryExpression(u) if u.kind() == Operator::Not => {
+            let inner = u.get_terms().into_iter().next()?;
+            matches!(inner, Expression::GroupedExpression(_) | Expression::UnaryExpression(_)).then_some((inner, false))
+        }
+        _ => boolean_comparison(expr),
+    }
+}
+
+/// The sides of `type(x) ~= "table"` and the type it rules in where it is false.
+fn excluded_type<'t>(expr: &Expression<'t>) -> Option<(Expression<'t>, Expression<'t>, &'static str)> {
+    let Expression::BinaryExpression(bin) = expr else { return None };
+    if bin.kind() != Operator::NotEquals { return None; }
+    let [lhs, rhs] = <[Expression<'t>; 2]>::try_from(bin.get_terms()).ok()?;
+    let type_name = Analysis::extract_type_name_literal(&lhs, &rhs)?;
+    Some((lhs, rhs, type_name))
+}
+
 /// Flavor guard carried by a variable/field assigned `rhs`: an explicit
 /// `@flavor-narrows` mask wins, otherwise one inferred from a `WOW_PROJECT_ID`
 /// comparison RHS. 0 means no guard.
@@ -286,6 +344,9 @@ impl<'a> Analysis<'a> {
     ///   or inferred from a `WOW_PROJECT_ID` comparison).
     /// Returns whether anything was narrowed.
     fn try_flavor_narrow(&mut self, cond: &Expression<'_>, parent_scope: ScopeIndex, target_scope: ScopeIndex, is_then_branch: bool) -> bool {
+        if let Some((inner, same)) = boolean_comparison(cond) {
+            return ensure_sufficient_stack(|| self.try_flavor_narrow(&inner, parent_scope, target_scope, is_then_branch == same));
+        }
         let mask = match cond {
             // `WOW_PROJECT_ID ==/~= WOW_PROJECT_<const>` in either order.
             Expression::BinaryExpression(_) => wow_project_guard_mask(cond),
@@ -443,6 +504,9 @@ impl<'a> Analysis<'a> {
     }
 
     fn analyze_nil_guard_inner(&mut self, cond: &Expression<'_>, parent_scope: ScopeIndex, target_scope: ScopeIndex, is_then_branch: bool) {
+        if let Some((inner, same)) = boolean_comparison(cond) {
+            return ensure_sufficient_stack(|| self.analyze_nil_guard_inner(&inner, parent_scope, target_scope, is_then_branch == same));
+        }
         match cond {
             // `if x then` or `if self.field then` — bare truthiness guard.
             // Also handles falsy-direction via recursion from `UnaryExpression(Not)` and
@@ -473,6 +537,7 @@ impl<'a> Analysis<'a> {
 
     /// Bare-truthiness guard handling for `Expression::Identifier` conditions.
     fn narrow_identifier_guard(&mut self, ident: &Identifier<'_>, parent_scope: ScopeIndex, target_scope: ScopeIndex, is_then_branch: bool) {
+        if !ident.has_named_root() { return; }
                 // A boolean holding a guard's result narrows what the guard call
                 // would, on top of its own truthiness.
                 if let Some(fact) = self.secret_guard_fact(&Expression::Identifier(*ident), parent_scope, is_then_branch) {
@@ -714,7 +779,7 @@ impl<'a> Analysis<'a> {
                     } else {
                         None
                     };
-                    if let Some(Expression::Identifier(ident)) = ident_expr {
+                    if let Some(Expression::Identifier(ident)) = ident_expr && ident.has_named_root() {
                         let names = ident.names_with_brackets();
                         let should_narrow = (is_neq && is_then_branch) || (is_eq && !is_then_branch);
                         if should_narrow {
@@ -722,7 +787,7 @@ impl<'a> Analysis<'a> {
                                 if let Some(sym_idx) = self.get_symbol(&SymbolIdentifier::Name(names[0].clone()), parent_scope) {
                                     self.narrow_symbol_non_nil(sym_idx, target_scope);
                                 }
-                            } else if !ident.has_any_dynamic_bracket() {
+                            } else if !ident.has_complex_dynamic_bracket() {
                                 self.narrow_field_non_nil(&names, parent_scope, target_scope);
                             }
                         } else if names.len() == 1 {
@@ -924,6 +989,9 @@ impl<'a> Analysis<'a> {
     /// Extract the narrowing effect of a single comparison term in an `or` chain
     /// (then-branch context). Returns the symbol and what it's narrowed to.
     fn extract_or_term_effect(&self, term: &Expression<'_>, parent_scope: ScopeIndex) -> Option<(SymbolIndex, OrTermEffect)> {
+        if let Some((inner, true)) = boolean_comparison(term) {
+            return ensure_sufficient_stack(|| self.extract_or_term_effect(&inner, parent_scope));
+        }
         match term {
             Expression::BinaryExpression(bin) => {
                 let op = bin.kind();
@@ -940,7 +1008,7 @@ impl<'a> Analysis<'a> {
                     } else {
                         None
                     };
-                    if let Some(Expression::Identifier(ident)) = ident_expr {
+                    if let Some(Expression::Identifier(ident)) = ident_expr && ident.has_named_root() {
                         let names = ident.names();
                         if names.len() == 1
                             && let Some(sym_idx) = self.get_symbol(&SymbolIdentifier::Name(names[0].clone()), parent_scope) {
@@ -1015,6 +1083,13 @@ impl<'a> Analysis<'a> {
         // WOW_PROJECT_MAINLINE then return end`), exclude that flavor from the
         // active set after the guard — i.e. treat it as the else-branch narrowing.
         self.try_flavor_narrow(cond, scope_idx, scope_idx, false);
+        if let Some((inner, same)) = boolean_comparison(cond) {
+            return ensure_sufficient_stack(|| if same {
+                self.analyze_early_exit_guard(&inner, scope_idx);
+            } else {
+                self.narrow_held_after_exit(&inner, scope_idx);
+            });
+        }
         match cond {
             // `if x then return end` → x is falsy in the outer scope after.
             // Mainly useful for multi-return sibling narrowing on return-only overloads.
@@ -1070,6 +1145,8 @@ impl<'a> Analysis<'a> {
                             .insert(NarrowTarget::Field(sym_idx, chain), true_type);
                     }
                     self.narrow_guard_call(call, scope_idx, scope_idx, true, GuardSite::AfterExit);
+                } else if let Some(inner) = terms.first() {
+                    ensure_sufficient_stack(|| self.narrow_held_after_exit(inner, scope_idx));
                 }
             }
             // `if x == nil then error()/return end` → x is non-nil after
@@ -1106,13 +1183,13 @@ impl<'a> Analysis<'a> {
                         } else {
                             None
                         };
-                        if let Some(Expression::Identifier(ident)) = ident_expr {
+                        if let Some(Expression::Identifier(ident)) = ident_expr && ident.has_named_root() {
                             let names = ident.names_with_brackets();
                             if names.len() == 1 {
                                 if let Some(sym_idx) = self.get_symbol(&SymbolIdentifier::Name(names[0].clone()), scope_idx) {
                                     self.narrow_symbol_strip_nil(sym_idx, scope_idx);
                                 }
-                            } else if !ident.has_any_dynamic_bracket() {
+                            } else if !ident.has_complex_dynamic_bracket() {
                                 // `if info.title == nil then return end` → info is then-type after
                                 self.narrow_field_non_nil(&names, scope_idx, scope_idx);
                             }
@@ -1202,6 +1279,90 @@ impl<'a> Analysis<'a> {
         }
     }
 
+    /// Narrow the code after an exit taken unless `cond` holds: `type(x) == "table"`
+    /// for `if not (type(x) == "table") then return end`. The counterpart of
+    /// [`Self::analyze_early_exit_guard`], whose exit is taken when it does.
+    pub(super) fn narrow_held_after_exit(&mut self, cond: &Expression<'_>, scope_idx: ScopeIndex) {
+        if let Some((inner, same)) = boolean_comparison(cond) {
+            return ensure_sufficient_stack(|| if same {
+                self.narrow_held_after_exit(&inner, scope_idx);
+            } else {
+                self.analyze_early_exit_guard(&inner, scope_idx);
+            });
+        }
+        if let Some(fact) = self.secret_guard_fact(cond, scope_idx, true) {
+            self.apply_secret_fact(fact, scope_idx, true);
+            return;
+        }
+        match cond {
+            Expression::GroupedExpression(g) => {
+                if let Some(inner) = g.get_expression() {
+                    ensure_sufficient_stack(|| self.narrow_held_after_exit(&inner, scope_idx));
+                }
+            }
+            Expression::UnaryExpression(u) if u.kind() == Operator::Not => {
+                if let Some(inner) = u.get_terms().first() {
+                    ensure_sufficient_stack(|| self.analyze_early_exit_guard(inner, scope_idx));
+                }
+            }
+            Expression::Identifier(ident) => {
+                let names = ident.names_with_brackets();
+                if names.len() >= 2 {
+                    if !ident.has_complex_dynamic_bracket() {
+                        self.narrow_field_truthy(&names, scope_idx, scope_idx);
+                    }
+                } else if let Some(sym_idx) = names.first()
+                    .and_then(|name| self.get_symbol(&SymbolIdentifier::Name(name.clone()), scope_idx))
+                {
+                    self.narrow_symbol_strip_falsy(sym_idx, scope_idx);
+                    self.try_apply_type_guard_alias(sym_idx, scope_idx, true);
+                }
+            }
+            Expression::FunctionCall(call) => {
+                if let Some((target, class_name)) = self.extract_type_narrows_guard(call, scope_idx) {
+                    self.apply_type_narrows(target, &class_name, scope_idx);
+                }
+                self.narrow_guard_call(call, scope_idx, scope_idx, true, GuardSite::AfterExit);
+            }
+            Expression::BinaryExpression(bin) => {
+                let terms = bin.get_terms();
+                let [lhs, rhs] = terms.as_slice() else { return };
+                match bin.kind() {
+                    Operator::And => {
+                        ensure_sufficient_stack(|| self.narrow_held_after_exit(lhs, scope_idx));
+                        ensure_sufficient_stack(|| self.narrow_held_after_exit(rhs, scope_idx));
+                    }
+                    Operator::NotEquals => {
+                        let other = if Self::is_nil_literal(rhs) { lhs } else if Self::is_nil_literal(lhs) { rhs } else { return };
+                        let Expression::Identifier(ident) = other else { return };
+                        let names = ident.names_with_brackets();
+                        if names.len() >= 2 {
+                            if !ident.has_complex_dynamic_bracket() {
+                                self.narrow_field_non_nil(&names, scope_idx, scope_idx);
+                            }
+                        } else if let Some(sym_idx) = names.first()
+                            .and_then(|name| self.get_symbol(&SymbolIdentifier::Name(name.clone()), scope_idx))
+                        {
+                            self.narrow_symbol_strip_nil(sym_idx, scope_idx);
+                        }
+                    }
+                    Operator::Equals => {
+                        let Some(type_name) = Self::extract_type_name_literal(lhs, rhs) else { return };
+                        if let Some(sym_idx) = self.extract_type_guard_symbol(lhs, rhs, scope_idx)
+                            .or_else(|| self.extract_cached_type_guard_symbol(lhs, rhs, scope_idx))
+                        {
+                            self.narrow_symbol_type_guard_after_exit(sym_idx, type_name, true, scope_idx);
+                        } else if let Some((sym_idx, chain)) = self.extract_type_guard_field(lhs, rhs, scope_idx) {
+                            self.narrow_field_type_guard(sym_idx, chain, type_name, true, scope_idx);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Ensure-initialized narrowing: detects `if not FIELD then FIELD = val end`
     /// and narrows FIELD as non-nil in the parent scope.
     /// Also handles `if FIELD == nil then FIELD = val end`.
@@ -1212,6 +1373,60 @@ impl<'a> Analysis<'a> {
         if Self::block_assigns_field(block, &guarded_names) {
             self.try_narrow_field(&guarded_names, scope_idx);
         }
+    }
+
+    /// Defaulted-key narrowing: after `if not t[k] then k = "X" end` (or `t[k] == nil`),
+    /// `t[k]` is there if `t["X"]` is, which `Expr::AssignNarrow` decides once types
+    /// are known. `cond_expr` is the lowered condition.
+    pub(super) fn analyze_defaulted_key(&mut self, cond: &Expression<'_>, cond_expr: ExprId, block: &Block<'_>, scope_idx: ScopeIndex) {
+        let names = Self::extract_nil_guard_field(cond);
+        let (Some(root), Some(key)) = (names.first(), names.last()) else { return };
+        let Some(default) = Self::defaulted_key(block, root, key) else { return };
+        let Some(sym_idx) = self.get_symbol(&SymbolIdentifier::Name(root.clone()), scope_idx) else { return };
+        let Some(table) = self.guarded_table(cond_expr) else { return };
+        let entry = self.ir.push_expr(Expr::FieldAccess { table, field: default, field_range: None });
+        self.record_field_assignment_narrow(NarrowTarget::Field(sym_idx, names[1..].to_vec()), scope_idx, entry);
+    }
+
+    /// The string literal `block` leaves the variable of the chain segment `key` with,
+    /// when a statement of its own assigns it and none assigns the table's `root`.
+    fn defaulted_key(block: &Block<'_>, root: &str, key: &str) -> Option<String> {
+        let mut default = None;
+        for stmt in block.statements() {
+            let Statement::Assign(assign) = &stmt else { continue };
+            let targets = assign.variable_list()?.identifiers();
+            let values = assign.expression_list().map(|list| list.expressions()).unwrap_or_default();
+            for (i, target) in targets.iter().enumerate() {
+                let names = target.names_with_brackets();
+                if names.first().is_some_and(|name| name == root) {
+                    return None;
+                }
+                if let [name] = names.as_slice() && crate::ast::variable_key_segment(name) == key {
+                    default = match values.get(i) {
+                        Some(Expression::Literal(lit)) => lit.get_string()
+                            .map(|raw| raw.trim_matches(|c| c == '"' || c == '\'').to_string()),
+                        _ => None,
+                    };
+                }
+            }
+        }
+        default
+    }
+
+    /// The table `t` of the entry a lowered nil guard (`not t[k]`, `t[k] == nil`) tests.
+    fn guarded_table(&self, cond_expr: ExprId) -> Option<ExprId> {
+        let mut pending = vec![cond_expr];
+        while let Some(id) = pending.pop() {
+            match self.ir.expr(id) {
+                Expr::BracketIndex { table, .. } => return Some(*table),
+                Expr::Grouped(inner) | Expr::StripNil(inner) | Expr::StripFalsy(inner) | Expr::StripTruthy(inner)
+                | Expr::TypeFilter(inner, _) | Expr::CastRemove(inner, _) | Expr::AssignNarrow { inner, .. }
+                | Expr::UnaryOp { operand: inner, .. } => pending.push(*inner),
+                Expr::BinaryOp { lhs, rhs, .. } => pending.extend([*lhs, *rhs]),
+                _ => {}
+            }
+        }
+        None
     }
 
     /// Extract symbols from a nil-guard condition that would be non-nil when the
@@ -1245,7 +1460,7 @@ impl<'a> Analysis<'a> {
                     } else {
                         None
                     };
-                    if let Some(Expression::Identifier(ident)) = ident_expr {
+                    if let Some(Expression::Identifier(ident)) = ident_expr && ident.has_named_root() {
                         let names = ident.names();
                         if names.len() == 1
                             && let Some(sym_idx) = ir.get_symbol(&SymbolIdentifier::Name(names[0].clone()), scope_idx) {
@@ -1257,6 +1472,12 @@ impl<'a> Analysis<'a> {
             Expression::GroupedExpression(g) => {
                 if let Some(inner) = g.get_expression() {
                     ensure_sufficient_stack(|| Self::extract_nil_guard_symbols(&inner, out, ir, scope_idx));
+                }
+            }
+            // A false `or` has two false operands.
+            Expression::BinaryExpression(bin) if bin.kind() == Operator::Or => {
+                for term in &bin.get_terms() {
+                    ensure_sufficient_stack(|| Self::extract_nil_guard_symbols(term, out, ir, scope_idx));
                 }
             }
             _ => {}
@@ -1417,7 +1638,7 @@ impl<'a> Analysis<'a> {
                     } else {
                         None
                     };
-                    if let Some(Expression::Identifier(ident)) = ident_expr {
+                    if let Some(Expression::Identifier(ident)) = ident_expr && ident.has_named_root() {
                         let names = ident.names_with_brackets();
                         if names.len() >= 2 && !ident.has_complex_dynamic_bracket() {
                             return names;
@@ -1559,6 +1780,9 @@ impl<'a> Analysis<'a> {
             self.apply_secret_fact(fact, scope_idx, false);
             return;
         }
+        if let Some((inner, true)) = boolean_comparison(expr) {
+            return ensure_sufficient_stack(|| self.narrow_assert_expr(&inner, scope_idx));
+        }
         match expr {
             Expression::Identifier(ident) => {
                 let names = ident.names_with_brackets();
@@ -1607,13 +1831,13 @@ impl<'a> Analysis<'a> {
                         } else {
                             None
                         };
-                        if let Some(Expression::Identifier(ident)) = ident_expr {
+                        if let Some(Expression::Identifier(ident)) = ident_expr && ident.has_named_root() {
                             let names = ident.names_with_brackets();
                             if names.len() == 1 {
                                 if let Some(sym_idx) = self.get_symbol(&SymbolIdentifier::Name(names[0].clone()), scope_idx) {
                                     self.narrow_symbol_non_nil(sym_idx, scope_idx);
                                 }
-                            } else if !ident.has_any_dynamic_bracket() {
+                            } else if !ident.has_complex_dynamic_bracket() {
                                 self.try_narrow_field(&names, scope_idx);
                             }
                         }
@@ -2883,10 +3107,15 @@ impl<'a> Analysis<'a> {
             .insert(key, rhs_expr_id);
     }
 
-    /// A write to `sym_idx` itself in `scope_idx`: its field chains now read
-    /// through another table.
-    pub(super) fn forget_root_field_values(&mut self, sym_idx: SymbolIndex, scope_idx: ScopeIndex) {
-        self.forget_field_values(scope_idx, |target| matches!(target, NarrowTarget::Field(s, _) if *s == sym_idx));
+    /// A write to the variable `sym_idx` itself in `scope_idx`: its field chains now
+    /// read through another table, and the chains it's a key of (`t[k]`) another entry.
+    pub(super) fn forget_variable_field_values(&mut self, sym_idx: SymbolIndex, scope_idx: ScopeIndex) {
+        let key = match &self.ir.sym(sym_idx).id {
+            SymbolIdentifier::Name(name) => Some(crate::ast::variable_key_segment(name)),
+            _ => None,
+        };
+        self.forget_field_values(scope_idx, |target| matches!(target,
+            NarrowTarget::Field(s, chain) if *s == sym_idx || key.as_ref().is_some_and(|key| chain.contains(key))));
     }
 
     /// Record the field chains `forgotten` picks, among those with a write or
@@ -3287,8 +3516,10 @@ impl<'a> Analysis<'a> {
     /// Split two sides of a comparison into (identifier, other_expression).
     fn extract_ident_and_other<'b>(lhs: &'b Expression<'_>, rhs: &'b Expression<'_>) -> Option<(&'b crate::ast::Identifier<'b>, &'b Expression<'b>)> {
         match (lhs, rhs) {
-            (Expression::Identifier(id), _) => Some((id, rhs)),
-            (_, Expression::Identifier(id)) => Some((id, lhs)),
+            // A call or parenthesized expression has no symbol path. Its
+            // trailing field name must never resolve to a same-named local.
+            (Expression::Identifier(id), _) if id.has_named_root() => Some((id, rhs)),
+            (_, Expression::Identifier(id)) if id.has_named_root() => Some((id, lhs)),
             _ => None,
         }
     }
@@ -3403,6 +3634,9 @@ impl<'a> Analysis<'a> {
         is_then_branch: bool,
         result: &mut Vec<(SymbolIndex, bool)>,
     ) {
+        if let Some((inner, same)) = boolean_comparison(cond) {
+            return ensure_sufficient_stack(|| self.collect_exit_narrowings_inner(&inner, scope_idx, is_then_branch == same, result));
+        }
         match cond {
             // Bare identifier: `while x do` (then) / `while not x do` (flipped to then)
             Expression::Identifier(ident) => {
@@ -3449,7 +3683,7 @@ impl<'a> Analysis<'a> {
                     } else {
                         None
                     };
-                    if let Some(Expression::Identifier(ident)) = ident_expr {
+                    if let Some(Expression::Identifier(ident)) = ident_expr && ident.has_named_root() {
                         let names = ident.names();
                         let should_narrow = (is_neq && is_then_branch) || (is_eq && !is_then_branch);
                         if should_narrow && names.len() == 1
@@ -3469,6 +3703,48 @@ impl<'a> Analysis<'a> {
             Expression::GroupedExpression(g) => {
                 if let Some(inner) = g.get_expression() {
                     ensure_sufficient_stack(|| self.collect_exit_narrowings_inner(&inner, scope_idx, is_then_branch, result));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The type each variable has where `cond` is false, by its `type()` checks:
+    /// `type(x) ~= "table"`, `not (type(x) == "table")`, and each side of an `or`.
+    pub(super) fn types_where_false(&self, cond: &Expression<'_>, scope: ScopeIndex, out: &mut Vec<(SymbolIndex, ValueType)>) {
+        self.types_where(cond, false, scope, out);
+    }
+
+    fn types_where(&self, cond: &Expression<'_>, holds: bool, scope: ScopeIndex, out: &mut Vec<(SymbolIndex, ValueType)>) {
+        if let Some((inner, same)) = boolean_comparison(cond) {
+            return ensure_sufficient_stack(|| self.types_where(&inner, holds == same, scope, out));
+        }
+        match cond {
+            Expression::GroupedExpression(g) => {
+                if let Some(inner) = g.get_expression() {
+                    ensure_sufficient_stack(|| self.types_where(&inner, holds, scope, out));
+                }
+            }
+            Expression::UnaryExpression(u) if u.kind() == Operator::Not => {
+                if let Some(inner) = u.get_terms().first() {
+                    ensure_sufficient_stack(|| self.types_where(inner, !holds, scope, out));
+                }
+            }
+            Expression::BinaryExpression(bin) => {
+                let terms = bin.get_terms();
+                let [lhs, rhs] = terms.as_slice() else { return };
+                match (bin.kind(), holds) {
+                    (Operator::And, true) | (Operator::Or, false) => {
+                        ensure_sufficient_stack(|| self.types_where(lhs, holds, scope, out));
+                        ensure_sufficient_stack(|| self.types_where(rhs, holds, scope, out));
+                    }
+                    (Operator::Equals, true) | (Operator::NotEquals, false) => {
+                        let sym = self.extract_type_guard_symbol(lhs, rhs, scope)
+                            .or_else(|| self.extract_cached_type_guard_symbol(lhs, rhs, scope));
+                        let ty = Self::extract_type_name_literal(lhs, rhs).and_then(Self::type_name_to_value_type);
+                        out.extend(sym.zip(ty));
+                    }
+                    _ => {}
                 }
             }
             _ => {}
@@ -3531,11 +3807,11 @@ impl<'a> Analysis<'a> {
         let call = match call_expr { Expression::FunctionCall(c) => c, _ => unreachable!() };
         let ident = call.identifier()?;
         let names = ident.names();
-        if names.len() != 1 || names[0] != "type" { return None; }
+        if !ident.has_named_root() || names.len() != 1 || names[0] != "type" { return None; }
         let args = call.arguments()?;
         let exprs = args.expressions();
         if exprs.len() != 1 { return None; }
-        if let Expression::Identifier(arg_ident) = &exprs[0] {
+        if let Expression::Identifier(arg_ident) = &exprs[0] && arg_ident.has_named_root() {
             let arg_names = arg_ident.names();
             if arg_names.len() == 1 {
                 return self.get_symbol(&SymbolIdentifier::Name(arg_names[0].clone()), scope);
@@ -3562,11 +3838,11 @@ impl<'a> Analysis<'a> {
         let call = match call_expr { Expression::FunctionCall(c) => c, _ => unreachable!() };
         let ident = call.identifier()?;
         let names = ident.names();
-        if names.len() != 1 || names[0] != "type" { return None; }
+        if !ident.has_named_root() || names.len() != 1 || names[0] != "type" { return None; }
         let args = call.arguments()?;
         let exprs = args.expressions();
         if exprs.len() != 1 { return None; }
-        if let Expression::Identifier(arg_ident) = &exprs[0] {
+        if let Expression::Identifier(arg_ident) = &exprs[0] && arg_ident.has_named_root() {
             let arg_names = arg_ident.names();
             if arg_names.len() >= 2
                 && let Some(sym_idx) = self.get_symbol(&SymbolIdentifier::Name(arg_names[0].clone()), scope) {
@@ -3582,11 +3858,11 @@ impl<'a> Analysis<'a> {
     pub(super) fn extract_type_call_target(&self, call: &FunctionCall<'_>, scope: ScopeIndex) -> Option<SymbolIndex> {
         let ident = call.identifier()?;
         let names = ident.names();
-        if names.len() != 1 || names[0] != "type" { return None; }
+        if !ident.has_named_root() || names.len() != 1 || names[0] != "type" { return None; }
         let args = call.arguments()?;
         let exprs = args.expressions();
         if exprs.len() != 1 { return None; }
-        if let Expression::Identifier(arg_ident) = &exprs[0] {
+        if let Expression::Identifier(arg_ident) = &exprs[0] && arg_ident.has_named_root() {
             let arg_names = arg_ident.names();
             if arg_names.len() == 1 {
                 return self.get_symbol(&SymbolIdentifier::Name(arg_names[0].clone()), scope);
@@ -4367,6 +4643,50 @@ impl<'a> Analysis<'a> {
         }
     }
 
+    /// Add the field guards of an `and`/`or` chain's operand `expr`, which is truthy
+    /// (`holds`) or falsy where the rest of the chain runs.
+    fn push_field_guards(&self, expr: &Expression<'_>, scope_idx: ScopeIndex, holds: bool, guards: &mut FieldGuards) {
+        let field = if holds {
+            self.detect_and_lhs_field_guard(expr, scope_idx)
+        } else {
+            self.detect_or_lhs_field_guard(expr, scope_idx)
+        };
+        if let Some(guard) = field {
+            push_guard(guards, guard);
+        }
+        if let Some(guard) = self.variable_key_guard(expr, scope_idx, holds) {
+            push_guard(guards, guard);
+        }
+    }
+
+    /// The element `expr` tests by a variable key (`t.list[k] and ...`,
+    /// `t.list[k] == nil or ...`). The field guards only take the table's own path
+    /// (`t.list`) from it, which the test proves too.
+    fn variable_key_guard(&self, expr: &Expression<'_>, scope_idx: ScopeIndex, holds: bool) -> Option<(SymbolIndex, Vec<String>, GuardNarrow)> {
+        let recurse = |inner: &Expression<'_>, holds| ensure_sufficient_stack(|| self.variable_key_guard(inner, scope_idx, holds));
+        let (ident, narrow) = match expr {
+            Expression::GroupedExpression(g) => return recurse(&g.get_expression()?, holds),
+            Expression::UnaryExpression(u) if u.kind() == Operator::Not => return recurse(u.get_terms().first()?, !holds),
+            Expression::Identifier(ident) if holds => (*ident, GuardNarrow::StripFalsy),
+            Expression::BinaryExpression(bin) if bin.kind() == if holds { Operator::NotEquals } else { Operator::Equals } => {
+                match bin.get_terms().as_slice() {
+                    [Expression::Identifier(ident), nil] | [nil, Expression::Identifier(ident)] if Self::is_nil_literal(nil) => {
+                        (*ident, GuardNarrow::StripNil)
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        if !ident.has_any_dynamic_bracket() || ident.has_complex_dynamic_bracket() {
+            return None;
+        }
+        let names = ident.names_with_brackets();
+        let (root, chain) = names.split_first()?;
+        let sym_idx = self.get_symbol(&SymbolIdentifier::Name(root.clone()), scope_idx)?;
+        (!chain.is_empty()).then(|| (sym_idx, chain.to_vec(), narrow))
+    }
+
     /// Detect field access guards in `and` LHS. Returns `(sym_idx, field_chain, GuardNarrow)`:
     /// - `self.field and ...` → `StripFalsy` (bare truthiness)
     /// - `self.field ~= nil and ...` → `StripNil`
@@ -4376,6 +4696,13 @@ impl<'a> Analysis<'a> {
         if let Expression::GroupedExpression(g) = lhs
             && let Some(inner) = g.get_expression() {
                 return ensure_sufficient_stack(|| self.detect_and_lhs_field_guard(&inner, scope_idx));
+        }
+        if let Some((inner, same)) = negation_or_comparison(lhs) {
+            return ensure_sufficient_stack(|| if same {
+                self.detect_and_lhs_field_guard(&inner, scope_idx)
+            } else {
+                self.detect_or_lhs_field_guard(&inner, scope_idx)
+            });
         }
         // Bare field truthiness: `self.field and ...` or `self._state.x and ...`
         if let Expression::Identifier(ident) = lhs {
@@ -4397,7 +4724,7 @@ impl<'a> Analysis<'a> {
                     } else {
                         None
                     };
-                    if let Some(Expression::Identifier(ident)) = ident_expr {
+                    if let Some(Expression::Identifier(ident)) = ident_expr && ident.has_named_root() {
                         let names = ident.names();
                         if names.len() >= 2 {
                             let sym_idx = self.get_symbol(&SymbolIdentifier::Name(names[0].clone()), scope_idx)?;
@@ -4439,6 +4766,9 @@ impl<'a> Analysis<'a> {
         if let Expression::GroupedExpression(g) = lhs
             && let Some(inner) = g.get_expression() {
                 return ensure_sufficient_stack(|| self.detect_and_lhs_guard(&inner, scope_idx));
+        }
+        if let Some((inner, true)) = boolean_comparison(lhs) {
+            return ensure_sufficient_stack(|| self.detect_and_lhs_guard(&inner, scope_idx));
         }
         // Bare name: `x and ...` → truthiness guard (strip nil + false)
         // Also resolves boolean type-guard aliases: `isString and ...` → FilterTo(String) on target
@@ -4495,7 +4825,7 @@ impl<'a> Analysis<'a> {
                     } else {
                         None
                     };
-                    if let Some(Expression::Identifier(ident)) = ident_expr {
+                    if let Some(Expression::Identifier(ident)) = ident_expr && ident.has_named_root() {
                         let names = ident.names();
                         if names.len() == 1 {
                             return self.get_symbol(&SymbolIdentifier::Name(names[0].clone()), scope_idx)
@@ -4530,6 +4860,9 @@ impl<'a> Analysis<'a> {
                 ensure_sufficient_stack(|| self.collect_and_chain_guards_inner(&inner, scope_idx, guards));
             }
             return;
+        }
+        if let Some((inner, true)) = boolean_comparison(expr) {
+            return ensure_sufficient_stack(|| self.collect_and_chain_guards_inner(&inner, scope_idx, guards));
         }
         if let Expression::BinaryExpression(bin) = expr {
             if matches!(bin.kind(), Operator::And) {
@@ -4597,6 +4930,9 @@ impl<'a> Analysis<'a> {
             }
             return;
         }
+        if let Some((inner, true)) = boolean_comparison(expr) {
+            return ensure_sufficient_stack(|| self.collect_and_chain_field_guards_inner(&inner, scope_idx, guards));
+        }
         if let Expression::BinaryExpression(bin) = expr {
             if matches!(bin.kind(), Operator::And) {
                 let terms = bin.get_terms();
@@ -4605,9 +4941,7 @@ impl<'a> Analysis<'a> {
                         Some(earlier) => guards.extend(earlier),
                         None => ensure_sufficient_stack(|| self.collect_and_chain_field_guards_inner(lhs, scope_idx, guards)),
                     }
-                    if let Some(g) = self.detect_and_lhs_field_guard(rhs, scope_idx) {
-                        push_guard(guards, g);
-                    }
+                    self.push_field_guards(rhs, scope_idx, true, guards);
                 }
                 return;
             }
@@ -4618,20 +4952,14 @@ impl<'a> Analysis<'a> {
                         ensure_sufficient_stack(|| self.collect_and_chain_field_guards_inner(lhs, scope_idx, guards));
                         let rhs_terms = rhs_bin.get_terms();
                         if let [mid, rhs_of_and] = rhs_terms.as_slice() {
-                            if let Some(g) = self.detect_and_lhs_field_guard(mid, scope_idx) {
-                                push_guard(guards, g);
-                            }
-                            if let Some(g) = self.detect_and_lhs_field_guard(rhs_of_and, scope_idx) {
-                                push_guard(guards, g);
-                            }
+                            self.push_field_guards(mid, scope_idx, true, guards);
+                            self.push_field_guards(rhs_of_and, scope_idx, true, guards);
                         }
                         return;
                     }
             }
         }
-        if let Some(g) = self.detect_and_lhs_field_guard(expr, scope_idx) {
-            push_guard(guards, g);
-        }
+        self.push_field_guards(expr, scope_idx, true, guards);
     }
 
     /// Collect flavor-guard masks from all intermediate `and` operands.
@@ -4692,6 +5020,10 @@ impl<'a> Analysis<'a> {
     }
 
     fn detect_and_lhs_flavor_guard_leaf(&self, expr: &Expression<'_>, scope_idx: ScopeIndex) -> Option<u8> {
+        if let Some((inner, same)) = boolean_comparison(expr) {
+            let mask = ensure_sufficient_stack(|| self.detect_and_lhs_flavor_guard_leaf(&inner, scope_idx))?;
+            return Some(if same { mask } else { crate::flavor::FLAVOR_ALL & !mask }).filter(|&mask| mask != 0);
+        }
         match expr {
             Expression::FunctionCall(call) => self.flavor_guard_mask_for_call(call, scope_idx),
             Expression::Identifier(ident) => self.flavor_guard_mask_for_ident(ident, scope_idx),
@@ -4717,6 +5049,13 @@ impl<'a> Analysis<'a> {
             && let Some(inner) = g.get_expression() {
                 return ensure_sufficient_stack(|| self.detect_and_lhs_guard_leaf(&inner, scope_idx));
         }
+        if let Some((inner, same)) = negation_or_comparison(expr) {
+            return ensure_sufficient_stack(|| if same {
+                self.detect_and_lhs_guard_leaf(&inner, scope_idx)
+            } else {
+                self.detect_or_lhs_guard(&inner, scope_idx)
+            });
+        }
         if let Expression::Identifier(ident) = expr {
             let names = ident.names();
             if names.len() == 1 {
@@ -4740,7 +5079,7 @@ impl<'a> Analysis<'a> {
                     } else {
                         None
                     };
-                    if let Some(Expression::Identifier(ident)) = ident_expr {
+                    if let Some(Expression::Identifier(ident)) = ident_expr && ident.has_named_root() {
                         let names = ident.names();
                         if names.len() == 1 {
                             return self.get_symbol(&SymbolIdentifier::Name(names[0].clone()), scope_idx)
@@ -4777,6 +5116,20 @@ impl<'a> Analysis<'a> {
             && let Some(inner) = g.get_expression() {
                 return ensure_sufficient_stack(|| self.detect_or_lhs_guard(&inner, scope_idx));
         }
+        if let Some((inner, same)) = negation_or_comparison(lhs) {
+            return ensure_sufficient_stack(|| if same {
+                self.detect_or_lhs_guard(&inner, scope_idx)
+            } else {
+                self.detect_and_lhs_guard_leaf(&inner, scope_idx)
+            });
+        }
+        // `type(x) ~= "table" or ...` → x is a table in RHS
+        if let Some((l, r, type_name)) = excluded_type(lhs)
+            && let Some(sym_idx) = self.extract_type_guard_symbol(&l, &r, scope_idx)
+                .or_else(|| self.extract_cached_type_guard_symbol(&l, &r, scope_idx))
+        {
+            return Self::type_name_to_value_type(type_name).map(|ty| (sym_idx, GuardNarrow::FilterTo(ty)));
+        }
         // `not x or ...` → x is truthy in RHS (strip nil + false)
         if let Expression::UnaryExpression(u) = lhs
             && matches!(u.kind(), Operator::Not) {
@@ -4801,7 +5154,7 @@ impl<'a> Analysis<'a> {
                     } else {
                         None
                     };
-                    if let Some(Expression::Identifier(ident)) = ident_expr {
+                    if let Some(Expression::Identifier(ident)) = ident_expr && ident.has_named_root() {
                         let names = ident.names();
                         if names.len() == 1 {
                             return self.get_symbol(&SymbolIdentifier::Name(names[0].clone()), scope_idx)
@@ -4889,6 +5242,18 @@ impl<'a> Analysis<'a> {
             && let Some(inner) = g.get_expression() {
                 return ensure_sufficient_stack(|| self.detect_or_lhs_field_guard(&inner, scope_idx));
         }
+        if let Some((inner, same)) = negation_or_comparison(lhs) {
+            return ensure_sufficient_stack(|| if same {
+                self.detect_or_lhs_field_guard(&inner, scope_idx)
+            } else {
+                self.detect_and_lhs_field_guard(&inner, scope_idx)
+            });
+        }
+        if let Some((l, r, type_name)) = excluded_type(lhs)
+            && let Some((sym_idx, chain)) = self.extract_type_guard_field(&l, &r, scope_idx)
+        {
+            return Self::type_name_to_value_type(type_name).map(|ty| (sym_idx, chain, GuardNarrow::FilterTo(ty)));
+        }
         // `not self.field or ...` or `not self._state.x or ...`
         if let Expression::UnaryExpression(u) = lhs
             && matches!(u.kind(), Operator::Not) {
@@ -4913,7 +5278,7 @@ impl<'a> Analysis<'a> {
                     } else {
                         None
                     };
-                    if let Some(Expression::Identifier(ident)) = ident_expr {
+                    if let Some(Expression::Identifier(ident)) = ident_expr && ident.has_named_root() {
                         let names = ident.names();
                         if names.len() >= 2 {
                             let sym_idx = self.get_symbol(&SymbolIdentifier::Name(names[0].clone()), scope_idx)?;
@@ -4932,8 +5297,8 @@ impl<'a> Analysis<'a> {
         let cache = &self.chain_prefixes.or_field_guards;
         let (earlier, operands) = cached_chain_operands(cache, *lhs, Operator::Or, scope_idx, false);
         let mut guards = earlier.unwrap_or_default();
-        for guard in operands.iter().filter_map(|operand| self.detect_or_lhs_field_guard(operand, scope_idx)) {
-            push_guard(&mut guards, guard);
+        for operand in &operands {
+            self.push_field_guards(operand, scope_idx, false, &mut guards);
         }
         cache.set(lhs, scope_idx, false, &guards);
         guards
@@ -4979,7 +5344,7 @@ mod flavor_guard_tests {
     use std::sync::Arc;
     use super::*;
     use crate::analysis::{AnalysisConfig, AnalysisResult};
-    use crate::flavor::{FLAVOR_CLASSIC, FLAVOR_CLASSIC_ERA, FLAVOR_FOREVER, FLAVOR_RETAIL};
+    use crate::flavor::{FLAVOR_CLASSIC, FLAVOR_CLASSIC_ERA, FLAVOR_FOREVER, FLAVOR_RETAIL, RETAIL_GAME};
     use crate::pre_globals::PreResolvedGlobals;
 
     /// Guard mask of `<expr>` parsed from `local x = <expr>`.
@@ -4993,18 +5358,18 @@ mod flavor_guard_tests {
     #[test]
     fn wow_project_comparison_masks() {
         let not_retail = FLAVOR_CLASSIC | FLAVOR_CLASSIC_ERA | FLAVOR_FOREVER;
-        assert_eq!(guard_mask("WOW_PROJECT_ID == WOW_PROJECT_MAINLINE"), Some(FLAVOR_RETAIL));
-        assert_eq!(guard_mask("WOW_PROJECT_MAINLINE == WOW_PROJECT_ID"), Some(FLAVOR_RETAIL));
+        assert_eq!(guard_mask("WOW_PROJECT_ID == WOW_PROJECT_MAINLINE"), Some(RETAIL_GAME));
+        assert_eq!(guard_mask("WOW_PROJECT_MAINLINE == WOW_PROJECT_ID"), Some(RETAIL_GAME));
         assert_eq!(guard_mask("WOW_PROJECT_ID ~= WOW_PROJECT_MAINLINE"), Some(not_retail));
         assert_eq!(guard_mask("WOW_PROJECT_ID == WOW_PROJECT_CAMELOT"), Some(FLAVOR_FOREVER));
         assert_eq!(guard_mask("WOW_PROJECT_ID == WOW_PROJECT_MISTS_CLASSIC"), Some(FLAVOR_CLASSIC));
         assert_eq!(guard_mask("(WOW_PROJECT_ID == WOW_PROJECT_CLASSIC)"), Some(FLAVOR_CLASSIC_ERA));
         assert_eq!(guard_mask("not (WOW_PROJECT_ID == WOW_PROJECT_MAINLINE)"), Some(not_retail));
-        assert_eq!(guard_mask("not (WOW_PROJECT_ID ~= WOW_PROJECT_MAINLINE)"), Some(FLAVOR_RETAIL));
+        assert_eq!(guard_mask("not (WOW_PROJECT_ID ~= WOW_PROJECT_MAINLINE)"), Some(RETAIL_GAME));
         assert_eq!(guard_mask("WOW_PROJECT_ID ~= WOW_PROJECT_CLASSIC"),
-                   Some(FLAVOR_RETAIL | FLAVOR_CLASSIC | FLAVOR_FOREVER));
+                   Some(RETAIL_GAME | FLAVOR_CLASSIC | FLAVOR_FOREVER));
         // `or` / `and` of comparisons combine their masks.
-        let retail_client = FLAVOR_RETAIL | FLAVOR_FOREVER;
+        let retail_client = RETAIL_GAME | FLAVOR_FOREVER;
         assert_eq!(guard_mask("WOW_PROJECT_ID == WOW_PROJECT_MAINLINE or WOW_PROJECT_ID == WOW_PROJECT_CAMELOT"),
                    Some(retail_client));
         assert_eq!(guard_mask("(WOW_PROJECT_ID ~= WOW_PROJECT_MAINLINE and WOW_PROJECT_ID ~= WOW_PROJECT_CAMELOT)"),
@@ -5027,7 +5392,7 @@ mod flavor_guard_tests {
         let tree = crate::syntax::parser::Parser::new(src).parse();
         let assign = SyntaxNode::new_root(&tree).descendants().find_map(LocalAssign::cast).unwrap();
         let rhs = assign.expression_list().unwrap().expressions();
-        assert_eq!(assignment_flavor_guard(0, rhs.first()), FLAVOR_RETAIL);
+        assert_eq!(assignment_flavor_guard(0, rhs.first()), RETAIL_GAME);
         assert_eq!(assignment_flavor_guard(FLAVOR_CLASSIC_ERA, rhs.first()), FLAVOR_CLASSIC_ERA);
         assert_eq!(assignment_flavor_guard(0, None), 0);
     }

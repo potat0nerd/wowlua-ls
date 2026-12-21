@@ -166,11 +166,10 @@ local viaVarargs = GetHealth()
 if not AnyHidden(viaVarargs) then
     local _ = viaVarargs > 0
 end
--- Only a bare call (possibly negated) is a wrapper.
+-- A bare call is one, negated or compared with `true`/`false`.
 local compared = GetHealth()
 if not Hidden(compared) then
     local _ = compared > 0
-    --        ^ diag: secret-comparison
 end
 -- A wrapper the build hasn't reached yet — a method defined below its caller —
 -- narrows too.

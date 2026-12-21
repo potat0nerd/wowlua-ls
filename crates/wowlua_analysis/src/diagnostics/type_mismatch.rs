@@ -1,4 +1,5 @@
 use crate::analysis::{AnalysisResult, NarrowTarget};
+use crate::collections::HashSet;
 use crate::types::*;
 use super::{DiagnosticPass, RelatedInfo, WowDiagnostic};
 
@@ -37,6 +38,88 @@ fn is_class_table_for_func(actual: &ValueType, expected: &ValueType, analysis: &
         }),
         _ => false,
     }
+}
+
+/// Whether `arg` is the `self` of a mixin's method, and some XML template built
+/// with that mixin is an `expected`. The methods run on frames made from such a
+/// template, so `self` is one of those: it may be released to the pool of them, or
+/// passed to a method of another mixin they have (`BaseMixin.Enable(self)`).
+fn is_template_self(analysis: &AnalysisResult, arg: ExprId, arg_type: &ValueType, expected: &ValueType) -> bool {
+    let ValueType::Table(Some(mixin)) = arg_type else { return false };
+    if !super::is_self_read(analysis, arg) { return false; }
+    let ext = &analysis.ir.ext;
+    let is_xml = |idx: TableIndex| analysis.table(idx).class_name.as_ref()
+        .and_then(|name| ext.class_locations.get(name))
+        .is_some_and(|loc| loc.path.extension().is_some_and(|e| e.eq_ignore_ascii_case("xml")));
+    // A class this file declares is the workspace's of the same name, which is the
+    // one other files' classes name as their parent.
+    let workspace = analysis.table(*mixin).class_name.as_ref().and_then(|name| ext.classes.get(name)).copied();
+    // `---@class Edit` on the global `EditMixin`, which the XML names.
+    let names = analysis.ir.scope0_local_symbols().filter_map(|(id, sym)| {
+        let SymbolIdentifier::Name(name) = id else { return None };
+        let class = ext.classes.get(name).copied()?;
+        analysis.sym(sym).versions.iter()
+            .any(|v| v.resolved_type.as_ref() == Some(arg_type))
+            .then_some(class)
+    });
+    let subclasses = analysis.direct_subclasses();
+    let mut seen: HashSet<TableIndex> = HashSet::default();
+    let mut queue: Vec<TableIndex> = std::iter::once(*mixin).chain(workspace).chain(names).collect();
+    while let Some(idx) = queue.pop() {
+        if !seen.insert(idx) { continue; }
+        let instance = ValueType::Table(Some(idx));
+        if is_xml(idx) && (instance.is_assignable_to(expected) || analysis.is_table_subtype(&instance, expected)) {
+            return true;
+        }
+        queue.extend(subclasses.get(&idx).into_iter().flatten().copied());
+    }
+    false
+}
+
+/// Whether `arg` is the `self` of a method defined on a plain global table, and all
+/// it lacks of the class `expected` is members. Such a table may be copied into an
+/// object of that class (`Mixin(frame, M)`, `CreateFromMixins(M)`) by any file.
+fn is_mixed_in_self(analysis: &AnalysisResult, arg: ExprId, arg_type: &ValueType, expected: &ValueType) -> bool {
+    let ValueType::Table(Some(table)) = arg_type else { return false };
+    super::is_self_read(analysis, arg)
+        && analysis.table(*table).class_name.is_none()
+        && analysis.ir.scope0_local_symbols().any(|(_, sym)| {
+            !analysis.ir.local_decl_symbols.contains(&sym)
+                && analysis.sym(sym).versions.iter().any(|v| v.resolved_type.as_ref() == Some(arg_type))
+        })
+        && analysis.structural_mismatch_details(arg_type, &expected.strip_nil())
+            .is_some_and(|details| details.iter().all(|d| matches!(d, super::StructuralMismatchDetail::Missing { .. })))
+}
+
+/// Whether parameter `param` of `func` has no type but the one its use in the body
+/// suggests, and the body tests whether it's there before using it (`if not list
+/// then return end`). Comparing it (`old == list`) or storing it isn't a use.
+fn is_nil_tested_param(analysis: &AnalysisResult, func: FunctionIndex, param: &str) -> bool {
+    if func.is_external() { return false; }
+    let ir = &analysis.ir;
+    let Some(sym) = analysis.func(func).args.iter().copied().find(|sym| ir.body_typed_params.contains(sym)
+        && matches!(&analysis.sym(*sym).id, SymbolIdentifier::Name(name) if name == param)) else { return false };
+    let is_read = |expr: ExprId| matches!(ir.expr(expr), Expr::SymbolRef(read, _) if *read == sym);
+    // Expressions are numbered in the order the body has them.
+    let tested = ir.condition_sites.iter().map(|site| {
+        let mut expr = super::unwrap_to_inner_expr(ir, site.expr_id);
+        while let Expr::UnaryOp { op: crate::ast::Operator::Not, operand } = ir.expr(expr) {
+            expr = super::unwrap_to_inner_expr(ir, *operand);
+        }
+        expr
+    }).filter(|&expr| is_read(expr)).min();
+    let Some(tested) = tested else { return false };
+    let is_early_read = |expr: ExprId| expr < tested && is_read(super::unwrap_to_inner_expr(ir, expr));
+    !ir.access_sites.iter().any(|site| is_early_read(site.receiver))
+        && !analysis.local_exprs().any(|(_, expr)| match expr {
+            Expr::BinaryOp { op, lhs, rhs } => {
+                !matches!(op, crate::ast::Operator::Equals | crate::ast::Operator::NotEquals)
+                    && (is_early_read(*lhs) || is_early_read(*rhs))
+            }
+            Expr::UnaryOp { op, operand } => *op != crate::ast::Operator::Not && is_early_read(*operand),
+            Expr::FunctionCall { args, .. } => args.iter().any(|&arg| is_early_read(arg)),
+            _ => false,
+        })
 }
 
 /// A type argument that conveys no constraint (an unresolved generic or `Any`),
@@ -184,7 +267,9 @@ impl DiagnosticPass for TypeMismatch {
                 }
                 let structurally_matched = !arg_type.is_assignable_to(expected_type)
                     && analysis.is_table_subtype(&arg_type, expected_type);
-                if structurally_matched {
+                // `Base.Method(self)`: an object with more than the base's fields, not a
+                // literal built for the parameter.
+                if structurally_matched && !super::is_self_read(analysis, check.arg_expr) {
                     analysis.check_excess_structural_fields(
                         excess_inject, &arg_type, expected_type,
                         check.start as usize, check.end as usize,
@@ -204,6 +289,12 @@ impl DiagnosticPass for TypeMismatch {
                     if is_nil_union_compatible
                         && (check.skip_if_nil
                             || check.primary_param_type.as_ref().is_some_and(|pt| pt.contains_nil()))
+                    {
+                        continue;
+                    }
+                    if is_template_self(analysis, check.arg_expr, &arg_type, expected_type)
+                        || is_mixed_in_self(analysis, check.arg_expr, &arg_type, expected_type)
+                        || (matches!(arg_type, ValueType::Nil) && is_nil_tested_param(analysis, cr.func_idx, &check.param_name))
                     {
                         continue;
                     }

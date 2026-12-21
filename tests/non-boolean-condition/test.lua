@@ -94,3 +94,58 @@ local function conditions(item, count, flag, maybe, anything, alias, generic, se
   ---@diagnostic disable-next-line: non-boolean-condition
   if item then end
 end
+
+---@param value any
+---@return boolean
+local function IsTruthy(value)
+    return canaccessvalue(value) and not not value
+--                                           ^ diag: non-boolean-condition ~use `value ~= nil`
+end
+
+---@param flag boolean
+---@param value any
+local function explicitChecks(flag, value)
+    local valid = not not flag
+    local grouped = not (not value)
+--                           ^ diag: non-boolean-condition
+    return canaccessvalue(value) and value ~= nil
+end
+
+---@param value any
+---@param flag boolean
+local function booleanConversions(value, flag)
+    local direct = value and true or false
+--                 ^ diag: non-boolean-condition
+    local grouped = ((value) and (true)) or (false)
+--                    ^ diag: non-boolean-condition
+    local dual = (value or false) and true
+--                ^ diag: non-boolean-condition
+    if value and true or false then end
+--     ^ diag: non-boolean-condition
+    local valid = flag and true or false
+    local compared = value == true or value == false or value ~= nil
+end
+
+-- This fixture runs without WoW API stubs.
+---@type fun(value: any): boolean
+local canaccessvalue
+
+---@param value any
+---@return boolean
+local function guardedConversion(value)
+    return canaccessvalue(value) and value and true or false
+--                                   ^ diag: non-boolean-condition ~use `value ~= nil`
+end
+
+---@param value any
+local function presentAndNotFalse(value)
+    return value ~= nil and value ~= false
+end
+
+---@param input string|false|nil
+local function guardedString(input)
+    if presentAndNotFalse(input) then
+        local text = input
+        --    ^ hover: (local) text: string
+    end
+end

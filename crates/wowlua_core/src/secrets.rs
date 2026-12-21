@@ -160,10 +160,14 @@ pub fn argument_rule(policy: Option<SecretArgsPolicy>) -> SecretRule {
 }
 
 /// Could two operand types (secret wrappers ignored) hold values of the same
-/// Lua type at runtime? Unknown types conservatively answer yes; a `nil` side
-/// only matches a possibly-nil other side.
+/// Lua type at runtime? Unknown types conservatively answer yes, except against
+/// `nil`, which any secret compares with (VERIFIED in-game, 12.2.0: numbers,
+/// strings, booleans, tables and functions).
 fn may_share_runtime_type(lhs: &ValueType, rhs: &ValueType) -> bool {
     let (l, r) = (runtime_kinds(lhs), runtime_kinds(rhs));
+    if l == KIND_NIL || r == KIND_NIL {
+        return false;
+    }
     if l == KIND_UNKNOWN || r == KIND_UNKNOWN {
         return true;
     }

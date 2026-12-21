@@ -2,7 +2,7 @@ use super::{DiagnosticPass, WowDiagnostic, is_expr_truthiness_uncertain};
 use super::secret_values::skip_trivia;
 use crate::analysis::{AnalysisResult, BinaryOpSite};
 use crate::ast::Operator;
-use crate::collections::HashMap;
+use crate::collections::{HashMap, HashSet};
 use crate::syntax::stack::ensure_sufficient_stack;
 use crate::syntax::tree::SyntaxTree;
 use crate::types::{Expr, ExprId, ValueType};
@@ -15,21 +15,55 @@ pub struct NonBooleanCondition;
 
 impl DiagnosticPass for NonBooleanCondition {
     fn run(&self, analysis: &AnalysisResult, tree: &SyntaxTree, diags: &mut Vec<WowDiagnostic>) {
-        if analysis.ir.condition_sites.is_empty() { return; }
+        // Double negation explicitly tests truthiness even in a return or assignment.
+        // Visit outer negations first so each operand gets one report.
+        let coercions = analysis.ir.unary_op_sites.iter().rev().filter(|&&(id, _, _)| {
+            let Expr::UnaryOp { op: Operator::Not, mut operand } = *analysis.expr(id) else { return false };
+            while let Expr::Grouped(inner) = *analysis.expr(operand) { operand = inner; }
+            matches!(analysis.expr(operand), Expr::UnaryOp { op: Operator::Not, .. })
+        });
+
         let logical_sites = analysis.ir.binary_op_sites.iter()
             .filter(|site| matches!(analysis.expr(site.expr_id), Expr::BinaryOp { op: Operator::And | Operator::Or, .. }))
             .map(|site| (site.expr_id, site))
             .collect();
-        let mut checker = Checker { analysis, tree, logical_sites, diags };
+        let mut checker = Checker { analysis, tree, logical_sites, checked_ops: HashSet::default(), diags };
         for site in &analysis.ir.condition_sites {
             checker.check(site.expr_id, (site.start, site.end), false);
         }
+        // Lua uses "x and true or false" (or the dual form) to convert
+        // arbitrary values to booleans. Ordinary value fallbacks stay legal.
+        for site in analysis.ir.binary_op_sites.iter().rev() {
+            if is_boolean_conversion(analysis, site.expr_id) {
+                checker.check(site.expr_id, (site.expr_start, site.expr_end), false);
+            }
+        }
+        for &(expr, start, end) in coercions {
+            checker.check(expr, (start, end), false);
+        }
     }
+}
+
+fn is_boolean_conversion(analysis: &AnalysisResult, id: ExprId) -> bool {
+    let ungroup = |mut id| {
+        while let Expr::Grouped(inner) = *analysis.expr(id) { id = inner; }
+        id
+    };
+    let Expr::BinaryOp { op, lhs, rhs } = *analysis.expr(id) else { return false };
+    let (inner, fallback) = match op {
+        Operator::Or => (Operator::And, false),
+        Operator::And => (Operator::Or, true),
+        _ => return false,
+    };
+    let literal = |id, value| matches!(analysis.expr(ungroup(id)), Expr::Literal(ValueType::Boolean(Some(v))) if *v == value);
+    literal(rhs, fallback) && matches!(*analysis.expr(ungroup(lhs)),
+        Expr::BinaryOp { op, rhs, .. } if op == inner && literal(rhs, !fallback))
 }
 
 struct Checker<'a> {
     analysis: &'a AnalysisResult,
     tree: &'a SyntaxTree,
+    checked_ops: HashSet<ExprId>,
     /// The source ranges of the file's `and`/`or` expressions.
     logical_sites: HashMap<ExprId, &'a BinaryOpSite>,
     diags: &'a mut Vec<WowDiagnostic>,
@@ -45,10 +79,12 @@ impl Checker<'_> {
                 ensure_sufficient_stack(|| self.check(inner, range, negated));
             }
             Expr::UnaryOp { op: Operator::Not, operand } => {
+                if !self.checked_ops.insert(expr) { return; }
                 let range = self.after_not(range);
                 ensure_sufficient_stack(|| self.check(operand, range, !negated));
             }
             Expr::BinaryOp { op: Operator::And | Operator::Or, lhs, rhs } => {
+                if !self.checked_ops.insert(expr) { return; }
                 let (left, right) = match self.logical_sites.get(&expr) {
                     Some(site) => (
                         (site.expr_start, site.op_start),
@@ -56,8 +92,10 @@ impl Checker<'_> {
                     ),
                     None => (range, range),
                 };
-                ensure_sufficient_stack(|| self.check(lhs, left, negated));
-                ensure_sufficient_stack(|| self.check(rhs, right, negated));
+                // A surrounding 'not' belongs to the whole logical expression.
+                // Replacing either operand must preserve its own truth value.
+                ensure_sufficient_stack(|| self.check(lhs, left, false));
+                ensure_sufficient_stack(|| self.check(rhs, right, false));
             }
             // A comparison is a boolean whatever its operands are, also where
             // their types (and so its own) couldn't be resolved.
@@ -83,10 +121,16 @@ impl Checker<'_> {
         let source = self.tree.source();
         let text = source[start as usize..end as usize].trim_end();
         let end = start as usize + text.len();
+        let advice = if matches!(ty, Some(ValueType::Any)) && text.len() <= 40 && !text.contains('\n') {
+            let op = if negated { "==" } else { "~=" };
+            format!("use `{text} {op} nil` for a nil check (false is non-nil)")
+        } else {
+            kinds.advice(text, negated)
+        };
         let shown = ty.map_or_else(|| "unknown".to_string(), |ty| self.analysis.format_type_depth(&ty, 1));
         super::NON_BOOLEAN_CONDITION.emit(
             self.diags,
-            format!("condition is `{shown}`, not `boolean`; {}", kinds.advice(text, negated)),
+            format!("condition is `{shown}`, not `boolean`; {advice}"),
             start as usize,
             end,
         );

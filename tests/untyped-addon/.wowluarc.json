@@ -1,0 +1,6 @@
+{
+    "flavors": ["retail"],
+    "diagnostics": {
+        "enable": ["unchecked-index", "incomplete-signature-doc", "discarded-pcall", "redundant-condition", "redundant-or", "invalid-op", "need-check-nil"]
+    }
+}

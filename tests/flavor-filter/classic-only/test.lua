@@ -52,7 +52,11 @@ end
 local _mf = C_MajorFactions and C_MajorFactions.GetMajorFactionData and C_MajorFactions.GetMajorFactionData(1)
 
 -- Negated field-access guard: `not (Tbl and Tbl.Method and Tbl.Method()) then return end`
-if not (C_MajorFactions and C_MajorFactions.GetMajorFactionData and C_MajorFactions.GetMajorFactionData(1)) then return end
+-- The method exists after it, too.
+local function _negated_exit()
+    if not (C_MajorFactions and C_MajorFactions.GetMajorFactionData and C_MajorFactions.GetMajorFactionData(1)) then return end
+    C_MajorFactions.GetMajorFactionData(2)
+end
 
 -- Field-access `if` guard: `if Tbl and Tbl.Method then Tbl.Method() end` — no warning.
 if C_MajorFactions and C_MajorFactions.GetMajorFactionData then

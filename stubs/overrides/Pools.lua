@@ -68,6 +68,10 @@ function FramePool:EnumerateActive() end
 ---@return fun(): T & Tp
 function FramePool:EnumerateInactive() end
 
+---Returns the template the pool's frames are created with.
+---@return string?
+function FramePool:GetTemplate() end
+
 -- FramePoolCollection: returned by CreateFramePoolCollection. Its pools are keyed by
 -- template (`PoolCollectionBaseMixin` in Blizzard_SharedXMLBase/Pools.lua), so Acquire,
 -- GetPool and the *ByTemplate methods take the template a pool was created with.

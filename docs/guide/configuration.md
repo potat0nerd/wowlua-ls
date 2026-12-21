@@ -251,7 +251,7 @@ Fine-grained control over which diagnostics fire and at what severity:
 
 These diagnostics are off unless you explicitly enable them:
 
-`need-check-nil`, `nil-index`, `implicit-nil-return`, `invalid-op`, `unused-vararg`, `unused-function`, `incomplete-signature-doc`, `missing-param-annotation`, `missing-return-annotation`, `redundant-or`, `redundant-and`, `redundant-condition`, `non-boolean-condition`, `unnecessary-assert`, `unknown-callback-event`, `unknown-param-type`, `unknown-return-type`, `unknown-local-type`, `unknown-field-type`
+`need-check-nil`, `nil-index`, `implicit-nil-return`, `invalid-op`, `unused-vararg`, `unused-function`, `incomplete-signature-doc`, `missing-param-annotation`, `missing-return-annotation`, `redundant-or`, `redundant-and`, `redundant-condition`, `non-boolean-condition`, `unnecessary-assert`, `unknown-callback-event`, `unknown-param-type`, `unknown-return-type`, `unknown-local-type`, `unknown-field-type`, `secret-any`, `index-any`, `call-any`
 
 ### `addonRoot`
 

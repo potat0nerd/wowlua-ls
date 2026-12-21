@@ -1283,7 +1283,8 @@ fn enclosing_block_statement_kind(tree: &SyntaxTree, offset: u32) -> Option<(u32
 /// under that has the API — `WOW_PROJECT_MAINLINE` (Retail), `WOW_PROJECT_CLASSIC`
 /// (Classic Era), `WOW_PROJECT_CAMELOT` (Forever), joined with `or` — so it never
 /// names a flavor the project doesn't target. Not offered when that includes the
-/// rolling Classic flavor, which spans several expansion constants.
+/// rolling Classic flavor, which spans several expansion constants, or when only
+/// one of Retail and the PTR has the API, which no constant tells apart.
 pub(super) fn make_flavor_guard_action(
     uri: &lsp_types::Uri,
     text: &str,
@@ -1297,7 +1298,7 @@ pub(super) fn make_flavor_guard_action(
 
     let utf8 = use_utf8();
     let ds = crate::lsp::lsp_position_to_offset(text, diag.range.start.line, diag.range.start.character, utf8);
-    let const_names = crate::flavor::wow_project_constants_for(available & analysis.active_flavors_at_offset(ds))?;
+    let const_names = crate::flavor::wow_project_constants_for(available, analysis.active_flavors_at_offset(ds))?;
     let (stmt_start, stmt_end) = enclosing_block_statement(tree, ds)?;
     let (stmt_start, stmt_end) = (stmt_start as usize, stmt_end as usize);
     if stmt_end > text.len() || stmt_start > stmt_end { return None; }
@@ -1371,7 +1372,9 @@ pub(super) fn make_secret_guard_action(
     {
         return None;
     }
-    let operands = crate::diagnostics::secret_values::secret_guard_operands(analysis, tree, (stmt_start, stmt_end))?;
+    // The `any` values need a guard only for a project that checks them.
+    let includes_any = matches!(&diag.code, Some(lsp_types::NumberOrString::String(code)) if code == crate::diagnostics::SECRET_ANY.code);
+    let operands = crate::diagnostics::secret_values::secret_guard_operands(analysis, tree, (stmt_start, stmt_end), includes_any)?;
     let (stmt_start, stmt_end) = (stmt_start as usize, stmt_end as usize);
     if stmt_end > text.len() || stmt_start > stmt_end {
         return None;

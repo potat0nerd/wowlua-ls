@@ -622,6 +622,8 @@ pub struct WorkspaceScanResult {
     pub callback_registries: Vec<crate::annotations::CallbackRegistryDecl>,
     pub string_consts: Vec<crate::annotations::StringArrayConstDecl>,
     pub xml_bound_names: HashSet<String>,
+    /// The names XML scripts use (`XmlScanResult::script_names`).
+    pub xml_script_names: HashSet<String>,
     /// The files the scan found but couldn't read: what they declare is missing.
     pub unreadable: Vec<UnreadableFile>,
 }
@@ -657,6 +659,8 @@ struct DirectoryScanResult {
     file_string_consts: HashMap<PathBuf, Vec<crate::annotations::StringArrayConstDecl>>,
     /// Global names bound by XML (mixin table names, handler function names).
     xml_bound_names: HashSet<String>,
+    /// The names XML scripts use (`XmlScanResult::script_names`).
+    xml_script_names: HashSet<String>,
     /// The files the scan found but couldn't read (see [`WorkspaceScanResult`]).
     unreadable: Vec<UnreadableFile>,
 }
@@ -1062,6 +1066,7 @@ pub fn start_ls()  -> Result<(), Box<dyn Error + Sync + Send>> {
     if !scan_result.xml_bound_names.is_empty() {
         configs.set_xml_bound_globals(scan_result.xml_bound_names.clone());
     }
+    configs.set_xml_script_names(scan_result.xml_script_names.clone());
     let scan_files = scan_result.file_globals.len();
     log::debug!("Scanned workspace in {:.1?} ({} files)", scan_start.elapsed(), scan_files);
 

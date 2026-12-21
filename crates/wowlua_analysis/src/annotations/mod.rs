@@ -1081,6 +1081,7 @@ pub struct AnnotationBlock {
     pub alias_continuations: Vec<AnnotationType>,
     pub overloads: Vec<String>,
     pub meta: bool,
+    pub public: bool,
     pub deprecated: bool,
     /// Optional guidance text following `@deprecated` (e.g. the replacement API).
     /// Shown in hover and appended to the `deprecated` diagnostic message.
@@ -2536,6 +2537,8 @@ fn parse_annotation_lines(lines: &[String]) -> AnnotationBlock {
             }
         } else if content.starts_with("@nodiscard") {
             block.nodiscard = true;
+        } else if content.split_whitespace().next() == Some("@public") {
+            block.public = true;
         } else if content.starts_with("@noreturn") {
             block.noreturn = true;
         } else if let Some(rest) = content.strip_prefix("@constructor") {

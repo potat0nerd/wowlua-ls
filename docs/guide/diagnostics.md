@@ -67,6 +67,13 @@ When the diagnostic lands on an annotation line itself (for example `class-shado
 local unused = computeSomething()
 ```
 
+A reason may follow the directive, after `#` or `--`:
+
+```lua
+---@diagnostic disable-next-line: unused-local # read by the debugger
+local unused = computeSomething()
+```
+
 ### Per-block
 
 ```lua
@@ -892,7 +899,7 @@ end
 describe("Thrall", true)
 ```
 
-A `boolean?` is flagged too, as `nil` and `false` are different values: write `x == true`. Values used outside a condition, like `name or "unnamed"`, aren't reported. See the [reference](/reference/diagnostics#non-boolean-condition) for the details.
+A `boolean?` is flagged too, as `nil` and `false` are different values: write `x == true`. Boolean conversions such as `not not x` and `x and true or false` are checked in assignments and returns too. Ordinary fallbacks like `name or "unnamed"`, aren't reported. See the [reference](/reference/diagnostics#non-boolean-condition) for the details.
 
 Enable in `.wowluarc.json`: `"diagnostics": { "enable": ["non-boolean-condition"] }`
 
@@ -959,6 +966,50 @@ API call not available in all declared project flavors. See [Flavor Filtering](/
 
 Retail 12.x only. Flags operations that error when a value is secret: arithmetic, comparisons (including numeric `for` bounds), testing a secret boolean, using it as a table key, passing it to an API that rejects secrets from addon code (most of the API, `math.*` included), and indexing it (`name:upper()` included), calling it, or taking its length. Guard with `canaccessvalue` or `issecretvalue`. See [Secret Values](/guide/secrets).
 
+### `call-any` <Badge type="warning" text="Warning" /> <Badge type="info" text="Off by default" />
+
+Warns when the function or method being called has type `any`. A nil check still allows numbers, strings and other values that cannot be called. Declare a function type or check the value before calling it.
+
+```lua
+---@param object table
+local function register(object)
+    object:RegisterEvent("PLAYER_LOGIN") -- call-any
+
+    if type(object.RegisterEvent) == "function" then
+        object:RegisterEvent("PLAYER_LOGIN") -- OK
+    end
+end
+```
+
+Enable `call-any` in `diagnostics.enable`. The separate `index-any` diagnostic checks whether the receiver can be indexed.
+
+### `index-any` <Badge type="warning" text="Warning" /> <Badge type="info" text="Off by default" />
+
+Indexing, writing a field of, or calling a method on a value typed `any`, or a parameter without an annotation. If it turns out to be a number, boolean, function or `nil`, that errors.
+
+```lua
+---@param v any
+local function name(v)
+    if v then return v.name end                    -- index-any: `v` could be a number
+    if type(v) == "table" then return v.name end   -- fine
+end
+```
+
+Check `type(v) == "table"` first, or give the value a type. `canaccessvalue` and `issecretvalue` don't clear it: they say whether a value is secret, not what it is. Of a chain such as `v.a.b`, the first unproven value is reported.
+
+### `secret-any` <Badge type="warning" text="Warning" /> <Badge type="info" text="Off by default" />
+
+Retail only. Holds values typed `any`, and parameters without an annotation, to the same rules: either accepts a secret, and nothing in the type says so afterwards.
+
+```lua
+---@param v any
+local function isFive(v)
+    return v == 5 -- secret-any
+end
+```
+
+Guard with `canaccessvalue(v)`, or give the value a type. See [Values typed `any`](/guide/secrets#values-typed-any).
+
 ### `access-private` / `access-protected` / `access-package` <Badge type="warning" text="Warning" />
 
 Accessing a private, protected or package field from outside its visibility scope.
@@ -1009,7 +1060,7 @@ These are off by default. They mark every value whose type is unknown (no type a
 |---|---|
 | `unknown-param-type` | A parameter, including `_` and `self`, or a reassignment of one |
 | `unknown-return-type` | A returned value, even in a function with an `@return` annotation, or a file's annotated return value |
-| `unknown-local-type` | A `local`, `for`, or global variable, or a reassignment of one |
+| `unknown-local-type` | A `local`, `for`, or global variable, or a reassignment of one. One declared `---@type T` keeps that type, whatever is assigned to it |
 | `unknown-field-type` | A class field's assigned value, or its `---@field` type |
 
 An explicit `any` annotation (`---@param x any`, `---@return any`, `---@type any` on a declaration, `---@field name any`) is reported as "is annotated `any`".

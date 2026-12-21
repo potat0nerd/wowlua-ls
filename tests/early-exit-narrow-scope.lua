@@ -230,3 +230,62 @@ local function test_second_guard_extent(info)
     local after = info
     --    ^ hover: (local) after: ExitScopeTitled
 end
+
+-- An exiting `else` leaves only the branch whose condition held.
+---@param icon (string|number)?
+---@param info ExitScopeTitled|ExitScopeUntitled|nil
+local function test_exiting_else(icon, info)
+    if icon then
+        plainRow()
+    else
+        return
+    end
+    local after = icon
+    --    ^ hover: (local) after: string | number
+
+    if info ~= nil then
+        plainRow()
+    else
+        return
+    end
+    local shown = info
+    --    ^ hover: (local) shown: ExitScopeTitled | ExitScopeUntitled
+end
+
+-- Every other branch exits: the surviving one's condition held.
+---@param kind string
+---@param icon (string|number)?
+local function test_exiting_siblings(kind, icon)
+    if kind == "none" then
+        return
+    elseif icon then
+        plainRow()
+    else
+        return
+    end
+    local after = icon
+    --    ^ hover: (local) after: string | number
+end
+
+-- The branch's own write decides what comes after it, not its condition.
+---@param icon (string|number)?
+local function test_exiting_else_rewritten(icon)
+    if icon then
+        icon = nil
+    else
+        return
+    end
+    local after = icon
+    --    ^ hover: (local) after: nil
+end
+
+---@param holder { icon: string? }
+local function test_exiting_else_field_rewritten(holder)
+    if holder.icon then
+        holder.icon = nil
+    else
+        return
+    end
+    local after = holder.icon
+    --    ^ hover: (local) after: string?
+end

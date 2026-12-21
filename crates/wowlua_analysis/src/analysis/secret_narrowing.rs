@@ -4,6 +4,7 @@
 //! reuse the `type()`-guard machinery with the `ValueType::secret_guard()`
 //! wildcard: filtering to it keeps secret values, stripping it unwraps them.
 
+use super::narrowing::boolean_comparison;
 use crate::ast::*;
 use crate::collections::HashMap;
 use crate::syntax::SyntaxKind;
@@ -183,6 +184,9 @@ fn rebinds_itself(value: &Expression<'_>, name: &str) -> bool {
 /// The call `expr` is under any parentheses and `not`s, with whether an odd
 /// number of `not`s negates it.
 fn guard_call_operand<'t>(expr: &Expression<'t>, negated: bool) -> Option<(FunctionCall<'t>, bool)> {
+    if let Some((inner, same)) = boolean_comparison(expr) {
+        return ensure_sufficient_stack(|| guard_call_operand(&inner, negated == same));
+    }
     match expr {
         Expression::FunctionCall(call) => Some((*call, negated)),
         Expression::GroupedExpression(g) => ensure_sufficient_stack(|| guard_call_operand(&g.get_expression()?, negated)),
@@ -198,6 +202,9 @@ impl<'a> Analysis<'a> {
     /// parenthesized, or joined to an operand that can't decide the result —
     /// evaluates truthy (`truthy`) or falsy.
     pub(super) fn secret_guard_fact(&self, expr: &Expression<'_>, scope: ScopeIndex, truthy: bool) -> Option<SecretFact> {
+        if let Some((inner, same)) = boolean_comparison(expr) {
+            return ensure_sufficient_stack(|| self.secret_guard_fact(&inner, scope, truthy == same));
+        }
         match expr {
             Expression::GroupedExpression(g) => ensure_sufficient_stack(|| self.secret_guard_fact(&g.get_expression()?, scope, truthy)),
             Expression::UnaryExpression(u) if u.kind() == Operator::Not => {

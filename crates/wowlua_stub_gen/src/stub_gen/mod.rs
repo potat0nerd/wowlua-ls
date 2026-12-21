@@ -11,7 +11,7 @@
 pub(in crate::stub_gen) use crate::collections::{HashMap, HashSet};
 pub(in crate::stub_gen) use std::path::{Path, PathBuf};
 
-pub(in crate::stub_gen) use crate::flavor::{FLAVOR_CLASSIC, FLAVOR_CLASSIC_ERA, FLAVOR_FOREVER};
+pub(in crate::stub_gen) use crate::flavor::{FLAVOR_CLASSIC, FLAVOR_CLASSIC_ERA, FLAVOR_FOREVER, FLAVOR_PTR};
 
 mod sources;
 mod blizzard;
@@ -25,6 +25,7 @@ mod data_params;
 mod secret_stubs;
 mod tooltip_accessors;
 mod case_insensitive;
+mod number_text;
 mod orchestrate;
 #[cfg(test)]
 mod tests;
@@ -41,6 +42,7 @@ pub(in crate::stub_gen) use data_params::*;
 pub(in crate::stub_gen) use secret_stubs::*;
 pub(in crate::stub_gen) use tooltip_accessors::*;
 pub(in crate::stub_gen) use case_insensitive::*;
+pub(in crate::stub_gen) use number_text::*;
 pub use orchestrate::regenerate_stubs;
 
 /// Files we generate from wago.tools DB2 data — excluded from dedup scans so that
@@ -72,7 +74,7 @@ pub(in crate::stub_gen) struct ClassicOnlyItems {
 
 // ── Blizzard APIDocumentationGenerated full parser ───────────────────────────
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(in crate::stub_gen) struct BlizzardParam {
     name: String,
     type_name: String,
@@ -156,7 +158,7 @@ pub(in crate::stub_gen) struct BlizzardPredicate {
     secret_table: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(in crate::stub_gen) struct BlizzardFunction {
     name: String,
     namespace: Option<String>,
@@ -251,7 +253,8 @@ const VSCODE_WOW_API_REPO: &str = "https://github.com/Ketho/vscode-wow-api.git";
 const VSCODE_WOW_API_BRANCH: &str = "master";
 
 const BLIZZARD_RESOURCES_REPO: &str = "https://github.com/Ketho/BlizzardInterfaceResources.git";
-/// The BlizzardInterfaceResources branches the pipeline reads.
+/// The BlizzardInterfaceResources branches the pipeline reads, besides the PTR's
+/// (`newest_test_branch`).
 const RESOURCE_BRANCHES: &[&str] = &["live", "classic_era", "classic", "forever"];
 const RESOURCE_URL_TEMPLATE: &str =
     "https://raw.githubusercontent.com/Ketho/BlizzardInterfaceResources/{commit}/Resources/{file}";
@@ -289,6 +292,12 @@ const WOW_UI_SOURCE_REPO: &str = "https://github.com/Gethe/wow-ui-source.git";
 /// Non-retail branches to union when diffing against retail: the Classic flavors
 /// and Forever.
 const NON_RETAIL_UI_BRANCHES: &[&str] = &["classic_era", "classic", "forever"];
+
+/// The branches of both sources that hold retail's test realms. Blizzard moves the
+/// upcoming patch between them, and one can hold a build retail already has, so each
+/// run reads the one furthest ahead (`newest_test_branch`).
+const TEST_BRANCHES: &[&str] = &["ptr", "ptr2"];
+const UI_VERSION_URL_TEMPLATE: &str = "https://raw.githubusercontent.com/Gethe/wow-ui-source/{branch}/version.txt";
 
 // ── Validation thresholds ─────────────────────────────────────────────────────
 // Minimum expected counts — set well below actual values to catch major data loss
@@ -475,6 +484,7 @@ pub(in crate::stub_gen) struct UtilTableInfo {
     /// The mixins the first branch builds this table from, when a later branch's
     /// method was left out because they provide it: the generated class declares
     /// them, so the method stays reachable even where no other stub declares them.
+    /// Also those of a mixin that only combines others and has no method of its own.
     parents: Vec<String>,
 }
 
@@ -537,6 +547,11 @@ pub(in crate::stub_gen) struct MixinScanRegexes {
     mixin: regex_lite::Regex,
     inherits: regex_lite::Regex,
     virtual_attr: regex_lite::Regex,
+    intrinsic_attr: regex_lite::Regex,
+    /// The attributes of a `<Mixin key="…" source="…" targetPartition="…"/>` element.
+    key: regex_lite::Regex,
+    source: regex_lite::Regex,
+    target_partition: regex_lite::Regex,
 }
 
 impl MixinScanRegexes {
@@ -548,6 +563,10 @@ impl MixinScanRegexes {
             mixin: regex_lite::Regex::new(r#"\bmixin\s*=\s*"([^"]+)""#).unwrap(),
             inherits: regex_lite::Regex::new(r#"\binherits\s*=\s*"([^"]+)""#).unwrap(),
             virtual_attr: regex_lite::Regex::new(r#"\bvirtual\s*=\s*"(?i:true)""#).unwrap(),
+            intrinsic_attr: regex_lite::Regex::new(r#"\bintrinsic\s*=\s*"(?i:true)""#).unwrap(),
+            key: regex_lite::Regex::new(r#"\bkey\s*=\s*"([^"]+)""#).unwrap(),
+            source: regex_lite::Regex::new(r#"\bsource\s*=\s*"([^"]+)""#).unwrap(),
+            target_partition: regex_lite::Regex::new(r#"\btargetPartition\s*=\s*"([^"]+)""#).unwrap(),
         }
     }
 }

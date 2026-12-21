@@ -80,7 +80,8 @@ pub enum AccessKind {
     Call,
 }
 
-/// A value that is indexed or called, for `secret-access`.
+/// A value that is indexed (read or written) or called, for `secret-access` and
+/// `index-any`.
 #[derive(Debug, Clone, Copy)]
 pub struct AccessSite {
     /// The indexed value, or the callee.
@@ -89,6 +90,8 @@ pub struct AccessSite {
     pub start: u32,
     pub end: u32,
     pub kind: AccessKind,
+    /// On the left of an assignment: `t`, and `t.x`, in `t.x.y = v`.
+    pub in_target: bool,
 }
 
 /// A tracked condition site for `redundant-condition` diagnostics.
@@ -1057,6 +1060,8 @@ pub struct Ir {
     /// return inference). `Any` values in their overloads are unrefined
     /// placeholders, not the intended type.
     pub synthesized_overload_funcs: HashSet<FunctionIndex>,
+    /// Methods explicitly exported to consumers outside the workspace.
+    pub public_functions: HashSet<FunctionIndex>,
     /// Maps table constructor indices to their expected class table indices.
     /// Populated during type resolution from `@type`, function call arguments,
     /// and bracket assignments on `table<K, V>` typed tables.
@@ -1106,6 +1111,17 @@ pub struct Ir {
     /// as their names' starts: the argument is more than that type, so
     /// `undefined-field` leaves them alone.
     pub reads_beyond_inferred_params: HashMap<SymbolIndex, Vec<u32>>,
+    /// Unannotated parameters whose type backward inference guessed from how the
+    /// body uses them: a hint, not something the author declared.
+    pub body_typed_params: HashSet<SymbolIndex>,
+    /// Fields written through a local whose table isn't known (an untyped
+    /// parameter) or isn't written (an element of a list, whose type is every
+    /// element's). `undefined-field` can't tell which values have them.
+    pub unplaced_field_writes: HashSet<String>,
+    /// The scope each read of a global the file assigns is in.
+    pub own_global_reads: HashMap<ExprId, ScopeIndex>,
+    /// Reads of a global through the environment (`_G.X`, `_G["X"]`).
+    pub global_env_reads: HashSet<ExprId>,
     /// The `[k] = v` constructors among those written over the scan's type
     /// (`mark_unknown_element_tables`), or to a field other files read through the
     /// table-field harvest (`mark_harvested_field_maps`). Their writes type their
@@ -1245,6 +1261,20 @@ pub enum SlotWrites {
     Own(Option<ExprId>),
     /// The other files' writes, else the scan's value for it.
     Scanned(Option<ExprId>),
+}
+
+/// Widen the types a field's writes give it, where one of them has no known type:
+/// the field could hold anything when the others only say `nil` (`self.cb = cb`,
+/// cleared with `self.cb = nil`), or when its `nil` initializer was skipped
+/// ([`field_union_exprs`]). `types` are the field's own.
+pub fn widen_untyped_write(types: &mut Vec<ValueType>, skip_primary: bool) {
+    let only_nil = !types.is_empty() && types.iter().all(|ty| *ty == ValueType::Nil);
+    if only_nil {
+        types.clear();
+    }
+    if (only_nil || skip_primary) && !types.contains(&ValueType::Any) {
+        types.push(ValueType::Any);
+    }
 }
 
 /// The writes a field with `primary` and `extras` unions, given whether a `nil`
@@ -2754,6 +2784,14 @@ impl Ir {
                 own.retain(|&e| !resolve(e).is_some_and(|ty| shapeless(&ty)));
             }
             let all = own.into_iter().chain(others).collect::<Vec<_>>();
+            // Resets beside a write of what the file can't type (`self.cb = cb` with an
+            // untyped `cb`), and no other file's: the field holds that too.
+            if others.is_none() && !all.is_empty()
+                && writes.iter().any(|&e| !self.self_reads.contains(&e) && resolve(e).is_none())
+                && all.iter().all(|&e| matches!(resolve(e), Some(ValueType::Nil)))
+            {
+                return (writes, true);
+            }
             // Nothing saying more than `any` but resets: the workspace's value, as
             // other files read it.
             if primary.is_external() && all.iter().all(|&e| matches!(self.expr(e), Expr::Literal(ValueType::Nil))) {
@@ -3260,6 +3298,27 @@ impl Ir {
         }
     }
 
+    /// The field-chain segment of the variable a bracket key reads (`k` of `t[k]`),
+    /// also where a guard on the key itself wraps the read (`if k and t[k] then`,
+    /// with `k` optional).
+    pub fn bracket_key_segment(&self, key: ExprId) -> Option<String> {
+        let mut current = key;
+        loop {
+            match self.expr(current) {
+                Expr::SymbolRef(sym, _) => return match &self.sym(*sym).id {
+                    SymbolIdentifier::Name(name) => Some(crate::ast::variable_key_segment(name)),
+                    _ => None,
+                },
+                Expr::Grouped(inner)
+                | Expr::StripNil(inner)
+                | Expr::StripFalsy(inner)
+                | Expr::TypeFilter(inner, _)
+                | Expr::CastRemove(inner, _) => current = *inner,
+                _ => return None,
+            }
+        }
+    }
+
     /// Extract the full field chain from a nested FieldAccess expression.
     /// E.g. `FieldAccess(FieldAccess(SymRef(self), "_state"), "x")` → `(self, ["_state", "x"])`
     pub fn extract_field_chain(&self, expr_id: ExprId) -> Option<(SymbolIndex, Vec<String>)> {
@@ -3277,13 +3336,8 @@ impl Ir {
                 }
                 Expr::BracketIndex { table, key, literal_key: None, .. } => {
                     // Variable bracket key: extract the variable name for chain matching
-                    if let Expr::SymbolRef(key_sym, _) = self.expr(*key)
-                        && let SymbolIdentifier::Name(name) = &self.sym(*key_sym).id {
-                        fields.push(name.clone());
-                        current = *table;
-                    } else {
-                        return None;
-                    }
+                    fields.push(self.bracket_key_segment(*key)?);
+                    current = *table;
                 }
                 Expr::SymbolRef(sym_idx, _) => {
                     fields.reverse();
@@ -5072,6 +5126,8 @@ pub struct Analysis<'a> {
     /// element types that never resolved then take what they can
     /// (`Ir::unknown_element_tables`, a table's named fields).
     elements_settled: bool,
+    /// The expressions whose types `clear_expr_cache` dropped.
+    dropped_reads: HashSet<ExprId>,
     /// The calls that waited on a variadic generic's argument with no type yet
     /// (`Mixin(f, M)` before `M` resolves): the fixpoint and the deferred field
     /// writes go first, then they resolve again with `variadic_settled`, giving
@@ -5410,6 +5466,7 @@ impl<'a> Analysis<'a> {
                 source_hash: crate::types::text_hash(tree.source()),
                 expression_args: HashMap::default(),
                 synthesized_overload_funcs: HashSet::default(),
+                public_functions: HashSet::default(),
                 tc_expected_class: HashMap::default(),
                 tc_arg_constructors: crate::collections::HashSet::default(),
                 tc_intersection_constructors: crate::collections::HashSet::default(),
@@ -5420,6 +5477,10 @@ impl<'a> Analysis<'a> {
                 deferred_element_writes: Vec::new(),
                 unknown_element_tables: HashSet::default(),
                 reads_beyond_inferred_params: HashMap::default(),
+                body_typed_params: HashSet::default(),
+                unplaced_field_writes: HashSet::default(),
+                own_global_reads: HashMap::default(),
+                global_env_reads: HashSet::default(),
                 scanned_field_maps: HashSet::default(),
                 overlay: HashMap::default(),
                 symbol_overlay: HashMap::default(),
@@ -5468,6 +5529,7 @@ impl<'a> Analysis<'a> {
             table_arg_calls: HashMap::default(),
             call_element_write_memo: HashMap::default(),
             elements_settled: false,
+            dropped_reads: HashSet::default(),
             variadic_waiting_calls: HashSet::default(),
             variadic_settled: false,
             deferred_class_eq_narrowings: Vec::new(),
@@ -5893,6 +5955,18 @@ pub fn is_table_subtype_impl(
                 && fields_structurally_match_impl(ir, resolved_expr_cache, *a, *b) {
                     return true;
                 }
+            // An array or dictionary (`Item[]`, a list filled by appends) is a class with
+            // an index signature (`@field [number] Item`) its keys and values fit, when
+            // the class requires no named field besides.
+            if at.class_name.is_none() && at.fields.is_empty() && bt.class_name.is_some()
+                && let (Some(ak), Some(av), Some(bk), Some(bv)) =
+                    (&at.key_type, &at.value_type, &bt.key_type, &bt.value_type)
+                && (ak.is_assignable_to(bk) || is_table_subtype_impl(ir, resolved_expr_cache, ak, bk))
+                && (av.is_assignable_to(bv) || is_table_subtype_impl(ir, resolved_expr_cache, av, bv))
+                && fields_structurally_match_impl(ir, resolved_expr_cache, *a, *b)
+            {
+                return true;
+            }
             // `table<string_literal_keys, V>` → @class structural match.
             // A dictionary annotated as `table<"r"|"g"|"b"|"a", number>` is
             // structurally assignable to a class whose required fields are all

@@ -34,3 +34,17 @@ local ncnFrame = CreateFrame("Frame")
 ---@type number?
 local ncnMaybeOffset
 ncnFrame:SetPoint("TOPLEFT", 0, ncnMaybeOffset)
+
+-- Assigned unless it is there: each operand of a false `or` is false.
+---@param widths number[]
+local function assignedUnlessThere(widths)
+    ---@type {width: number}?
+    local row
+    for _, width in ipairs(widths) do
+        if not row or (width > 0 and row.width + width > 100) then
+            row = { width = 0 }
+        end
+        row.width = row.width + width
+    end
+end
+assignedUnlessThere({})

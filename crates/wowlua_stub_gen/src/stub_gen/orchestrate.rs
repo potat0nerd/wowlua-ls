@@ -96,7 +96,12 @@ pub fn regenerate_stubs() {
 
     // Every BlizzardInterfaceResources file is read at the commit its branch points to now,
     // which provenance records.
-    let resource_commits = ResourceCommits::resolve().unwrap_or_else(|e| {
+    let ptr_branch = newest_test_branch().unwrap_or_else(|e| {
+        log::error!("{e}");
+        std::process::exit(1);
+    });
+    log::info!("PTR data from branch: {ptr_branch}");
+    let resource_commits = ResourceCommits::resolve(ptr_branch).unwrap_or_else(|e| {
         log::error!("Could not resolve BlizzardInterfaceResources branches: {e}");
         std::process::exit(1);
     });
@@ -187,11 +192,13 @@ pub fn regenerate_stubs() {
     }
 
     // Step 2: Clone wow-ui-source branches. The non-retail clones feed the
-    // pipeline's "classic" side (`classic_ui_dirs`), which Forever shares.
+    // pipeline's "classic" side (`classic_ui_dirs`), which Forever and the PTR share.
     log::info!("Cloning wow-ui-source branches...");
     let mut classic_ui_branches: Vec<(&'static str, PathBuf)> = Vec::new();
     let mut classic_branch_flavors = Vec::new();
-    for &branch in NON_RETAIL_UI_BRANCHES {
+    // Last, so what another client also has reads as it has it.
+    let ptr_ahead = (ptr_branch != "live").then_some(ptr_branch);
+    for branch in NON_RETAIL_UI_BRANCHES.iter().copied().chain(ptr_ahead) {
         let dest = clones_dir.join(format!("wow-ui-source-{branch}"));
         if ensure_shallow_clone(WOW_UI_SOURCE_REPO, branch, &dest, refresh_clones) {
             log::info!("  Cloned {branch}");
@@ -199,6 +206,7 @@ pub fn regenerate_stubs() {
                 "classic_era" => crate::flavor::FLAVOR_CLASSIC_ERA,
                 "classic" => crate::flavor::FLAVOR_CLASSIC,
                 "forever" => crate::flavor::FLAVOR_FOREVER,
+                ptr if ptr == ptr_branch => crate::flavor::FLAVOR_PTR,
                 other => {
                     log::warn!("Unrecognized NON_RETAIL_UI_BRANCHES entry '{other}' — frame flavor mask will be 0");
                     0
@@ -218,7 +226,7 @@ pub fn regenerate_stubs() {
     } else {
         log::warn!("could not clone live branch");
     }
-    phase!("clone wow-ui-source (4 branches)");
+    phase!("clone wow-ui-source (all branches)");
 
     // Capture wow-ui-source branch commits for provenance tracking.
     let mut ui_source_commits: Vec<(String, String)> = Vec::new();
@@ -236,11 +244,13 @@ pub fn regenerate_stubs() {
     let mut branch_flavors: Vec<u8> = classic_branch_flavors;
     if has_retail_ui {
         all_ui_dirs.push(retail_ui_dir.clone());
-        branch_flavors.push(crate::flavor::FLAVOR_RETAIL);
+        // With no test build ahead of live, the PTR has what live does.
+        let ptr = if ptr_ahead.is_none() { crate::flavor::FLAVOR_PTR } else { 0 };
+        branch_flavors.push(crate::flavor::FLAVOR_RETAIL | ptr);
     }
 
     // Step 2b: Parse Blizzard APIDocumentationGenerated directly from wow-ui-source
-    let blizzard_docs = if has_retail_ui {
+    let mut blizzard_docs = if has_retail_ui {
         log::info!("Parsing Blizzard APIDocumentationGenerated (retail)...");
         parse_blizzard_api_docs(&retail_ui_dir)
     } else {
@@ -250,7 +260,18 @@ pub fn regenerate_stubs() {
     if blizzard_docs.functions.len() < 500 {
         source_errors.push(format!("Blizzard API functions: {} (expected ≥500)", blizzard_docs.functions.len()));
     }
-    phase!("parse_blizzard_api_docs (retail)");
+    let ptr_docs = classic_ui_branches.iter()
+        .find(|(branch, _)| Some(*branch) == ptr_ahead)
+        .map(|(_, dir)| parse_blizzard_api_docs(dir));
+    let ptr_fallbacks = classic_ui_branches.iter()
+        .find(|(branch, _)| Some(*branch) == ptr_ahead)
+        .map(|(_, dir)| deprecation_fallbacks(dir))
+        .unwrap_or_default();
+    log::info!("  PTR deprecation fallbacks: {}", ptr_fallbacks.len());
+    if let Some(docs) = &ptr_docs && docs.functions.len() < 500 {
+        source_errors.push(format!("Blizzard API functions (PTR): {} (expected ≥500)", docs.functions.len()));
+    }
+    phase!("parse_blizzard_api_docs (retail, PTR)");
 
     // Step 2b1: Retail's tooltip data accessors, GameTooltip methods FrameXML defines in
     // Lua. Retail's WidgetAPI.lua lists only C methods, so the classic-only diff below
@@ -265,7 +286,7 @@ pub fn regenerate_stubs() {
         source_errors.push(format!("Tooltip data accessors: {} (expected ≥50)", tooltip_accessors.len()));
     }
 
-    // Step 2c: Fetch BlizzardInterfaceResources lists (all 4 branches), compute classic API
+    // Step 2c: Fetch BlizzardInterfaceResources lists (every branch), compute classic API
     // diff, derive retail global name universe, and compute flavor bitmasks from branch presence.
     log::info!("Fetching BlizzardInterfaceResources and computing branch diffs...");
     let mut branch_data = fetch_branch_resources(
@@ -274,11 +295,28 @@ pub fn regenerate_stubs() {
         &documented_widget_methods(&blizzard_docs),
         &tooltip_accessor_keys(&tooltip_accessors),
         &resource_commits,
+        &PtrBranch {
+            branch: ptr_branch,
+            documented: documented_functions(ptr_docs.as_ref().unwrap_or(&blizzard_docs)),
+            fallbacks: ptr_fallbacks,
+        },
     );
     for resource in &branch_data.empty_resources {
         source_errors.push(format!("BlizzardInterfaceResources {resource}: empty (fetch failed)"));
     }
     let mut classic_diff = branch_data.classic_diff;
+    // From here on the docs describe the PTR's additions too, which get their stubs from
+    // them rather than from the wiki.
+    if let Some(ptr_docs) = ptr_docs {
+        let retail_documented = documented_functions(&blizzard_docs);
+        add_newly_documented(&mut blizzard_docs, ptr_docs);
+        let documented = documented_functions(&blizzard_docs);
+        classic_diff.missing.retain(|name| retail_documented.contains(name) || !documented.contains(name));
+        let methods: HashSet<(&str, &str)> = documented_widget_methods(&blizzard_docs).into_iter()
+            .flat_map(|(class, methods)| methods.into_iter().map(move |method| (class, method)))
+            .collect();
+        classic_diff.missing_widget_methods.retain(|(class, method)| !methods.contains(&(class.as_str(), method.as_str())));
+    }
     let class_re = regex_lite::Regex::new(r"---@class\s+(\w+)").unwrap();
     classic_diff.override_classes = get_existing_names_with(&overrides_dir, &class_re, &[]);
     phase!("fetch_branch_resources (HTTP)");
@@ -483,12 +521,12 @@ pub fn regenerate_stubs() {
     // LE_* constant values for the classic stubs, from LuaEnum.lua. classic_era covers
     // Classic-only constants and its values win where branches overlap (e.g.
     // LE_EXPANSION_CLASSIC); live adds retail-only ones such as LE_EXPANSION_SHADOWLANDS,
-    // and forever its own additions. The live file also feeds the Enum.* and Constants
+    // and forever and the PTR their own additions. The live file also feeds the Enum.* and Constants
     // stubs below.
-    log::info!("Fetching LuaEnum.lua (classic_era + live + forever)...");
+    log::info!("Fetching LuaEnum.lua (classic_era + live + forever + PTR)...");
     let mut le_values: HashMap<String, i64> = HashMap::default();
     let mut live_lua_enum = String::new();
-    for branch in ["classic_era", "live", "forever"] {
+    for branch in ["classic_era", "live", "forever"].into_iter().chain(ptr_ahead) {
         match resource_commits.fetch(branch, "LuaEnum.lua") {
             Ok(text) => {
                 for (name, val) in parse_lua_enum_le_values(&text) {
@@ -566,6 +604,10 @@ pub fn regenerate_stubs() {
     apply_lua_number_args_to_dir(&clone_dir.join("Annotations/Core/Lua"));
     // String enums the client compares without regard to case.
     if let Err(e) = apply_case_insensitive_aliases_to_dir(&clone_dir.join("Annotations/Core")) {
+        source_errors.push(e);
+    }
+    // Text the client takes a number for.
+    if let Err(e) = apply_number_text_params_to_dir(&clone_dir.join("Annotations/Core")) {
         source_errors.push(e);
     }
 

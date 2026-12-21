@@ -5,6 +5,7 @@
 -- `:Register` is the API for *adding new* media types and the query methods must
 -- look those custom types back up, so a closed enum is wrong there; custom types
 -- also store arbitrary `data` (only the built-ins use a path string / FileID).
+-- The callback methods are the ones `CallbackHandler:New(lib)` adds.
 -- Same-stem override → replaces the vendor file 1:1 (no extra class overlay).
 ---[Documentation](https://www.wowace.com/projects/libsharedmedia-3-0/pages/api-documentation)
 ---@class LibSharedMedia-3.0
@@ -58,7 +59,7 @@ function LibSharedMedia:IsValid(mediatype, key) end
 function LibSharedMedia:HashTable(mediatype) end
 
 ---@param mediatype string
----@return string[]
+---@return string[]? names nil for a type nothing is registered for
 ---[Documentation](https://www.wowace.com/projects/libsharedmedia-3-0/pages/api-documentation/)
 function LibSharedMedia:List(mediatype) end
 
@@ -81,3 +82,18 @@ function LibSharedMedia:GetDefault(mediatype) end
 ---@param handle string
 ---[Documentation](https://www.wowace.com/projects/libsharedmedia-3-0/pages/api-documentation/)
 function LibSharedMedia:SetDefault(type, handle) end
+
+---Call `method` when media is registered (`"LibSharedMedia_Registered"`, with the
+---media type and key) or a default is overridden (`"LibSharedMedia_SetGlobal"`).
+---@param target table|string what the callback is registered for: one per event
+---@param eventname "LibSharedMedia_Registered"|"LibSharedMedia_SetGlobal"
+---@param method? string|function a function, or the name of a method of `target`; default `eventname`
+---@param arg? any passed before the event's own arguments
+function LibSharedMedia.RegisterCallback(target, eventname, method, arg) end
+
+---@param target table|string
+---@param eventname "LibSharedMedia_Registered"|"LibSharedMedia_SetGlobal"
+function LibSharedMedia.UnregisterCallback(target, eventname) end
+
+---@param ... table|string
+function LibSharedMedia.UnregisterAllCallbacks(...) end

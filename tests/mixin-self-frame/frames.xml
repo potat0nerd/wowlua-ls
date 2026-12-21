@@ -27,4 +27,7 @@
             </OnLoad>
         </Scripts>
     </Frame>
+
+    <!-- Two mixins on one template, one calling the other's method. -->
+    <Frame name="PooledTemplate" virtual="true" mixin="PoolBaseMixin, PooledRowMixin" />
 </Ui>

@@ -501,6 +501,75 @@ fn test_extract_xml_mixins_single() {
 }
 
 #[test]
+fn test_extract_xml_mixin_elements_and_intrinsics() {
+    // `<Mixin key="…"/>` elements count like the attribute, except those only the
+    // game's own code sees; an intrinsic is an element type, not a frame global.
+    let xml = r#"
+        <Ui>
+            <Frame name="PreviewFrame">
+                <Mixins>
+                    <Mixin key="PreviewFrameMixin"/>
+                    <Mixin key="PreviewPrivateMixin" source="secure"/>
+                </Mixins>
+                <Frames>
+                    <Button>
+                        <Mixins><Mixin key="PreviewButtonMixin"/></Mixins>
+                    </Button>
+                </Frames>
+            </Frame>
+            <Frame name="PreviewIntrinsic" intrinsic="true"/>
+        </Ui>
+    "#;
+    let (frames, resolved, _, _) = run_xml_scan(xml);
+    assert_eq!(frames.keys().collect::<Vec<_>>(), ["PreviewFrame"]);
+    assert_eq!(resolved.get("PreviewFrame"), Some(&vec!["PreviewFrameMixin".to_string()]));
+}
+
+#[test]
+fn test_scan_framexml_utility_tables_keeps_mixins_that_only_combine() {
+    // A mixin with no method of its own gets a class declaring the ones it combines;
+    // one built with an inline table has members the class wouldn't know.
+    let tmp = std::env::temp_dir().join("wowlua-ls-test-util-combined");
+    let _ = std::fs::remove_dir_all(&tmp);
+    let iface = tmp.join("Interface/AddOns/Blizzard_Shared");
+    std::fs::create_dir_all(&iface).unwrap();
+    std::fs::write(iface.join("Combined.lua"), "\
+WidgetSharedMixin = {}
+function WidgetSharedMixin:SetLabel(text)
+end
+WidgetInboundMixin = CreateFromMixins(WidgetSharedMixin);
+WidgetInlineMixin = CreateFromMixins(WidgetSharedMixin, { OnShow = nop });
+").unwrap();
+    let tables = scan_framexml_utility_tables(&[tmp.as_path()]);
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert_eq!(tables["WidgetInboundMixin"].parents, ["WidgetSharedMixin"]);
+    assert!(!tables.contains_key("WidgetInlineMixin"));
+    let (lua, _) = generate_framexml_utility_stubs(&tables, &HashSet::default());
+    assert!(lua.contains("---@class WidgetInboundMixin : WidgetSharedMixin\nWidgetInboundMixin = {}\n"));
+}
+
+#[test]
+fn test_argument_with_default_is_optional() {
+    let block = "\
+Arguments =
+{
+	{ Name = \"formatter\", Type = \"NumericFormatter\", Nilable = false },
+	{ Name = \"modifier\", Type = \"DurationTimeModifier\", Nilable = false, Default = \"RealTime\" },
+},
+Fields =
+{
+	{ Name = \"scale\", Type = \"number\", Nilable = false, Default = 1 },
+},
+";
+    let regs = BlizzardDocRegexes::new();
+    let nilable = |array: &str| -> Vec<bool> {
+        extract_params(block, array, &regs.param, &regs.inner_type, &regs.mixin).iter().map(|p| p.nilable).collect()
+    };
+    assert_eq!(nilable("Arguments"), [false, true]);
+    assert_eq!(nilable("Fields"), [false]);
+}
+
+#[test]
 fn test_extract_xml_frames_keep_widget_subtype() {
     // Named frames use the workspace XML scanner's element map: a subtype keeps its
     // own class (a DressUpModel has TryOn; a ModelScene isn't a Model at all).
@@ -1936,14 +2005,14 @@ fn test_merge_tooltip_accessor_signatures() {
     let pvp_talent = tooltip_getter("GetPvpTalent", &[("talentID", "number", false), ("isInspect", "bool", true), ("groupIndex", "luaIndex", true), ("talentIndex", "number", true)]);
     let bag_item = tooltip_getter("GetBagItem", &[("bagIndex", "BagIndex", false), ("slotIndex", "luaIndex", false)]);
     let trait_entry = tooltip_getter("GetTraitEntry", &[("entryID", "number", false), ("rank", "number", true)]);
-    let accessors: Vec<(String, &BlizzardFunction)> = [
+    let accessors: Vec<(String, BlizzardFunction)> = [
         ("SetInboxItem", &inbox),
         ("SetHyperlink", &hyperlink),
         ("SetInventoryItem", &inventory),
         ("SetPvpTalent", &pvp_talent),
         ("SetBagItem", &bag_item),
         ("SetTraitEntry", &trait_entry),
-    ].into_iter().map(|(method, getter)| (method.to_string(), getter)).collect();
+    ].into_iter().map(|(method, getter)| (method.to_string(), getter.clone())).collect();
     let known_enums: HashSet<String> = ["BagIndex".to_string()].into_iter().collect();
     let text = "\
 ---@class GameTooltip : Frame
@@ -2029,7 +2098,7 @@ fn test_apply_tooltip_accessor_signatures() {
     std::fs::write(dir.join("Frame.lua"), "---@class Frame\nFrame = {}\n").unwrap();
     let known_enums = HashSet::default();
     let inbox = tooltip_getter("GetInboxItem", &[("messageIndex", "luaIndex", false), ("attachmentIndex", "luaIndex", true)]);
-    let accessors = vec![("SetInboxItem".to_string(), &inbox)];
+    let accessors = vec![("SetInboxItem".to_string(), inbox)];
 
     let err = apply_tooltip_accessor_signatures(&dir, &accessors, &known_enums).unwrap_err();
     assert!(err.contains("declares GameTooltip"), "{err}");
@@ -2044,7 +2113,7 @@ fn test_apply_tooltip_accessor_signatures() {
 
 #[test]
 fn test_compute_flavor_map_from_branch_sets() {
-    use crate::flavor::{FLAVOR_RETAIL, FLAVOR_CLASSIC, FLAVOR_CLASSIC_ERA, FLAVOR_FOREVER};
+    use crate::flavor::{FLAVOR_RETAIL, FLAVOR_CLASSIC, FLAVOR_CLASSIC_ERA, FLAVOR_FOREVER, FLAVOR_PTR};
 
     let set = |names: &[&str]| -> HashSet<String> { names.iter().map(|s| s.to_string()).collect() };
     let retail = set(&["GetItemInfo", "C_Map.GetBestMapForUnit", "RetailOnly", "SharedRetailClassicEra", "OnRetailClient", "tContains", "CNotOnClassicEra"]);
@@ -2058,35 +2127,73 @@ fn test_compute_flavor_map_from_branch_sets() {
     let classic_era_fxml = set(&["tContains", "Clamp", "ClassicEraFrameXMLOnly"]);
     let forever_fxml = set(&[]);
 
+    // The PTR has the next patch: everything retail lists but what it removes.
+    let mut ptr = retail.clone();
+    ptr.remove("SharedRetailClassicEra");
+    ptr.insert("NextPatchOnly".to_string());
+
     let map = compute_flavor_map(&[
         (FLAVOR_RETAIL, &retail, &retail_fxml),
         (FLAVOR_CLASSIC, &classic, &classic_fxml),
         (FLAVOR_CLASSIC_ERA, &classic_era, &classic_era_fxml),
         (FLAVOR_FOREVER, &forever, &forever_fxml),
+        (FLAVOR_PTR, &ptr, &retail_fxml),
     ]);
 
     // A C function some clients define in FrameXML is available on all of them.
     assert!(!map.contains_key("tContains"));
     assert!(!map.contains_key("Clamp"));
     // ...and on only those: Classic's FrameXML adds Classic, Classic Era lists neither.
-    assert_eq!(map["CNotOnClassicEra"], FLAVOR_RETAIL | FLAVOR_CLASSIC | FLAVOR_FOREVER);
+    assert_eq!(map["CNotOnClassicEra"], FLAVOR_RETAIL | FLAVOR_CLASSIC | FLAVOR_FOREVER | FLAVOR_PTR);
     // A name no client implements in C gets no mask, wherever FrameXML defines it.
     assert!(!map.contains_key("RetailFrameXMLOnly"));
     assert!(!map.contains_key("ClassicEraFrameXMLOnly"));
-    // GetItemInfo is in all four → FLAVOR_ALL → not stored
+    // GetItemInfo is in every one → FLAVOR_ALL → not stored
     assert!(!map.contains_key("GetItemInfo"));
-    assert_eq!(map["OnRetailClient"], FLAVOR_RETAIL | FLAVOR_FOREVER);
+    assert_eq!(map["OnRetailClient"], FLAVOR_RETAIL | FLAVOR_FOREVER | FLAVOR_PTR);
     assert_eq!(map["ForeverOnly"], FLAVOR_FOREVER);
-    // RetailOnly → only retail
-    assert_eq!(map["RetailOnly"], FLAVOR_RETAIL);
+    // RetailOnly → retail and the PTR ahead of it
+    assert_eq!(map["RetailOnly"], FLAVOR_RETAIL | FLAVOR_PTR);
+    assert_eq!(map["NextPatchOnly"], FLAVOR_PTR);
     // ClassicOnly → only classic
     assert_eq!(map["ClassicOnly"], FLAVOR_CLASSIC);
     // ClassicEraOnly → only classic_era
     assert_eq!(map["ClassicEraOnly"], FLAVOR_CLASSIC_ERA);
-    // C_Map.GetBestMapForUnit → retail only
-    assert_eq!(map["C_Map.GetBestMapForUnit"], FLAVOR_RETAIL);
-    // SharedRetailClassicEra → two-flavor mask (retail + classic_era)
+    assert_eq!(map["C_Map.GetBestMapForUnit"], FLAVOR_RETAIL | FLAVOR_PTR);
+    // SharedRetailClassicEra → two-flavor mask (retail + classic_era), gone from the PTR
     assert_eq!(map["SharedRetailClassicEra"], FLAVOR_RETAIL | FLAVOR_CLASSIC_ERA);
+}
+
+#[test]
+fn test_ptr_branch_is_the_one_furthest_ahead_of_live() {
+    assert_eq!(parse_patch_version("12.2.0.71371\n"), Some([12, 2, 0]));
+    assert_eq!(parse_patch_version("404: Not Found"), None);
+    // A branch holding the patch retail has, whatever its build, is not ahead.
+    assert_eq!(furthest_ahead([12, 1, 7], &[("ptr", [12, 1, 7]), ("ptr2", [12, 2, 0])]), "ptr2");
+    assert_eq!(furthest_ahead([12, 1, 7], &[("ptr", [12, 10, 0]), ("ptr2", [12, 2, 0])]), "ptr");
+    // Between test cycles there is none.
+    assert_eq!(furthest_ahead([12, 2, 0], &[("ptr", [12, 1, 7]), ("ptr2", [12, 2, 0])]), "live");
+}
+
+#[test]
+fn test_newly_documented_apis_join_retails() {
+    let parse = |content: &str| {
+        let mut docs = BlizzardApiDocs::default();
+        parse_blizzard_api_doc_file(content, &mut docs, &BlizzardDocRegexes::new());
+        docs
+    };
+    let source = |functions: &str| format!("local Doc =\n{{\n\tName = \"Doc\",\n\tType = \"System\",\n\tNamespace = \"C_Doc\",\n\n\tFunctions =\n\t{{\n{functions}\t}},\n}};\n");
+    let function = |name: &str, arg: &str| format!("\t\t{{\n\t\t\tName = \"{name}\",\n\t\t\tType = \"Function\",\n\n\t\t\tArguments =\n\t\t\t{{\n\t\t\t\t{{ Name = \"{arg}\", Type = \"number\", Nilable = false }},\n\t\t\t}},\n\t\t}},\n");
+    let mut docs = parse(&source(&function("Shared", "retailArg")));
+    add_newly_documented(&mut docs, parse(&source(&(function("Shared", "ptrArg") + &function("Added", "id")))));
+
+    let signatures: Vec<(String, String)> = docs.functions.iter()
+        .map(|f| (f.qualified_name(), f.arguments[0].name.clone()))
+        .collect();
+    assert_eq!(signatures, [
+        ("C_Doc.Shared".to_string(), "retailArg".to_string()),
+        ("C_Doc.Added".to_string(), "id".to_string()),
+    ]);
 }
 
 #[test]
@@ -4574,3 +4681,110 @@ fn a_case_insensitive_alias_no_stub_declares_fails_the_run() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+
+#[test]
+fn test_stub_path_keys_use_forward_slashes() {
+    let root = Path::new("root");
+    let file = root.join("clone").join("Annotations").join("FrameXML").join("File.lua");
+    assert_eq!(
+        make_relative_path(&file, &root.join("clone"), &root.join("overrides"), &root.join("gen")).as_deref(),
+        Some("vendor/Annotations/FrameXML/File.lua"),
+    );
+}
+
+#[test]
+fn test_deprecation_fallback_names() {
+    let source = "if not GetCVarBool(\"loadDeprecationFallbacks\") then\n\treturn;\nend\n\n\
+        OldGlobal = C_Doc.New;\nC_Doc.Old = C_Doc.New;\nC_Doc.Wrapped = function(text)\n\tC_Doc.New(text);\nend\n\
+        function OldWrapper(a)\n\tif a == 1 then return C_Doc.New(a); end\nend\n";
+    assert_eq!(parse_fallback_names(source), ["OldGlobal", "C_Doc.Old", "C_Doc.Wrapped", "OldWrapper"]);
+}
+
+#[test]
+fn may_return_nothing_makes_a_functions_returns_nilable() {
+    let mut docs = BlizzardApiDocs::default();
+    parse_blizzard_api_doc_file(r#"
+local ThingDoc =
+{
+	Name = "Thing",
+	Type = "System",
+	Namespace = "C_Thing",
+
+	Functions =
+	{
+		{
+			Name = "GetInfo",
+			Type = "Function",
+			MayReturnNothing = true,
+
+			Returns =
+			{
+				{ Name = "info", Type = "ThingInfo", Nilable = false },
+				{ Name = "icon", Type = "fileID", Nilable = true },
+			},
+		},
+		{
+			Name = "GetCount",
+			Type = "Function",
+
+			Returns =
+			{
+				{ Name = "count", Type = "number", Nilable = false },
+			},
+		},
+	},
+};
+"#, &mut docs, &BlizzardDocRegexes::new());
+    let index = build_secret_index(&docs, &[], &HashSet::default());
+    let stub = "---@return ThingInfo info\n---@return number? icon\nfunction C_Thing.GetInfo() end\n\n---@return number count\nfunction C_Thing.GetCount() end\n";
+    assert_eq!(
+        apply_secret_annotations(stub, &index).expect("stub should change"),
+        "---@return ThingInfo? info\n---@return number? icon\nfunction C_Thing.GetInfo() end\n\n---@return number count\nfunction C_Thing.GetCount() end\n",
+    );
+    // It says nothing about secrecy, which is what the regen alarms on.
+    assert!(index.is_empty());
+}
+
+#[test]
+fn unit_functions_always_answer_for_the_player() {
+    let mut docs = BlizzardApiDocs::default();
+    parse_blizzard_api_doc_file(r#"
+local UnitDoc =
+{
+	Name = "Unit",
+	Type = "System",
+
+	Functions =
+	{
+		{
+			Name = "UnitPowerType",
+			Type = "Function",
+			MayReturnNothing = true,
+
+			Returns =
+			{
+				{ Name = "powerType", Type = "number", Nilable = false },
+			},
+		},
+	},
+};
+"#, &mut docs, &BlizzardDocRegexes::new());
+    let index = build_secret_index(&docs, &[], &HashSet::default());
+    let stub = "---@param unit UnitToken\n---@param index? number Default = 0\n---@return number powerType\nfunction UnitPowerType(unit, index) end\n";
+    assert_eq!(
+        apply_secret_annotations(stub, &index).expect("stub should change"),
+        "---@overload fun(unit: \"player\", index?: number): number\n---@param unit UnitToken\n---@param index? number Default = 0\n---@return number? powerType\nfunction UnitPowerType(unit, index) end\n",
+    );
+}
+
+#[test]
+fn text_params_taking_a_number_are_widened() {
+    let stub = "---@param text? string Default = \nfunction FontString:SetText(text) end\n\n---@param textL string\n---@param textR string?\n---@param rL? number\nfunction GameTooltip:AddDoubleLine(textL, textR, rL) end\n\n---@param text string\nfunction FontString:SetName(text) end\n";
+    let mut found = HashSet::default();
+    let out = widen_number_text_params(stub, &mut found).expect("stub should change");
+    assert_eq!(out, "---@param text? string|number Default = \nfunction FontString:SetText(text) end\n\n---@param textL string|number\n---@param textR string|number|nil\n---@param rL? number\nfunction GameTooltip:AddDoubleLine(textL, textR, rL) end\n\n---@param text string\nfunction FontString:SetName(text) end\n");
+    assert_eq!(found.len(), 3);
+    let mut again = HashSet::default();
+    assert!(widen_number_text_params(&out, &mut again).is_none());
+    assert_eq!(again, found);
+}

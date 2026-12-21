@@ -273,3 +273,7 @@ ResetWidget = {}
 function ResetWidget:Reset()
     return 91
 end
+
+---@public
+function UnusedFnRowMixin:ExternalApi() end
+SlashCmdList["WOWLUALSTEST"] = function(msg) print(msg) end

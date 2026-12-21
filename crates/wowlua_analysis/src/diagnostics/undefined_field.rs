@@ -680,6 +680,9 @@ impl DiagnosticPass for UndefinedField {
             // A member the type backward inference gave a param lacks: the argument
             // is more than that type.
             if analysis.ir.reads_beyond_inferred_params.values().any(|reads| reads.contains(start)) { continue; }
+            // A field the file writes on a value it can't place the write on (an
+            // untyped parameter, an element of a list): that may be this value.
+            if analysis.ir.unplaced_field_writes.contains(field) { continue; }
             // Only emit when at least one table declares its whole field set.
             let Some(named_idx) = declaring_table(&analysis.ir, &table_indices) else {
                 // Closed-record fallback: a plain file-local table whose entire

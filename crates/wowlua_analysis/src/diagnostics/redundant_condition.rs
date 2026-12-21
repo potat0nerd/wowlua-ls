@@ -557,6 +557,20 @@ fn has_uncertain_reassignment(
 
     let cond_scope = ir.scope_at_offset(offset);
 
+    // Case 0: code the condition doesn't run through (another function, usually)
+    // assigns a value of unknown type.
+    if let Some(cs) = cond_scope
+        && local_syms.iter().any(|(sym_idx, sym)| sym.versions.iter().enumerate().any(|(i, ver)| {
+            ver.type_source.is_some()
+                && ver.resolved_type.as_ref().is_none_or(is_type_permissive)
+                && !ir.is_scope_eq_or_descendant(cs, ver.created_in_scope)
+                && !ir.is_scope_eq_or_descendant(sym.scope_idx, ver.created_in_scope)
+                && !ir.is_narrowing_only_version(*sym_idx, i)
+        }))
+    {
+        return true;
+    }
+
     // Case 1: condition is inside a loop (or in `while` condition position,
     // where ancestor-walking won't find the loop body — use the stored hint).
     let enclosing_loop = loop_scope_hint.or_else(|| {

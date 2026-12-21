@@ -1,0 +1,19 @@
+---@meta _
+--- Override: Ketho's list lacks the guild's Discord channel (`/discord`).
+
+---@alias SendChatMessageType
+---|"SAY"
+---|"EMOTE"
+---|"YELL"
+---|"PARTY"
+---|"RAID"
+---|"RAID_WARNING"
+---|"INSTANCE_CHAT"
+---|"GUILD"
+---|"GUILD_DISCORD"
+---|"OFFICER"
+---|"WHISPER"
+---|"CHANNEL"
+---|"AFK"
+---|"DND"
+---|"VOICE_TEXT"
