@@ -100,6 +100,7 @@ Hand-written override files in `stubs/overrides/` take precedence over vendor st
 | `ipairs.lua` | Generic iterator with `K!, V!` (non-nil keys/values) |
 | `IsObjectType.lua` | `@type-narrows` for `IsObjectType()` → frame subclass narrowing |
 | `LibDBIcon-1.0.lua` | LibDBIcon stubs with the `db` options table fields optional (no false `missing-fields` on `Register`) |
+| `LibGetFrame-1.0.lua` | LibGetFrame, which the vendor annotations lack, with the callback methods CallbackHandler adds |
 | `LibSharedMedia-3.0.lua` | Full replacement of the vendored LibSharedMedia annotations: `mediatype` is `string` (not a closed enum) so custom media types registered via `:Register` type-check |
 | `LibStub.lua` | Library version management |
 | `loadstring.lua` | `loadstring` return tuple (compiled chunk, or nil + error message) |

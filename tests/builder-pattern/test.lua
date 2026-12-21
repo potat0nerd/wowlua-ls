@@ -186,10 +186,10 @@ local ts = TypedSchema:AddStr("label"):AddNum("count"):Commit()
 local tsInst = ts:Create()
 
 local tsLabel = tsInst.label
---    ^ hover: (local) tsLabel: ?
+--    ^ hover: (local) tsLabel: any
 
 local tsCount = tsInst.count
---    ^ hover: (local) tsCount: ?
+--    ^ hover: (local) tsCount: any
 
 -- ── @return built : UndefinedClass ──────────────────────────────────
 

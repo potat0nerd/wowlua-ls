@@ -182,6 +182,7 @@ pub const DISCARDED_PCALL: DiagnosticDef = DiagnosticDef { code: "discarded-pcal
 pub const INVALID_SORT_COMPARATOR: DiagnosticDef = DiagnosticDef { code: "invalid-sort-comparator", severity: DiagnosticSeverity::WARNING };
 pub const FALSY_TERNARY: DiagnosticDef = DiagnosticDef { code: "falsy-ternary", severity: DiagnosticSeverity::WARNING };
 pub const MAP_AS_LIST: DiagnosticDef = DiagnosticDef { code: "map-as-list", severity: DiagnosticSeverity::WARNING };
+pub const CALL_ANY: DiagnosticDef = DiagnosticDef { code: "call-any", severity: DiagnosticSeverity::WARNING };
 pub const INDEX_ANY: DiagnosticDef = DiagnosticDef { code: "index-any", severity: DiagnosticSeverity::WARNING };
 pub const UNCHECKED_INDEX: DiagnosticDef = DiagnosticDef { code: "unchecked-index", severity: DiagnosticSeverity::WARNING };
 pub const MODIFIED_IN_LOOP: DiagnosticDef = DiagnosticDef { code: "modified-in-loop", severity: DiagnosticSeverity::WARNING };
@@ -235,7 +236,7 @@ const CATALOG: &[&DiagnosticDef] = &[
     &MISSING_PARAM_ANNOTATION, &MISSING_RETURN_ANNOTATION, &EMPTY_BLOCK,
     &TRAILING_SPACE, &REDUNDANT_RETURN, &NOT_PRECEDENCE, &WRONG_FLAVOR_API,
     &UNKNOWN_PARAM_TYPE, &UNKNOWN_RETURN_TYPE, &UNKNOWN_LOCAL_TYPE, &UNKNOWN_FIELD_TYPE,
-    &REDUNDANT_CLASS_GENERIC, &CANNOT_CALL, &SHADOWED_LOCAL,
+    &REDUNDANT_CLASS_GENERIC, &CANNOT_CALL, &CALL_ANY, &SHADOWED_LOCAL,
     &MIXED_ENUM_VALUES, &INVALID_CLASS_PARENT, &INVALID_OP, &NIL_TABLE_KEY, &SAFETY_LIMIT,
     &REDUNDANT_OR, &REDUNDANT_AND, &REDUNDANT_CONDITION, &NON_BOOLEAN_CONDITION, &UNKNOWN_CALLBACK_EVENT,
     &CLASS_SHADOWS_BUILTIN, &SECRET_COMPARISON, &SECRET_ARITHMETIC, &SECRET_CONDITION,
@@ -628,6 +629,7 @@ pub const DEFAULT_DISABLED_CODES: &[&str] = &[
     UNKNOWN_FIELD_TYPE.code,
     SECRET_ANY.code,
     INDEX_ANY.code,
+    CALL_ANY.code,
     INVALID_OP.code,
     REDUNDANT_OR.code,
     REDUNDANT_AND.code,
@@ -642,7 +644,6 @@ pub const DEFAULT_DISABLED_CODES: &[&str] = &[
     DISCARDED_PCALL.code,
     INVALID_SORT_COMPARATOR.code,
     FALSY_TERNARY.code,
-    MAP_AS_LIST.code,
     UNCHECKED_INDEX.code,
     MODIFIED_IN_LOOP.code,
     NIL_IN_LIST.code,
@@ -830,6 +831,7 @@ pub fn unwrap_to_inner_expr(ir: &crate::analysis::Ir, mut id: ExprId) -> ExprId 
 /// - **locals assigned from uncertain sources**: a local whose defining
 ///   expression is itself uncertain (e.g. `local x = self.lateinit_field`)
 ///   inherits that uncertainty (single-level only).
+/// - **globals other files set**: nil until the file that sets them has run.
 /// - **flavor-restricted globals**: external globals only available in some
 ///   flavors may not exist at runtime when the project targets multiple flavors.
 pub fn is_expr_truthiness_uncertain(analysis: &AnalysisResult, expr_id: ExprId) -> bool {
@@ -856,6 +858,7 @@ impl TruthinessUncertainty {
         || is_symbol_from_uncertain_source(analysis, expr_id)
         || is_flavor_restricted_global(analysis, expr_id)
         || is_global_set_by_function(analysis, expr_id)
+        || is_global_of_another_file(analysis, expr_id)
         || is_global_env_read(analysis, expr_id)
         || is_overridable_method_call(analysis, expr_id)
         || self.logical_chain_with_uncertain_term(analysis, expr_id)
@@ -1047,6 +1050,15 @@ fn is_global_set_by_function(analysis: &AnalysisResult, expr_id: ExprId) -> bool
         .filter(|ver| ver.type_source.is_some())
         .peekable();
     assigned.peek().is_some() && assigned.all(|ver| ir.scope_at_offset(ver.def_node.start).is_some_and(|scope| scope != ScopeIndex(0)))
+}
+
+/// A read of a global only other files of the workspace define (a saved variable, a
+/// registry, a frame from XML): nil until the file that sets it has run, which the
+/// order files load in decides, and a function it's set in may not have been called.
+fn is_global_of_another_file(analysis: &AnalysisResult, expr_id: ExprId) -> bool {
+    let ir = &analysis.ir;
+    let Expr::SymbolRef(read, _) = *analysis.expr(unwrap_to_inner_expr(ir, expr_id)) else { return false };
+    read.is_external() && !analysis.is_stub_symbol(read)
 }
 
 /// External global with flavor restrictions: may not exist in all targeted

@@ -471,8 +471,20 @@ pub(in crate::stub_gen) fn accumulate_xml_frames_and_mixins(
     direct_mixins: &mut HashMap<String, Vec<String>>,
     inherits_map: &mut HashMap<String, Vec<String>>,
 ) {
+    // The named element whose `<Mixins>` come next: the last frame-like one opened.
+    let mut open_frame: Option<String> = None;
     for cap in regs.opener.captures_iter(content) {
         let frame_type = cap.get(1).unwrap().as_str();
+        if frame_type == "Mixin" {
+            let attrs = cap.get(2).unwrap().as_str();
+            let attr = |re: &regex_lite::Regex| re.captures(attrs).map(|c| c[1].to_string());
+            if let (Some(frame), Some(mixin)) = (&open_frame, attr(&regs.key))
+                && crate::xml_scan::mixin_is_public(attr(&regs.source).as_deref(), attr(&regs.target_partition).as_deref())
+            {
+                push_attr_list(direct_mixins.entry(frame.clone()).or_default(), &mixin);
+            }
+            continue;
+        }
         // Named frames, regions (a `<FontString name="...">` nested in a frame is a real
         // global), animations, and fonts: the element map workspace scanning uses, so
         // `<Attribute name=...>`/`<Actor name=...>` stay out. `is_valid_frame_global_name`
@@ -480,6 +492,7 @@ pub(in crate::stub_gen) fn accumulate_xml_frames_and_mixins(
         if crate::xml_scan::xml_element_to_frame_type(frame_type).is_none() && frame_type != "Font" {
             continue;
         }
+        open_frame = None;
         let attrs = cap.get(2).unwrap().as_str();
 
         let Some(name_cap) = regs.name.captures(attrs) else { continue };
@@ -488,11 +501,14 @@ pub(in crate::stub_gen) fn accumulate_xml_frames_and_mixins(
             continue;
         }
 
-        // A virtual element is a template, not a global — except a font, which is a
+        open_frame = Some(name.to_string());
+
+        // A virtual element is a template, not a global, as an intrinsic is an element
+        // type — except a font, which is a
         // global font object even when declared virtual (`GameFontNormal`). Templates
         // still record their mixins/inherits below for the chain resolution.
         let ty = normalize_frame_type(frame_type);
-        if ty == "Font" || !regs.virtual_attr.is_match(attrs) {
+        if ty == "Font" || !(regs.virtual_attr.is_match(attrs) || regs.intrinsic_attr.is_match(attrs)) {
             frames.entry(name.to_string()).or_insert(ty);
         }
 

@@ -66,8 +66,10 @@ Complete reference of every diagnostic code. For an introduction to how diagnost
 | `secret-argument` | Passing a value that may be [secret](/guide/secrets) to an API that rejects secrets from addon code (retail) |
 | `secret-access` | Indexing (including a method call), calling, or taking the length of a value that may be [secret](/guide/secrets) (retail) |
 | `secret-any` | One of the operations above on an `any` value, or a parameter without a declared type, that no guard has proven readable (retail) **(off by default)** |
+| [`call-any`](/guide/diagnostics#call-any) | Calling a value typed `any` without establishing that it is callable **(off by default)** |
 | `index-any` | Indexing an `any` value, or a parameter without a declared type, without a `type()` check **(off by default)** |
-| `unchecked-index` | Using a list or dictionary element (`list[i].name`, `list[i] + 1`) without checking that it's there. A nil check, or a comparison with the list's length (`if i <= #list then`), passes **(off by default)** |
+| `map-as-list` | Using `ipairs(map)`, `#map`, or a numeric loop counter to read a table whose keys exclude numbers. Use `pairs(map)` to visit its entries. |
+| `unchecked-index` | Using a list or dictionary element (`list[i].name`, `list[i] + 1`) without checking that it's there. A nil check, or a comparison with the list's length (`if i <= #list then`), passes, and so does an element the table's constructor lists **(off by default)** |
 | `redundant-class-generic` | Method redeclares class-level `@generic` |
 | `cannot-call` | Calling a value whose type is not callable |
 | `invalid-op` | Arithmetic, concatenation, or `<`/`>`/`<=`/`>=` applied to incompatible types (e.g. `+` on strings instead of `..`), or `#` on a value that has no length **(off by default)** |
@@ -101,7 +103,7 @@ Complete reference of every diagnostic code. For an introduction to how diagnost
 | `redundant-or` | `or` where left side is always truthy (RHS is dead code) **(off by default)** |
 | `redundant-and` | `and` where left side is always falsy (RHS is dead code) or always truthy (operator is a no-op) **(off by default)** |
 | `redundant-condition` | `if`/`elseif`/`while` condition is [provably constant](#redundant-condition) **(off by default)** |
-| `non-boolean-condition` | `if`/`elseif`/`while`/`repeat…until` condition [isn't a `boolean`](#non-boolean-condition) **(off by default)** |
+| `non-boolean-condition` | `if`/`elseif`/`while`/`repeat…until` condition or boolean conversion operand [isn't a `boolean`](#non-boolean-condition) **(off by default)** |
 | `implicit-nil-return` | Bare `return` in function with optional `@return` **(off by default)** |
 | `unknown-param-type` | Parameter has an unknown or `any` type **(off by default)** |
 | `unknown-return-type` | Returned value has an unknown or `any` type **(off by default)** |
@@ -153,7 +155,7 @@ Flags `if`/`elseif`/`while`/`repeat...until` conditions that are provably always
 - **Self-comparison**: `x < x` or `x > x` (always false; NaN-safe). `<=`/`>=`/`==`/`~=` self-comparisons are excluded because NaN breaks them.
 - **Redundant `type()` guard**: `type(x) == "number"` where `x` is already known to be a `number` (always true) or can never be a `number` (always false).
 
-Loop idioms (`while true`, `repeat...until false`) are not flagged. Conditions referencing variables reassigned inside loops are suppressed to avoid false positives. So are tests of a global that may not exist yet: one only a function assigns, any global read as `_G.Name`, or one some of the project's flavors lack. The result of a function that looks something up (`return cache[id]`) isn't taken to always be there either, unless a `@return` says so.
+Loop idioms (`while true`, `repeat...until false`) are not flagged. Conditions referencing variables reassigned inside loops are suppressed to avoid false positives. So are tests of a global that may not exist yet: one only a function assigns, one another file of the workspace sets (a saved variable, a frame from XML), any global read as `_G.Name`, or one some of the project's flavors lack. The result of a function that looks something up (`return cache[id]`) isn't taken to always be there either, unless a `@return` says so.
 
 ### `non-boolean-condition`
 
@@ -164,7 +166,7 @@ Flags `if`/`elseif`/`while`/`repeat...until` conditions that rely on Lua's truth
 - **`boolean?` is flagged**: `nil` and `false` are different values. Write `x == true` (or `x ~= true` for `not x`).
 - **`any` and unresolved types are flagged**: they aren't known to be a `boolean`. Annotate the value or compare it.
 
-Only conditions are checked: `local name = custom or "default"` and `return x and x.name` aren't reported.
+Both `not not x` and `x and true or false` check `x` in assignments and returns. Use `x == true` or `x == false` to test for a specific boolean. For an explicit presence check, use `x ~= nil`, which accepts `false`. Ordinary fallback expressions are allowed, so `local name = custom or "default"` and `return x and x.name` aren't reported.
 
 ### `unused-function`
 
@@ -183,6 +185,7 @@ Flags function definitions that are never referenced anywhere in the workspace. 
 **What is skipped (not flagged):**
 
 - Functions whose name starts with `_` (convention for intentionally unused)
+- Methods explicitly marked `---@public` and handlers registered on WoW's `SlashCmdList`
 - Functions defined in library files (directories marked with `library` in `.wowluarc.json`)
 - Interface methods: if 2+ distinct tables define a method taking `self` (`function T:Method()` or `function T.Method(self)`) with the same name, those methods are treated as a framework callback pattern (duck-typing dispatch). This also covers a method and its override in a subclass. Static functions such as `function Module.Reset()` are always checked and don't count toward the 2.
 

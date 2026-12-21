@@ -5,7 +5,7 @@ use crate::collections::{HashMap, HashSet};
 use crate::syntax::{SyntaxKind, SyntaxNode};
 use crate::syntax::stack::ensure_sufficient_stack;
 use crate::syntax::tree::SyntaxTree;
-use crate::types::{Expr, ExprId, SymbolIdentifier, SymbolIndex, ValueType};
+use crate::types::{Expr, ExprId, SymbolIdentifier, SymbolIndex, TableInfo, ValueType};
 use super::call_sites::{call_sites, known_functions};
 use super::suspicious_code::code;
 use super::{DiagnosticPass, WowDiagnostic, is_dynamic_bracket_index, unwrap_to_inner_expr};
@@ -148,8 +148,8 @@ fn map_type(analysis: &AnalysisResult, expr: ExprId) -> Option<String> {
     };
     let info = analysis.table(table);
     // A class may have a list part it doesn't declare, as a group header's frames.
-    let is_map = info.class_name.is_none() && info.array_fields.is_empty() && info.metatable.is_none() && info.value_type.is_some()
-        && info.key_type.as_ref().is_some_and(never_number);
+    let is_map = info.class_name.is_none() && info.array_fields.is_empty() && info.metatable.is_none() && (info.key_type.as_ref().is_some_and(never_number)
+            || (info.declared_shape && info.key_type.is_none() && info.value_type.is_none() && !info.fields.is_empty()));
     is_map.then(|| analysis.format_type_depth(&ty, 1))
 }
 
@@ -341,16 +341,75 @@ fn is_listed_element(analysis: &AnalysisResult, list: ExprId, key: ExprId) -> bo
         if (1..=analysis.table(table).array_fields.len()).contains(&number))
 }
 
+/// Whether the constructor every value of `list` comes from lists an element at `key`
+/// (`local step = steps[name]`, with `steps = { UP = { 0, 1 }, … }`, read as `step[2]`).
+fn every_list_has_element(analysis: &AnalysisResult, list: ExprId, key: ExprId) -> bool {
+    let ir = &analysis.ir;
+    let Some(number) = ir.number_literals.get(&unwrap_to_inner_expr(ir, key)).and_then(|n| n.parse::<usize>().ok()) else { return false };
+    every_table(analysis, list, |table| (1..=table.array_fields.len()).contains(&number))
+}
+
+/// Whether `key` is known to be one of the names `table` has entries for
+/// (`if side == "LEFT" or side == "RIGHT" then … offsets[side]`).
+fn is_named_entry(analysis: &AnalysisResult, table: ExprId, key: ExprId) -> bool {
+    let names = match analysis.resolve_expr_type(key) {
+        Some(ValueType::Union(members)) => members,
+        Some(name) => vec![name],
+        None => return false,
+    };
+    every_table(analysis, table, |table| names.iter().all(|name| {
+        matches!(name, ValueType::String(Some(name)) if table.fields.contains_key(name))
+    }))
+}
+
+/// Whether `expr` is one or more tables that `holds` is true of. Nil is
+/// `need-check-nil`'s to report.
+fn every_table(analysis: &AnalysisResult, expr: ExprId, holds: impl Fn(&TableInfo) -> bool) -> bool {
+    let members = match analysis.resolve_expr_type(expr).map(|ty| ty.strip_nil()) {
+        Some(ValueType::Union(members)) => members,
+        Some(ty) => vec![ty],
+        None => return false,
+    };
+    !members.is_empty() && members.iter().all(|ty| matches!(ty, ValueType::Table(Some(idx)) if holds(analysis.table(*idx))))
+}
+
 /// `list[1].name`, `list[1] + 1`, …: an element used as if it's always there.
 fn check_indexes(analysis: &AnalysisResult, tree: &SyntaxTree, diags: &mut Vec<WowDiagnostic>) {
     // The variables loops give existing keys: `for i = 1, #list do`.
+    let mut numeric_loops = HashMap::default();
     let mut loop_keys: Vec<(String, u32, u32)> = Vec::new();
     for node in SyntaxNode::new_root(tree).descendants() {
+        if let Some(count) = ForCountLoop::cast(node)
+            && let Some(body) = count.block()
+        {
+            numeric_loops.insert(start_of(node), start_of(body.syntax()));
+        }
         let name = ForCountLoop::cast(node).and_then(|l| l.name())
             .or_else(|| ForInLoop::cast(node)?.name_list()?.names().into_iter().next());
         if let Some(name) = name {
             let range = node.text_range();
             loop_keys.push((name, u32::from(range.start()), u32::from(range.end())));
+        }
+    }
+    // A numeric loop can use a separate count. Match the actual loop
+    // declaration so that a shadowing local or a pairs key does not count.
+    if !numeric_loops.is_empty() {
+        let mut warned = HashSet::default();
+        for &(read, base, start, end) in &analysis.ir.bracket_table_sites {
+            let Expr::BracketIndex { key, .. } = *analysis.expr(read) else { continue };
+            let Expr::SymbolRef(sym, _) = *analysis.expr(unwrap_to_inner_expr(&analysis.ir, key)) else { continue };
+            let Some(header) = analysis.sym(sym).versions.first().map(|v| v.def_node.start) else { continue };
+            let Some(&body) = numeric_loops.get(&header) else { continue };
+            let Some(ty) = map_type(analysis, base) else { continue };
+            // #map in the loop header already has a more direct warning.
+            if let Some(chain) = analysis.ir.extract_field_chain(base) {
+                if !warned.insert((sym, chain.clone())) || analysis.ir.unary_op_sites.iter().any(|&(id, at, _)| {
+                    (header..body).contains(&at) && matches!(*analysis.expr(id),
+                        Expr::UnaryOp { op: Operator::ArrayLength, operand }
+                        if analysis.ir.extract_field_chain(operand).as_ref() == Some(&chain))
+                }) { continue; }
+            }
+            super::MAP_AS_LIST.emit(diags, format!("`{ty}` has no numeric keys. Use 'pairs' to iterate over it"), start as usize, end as usize);
         }
     }
     let settled = settled_elements(tree);
@@ -386,6 +445,8 @@ fn check_indexes(analysis: &AnalysisResult, tree: &SyntaxTree, diags: &mut Vec<W
             || is_previous_of_loop_key(key, range.0)
             || is_wrapped_index(analysis, list, key)
             || is_listed_element(analysis, list, key)
+            || every_list_has_element(analysis, list, key)
+            || is_named_entry(analysis, list, key)
         {
             return;
         }

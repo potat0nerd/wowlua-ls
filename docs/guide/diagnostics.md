@@ -899,7 +899,7 @@ end
 describe("Thrall", true)
 ```
 
-A `boolean?` is flagged too, as `nil` and `false` are different values: write `x == true`. Values used outside a condition, like `name or "unnamed"`, aren't reported. See the [reference](/reference/diagnostics#non-boolean-condition) for the details.
+A `boolean?` is flagged too, as `nil` and `false` are different values: write `x == true`. Boolean conversions such as `not not x` and `x and true or false` are checked in assignments and returns too. Ordinary fallbacks like `name or "unnamed"`, aren't reported. See the [reference](/reference/diagnostics#non-boolean-condition) for the details.
 
 Enable in `.wowluarc.json`: `"diagnostics": { "enable": ["non-boolean-condition"] }`
 
@@ -965,6 +965,23 @@ API call not available in all declared project flavors. See [Flavor Filtering](/
 ### `secret-arithmetic` / `secret-comparison` / `secret-condition` / `secret-table-key` / `secret-argument` / `secret-access` <Badge type="warning" text="Warning" />
 
 Retail 12.x only. Flags operations that error when a value is secret: arithmetic, comparisons (including numeric `for` bounds), testing a secret boolean, using it as a table key, passing it to an API that rejects secrets from addon code (most of the API, `math.*` included), and indexing it (`name:upper()` included), calling it, or taking its length. Guard with `canaccessvalue` or `issecretvalue`. See [Secret Values](/guide/secrets).
+
+### `call-any` <Badge type="warning" text="Warning" /> <Badge type="info" text="Off by default" />
+
+Warns when the function or method being called has type `any`. A nil check still allows numbers, strings and other values that cannot be called. Declare a function type or check the value before calling it.
+
+```lua
+---@param object table
+local function register(object)
+    object:RegisterEvent("PLAYER_LOGIN") -- call-any
+
+    if type(object.RegisterEvent) == "function" then
+        object:RegisterEvent("PLAYER_LOGIN") -- OK
+    end
+end
+```
+
+Enable `call-any` in `diagnostics.enable`. The separate `index-any` diagnostic checks whether the receiver can be indexed.
 
 ### `index-any` <Badge type="warning" text="Warning" /> <Badge type="info" text="Off by default" />
 
@@ -1043,7 +1060,7 @@ These are off by default. They mark every value whose type is unknown (no type a
 |---|---|
 | `unknown-param-type` | A parameter, including `_` and `self`, or a reassignment of one |
 | `unknown-return-type` | A returned value, even in a function with an `@return` annotation, or a file's annotated return value |
-| `unknown-local-type` | A `local`, `for`, or global variable, or a reassignment of one |
+| `unknown-local-type` | A `local`, `for`, or global variable, or a reassignment of one. One declared `---@type T` keeps that type, whatever is assigned to it |
 | `unknown-field-type` | A class field's assigned value, or its `---@field` type |
 
 An explicit `any` annotation (`---@param x any`, `---@return any`, `---@type any` on a declaration, `---@field name any`) is reported as "is annotated `any`".

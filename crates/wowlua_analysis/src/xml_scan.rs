@@ -49,7 +49,7 @@ struct ScanContext {
 /// cause false `undefined-field`. The rest map to their schema base type.
 pub fn xml_element_to_frame_type(element: &str) -> Option<&'static str> {
     match element {
-        "Frame" | "POIFrame" | "AuraContainer" | "TaxiRouteFrame" | "TestFrame" => Some("Frame"),
+        "Frame" | "POIFrame" | "TaxiRouteFrame" | "TestFrame" => Some("Frame"),
         "WorldFrame" => Some("WorldFrame"),
         "Checkout" => Some("Checkout"),
         "OffScreenFrame" => Some("OffScreenFrame"),
@@ -58,7 +58,7 @@ pub fn xml_element_to_frame_type(element: &str) -> Option<&'static str> {
         "QuestPOIFrame" => Some("QuestPOIFrame"),
         "ScenarioPOIFrame" => Some("ScenarioPOIFrame"),
         "UnitPositionFrame" => Some("UnitPositionFrame"),
-        "Button" | "AuraButton" => Some("Button"),
+        "Button" => Some("Button"),
         "CheckButton" => Some("CheckButton"),
         "EditBox" => Some("EditBox"),
         "ScrollFrame" => Some("ScrollFrame"),
@@ -110,6 +110,8 @@ pub fn xml_element_to_frame_type(element: &str) -> Option<&'static str> {
         // no template `@class` is generated. Each has its own stub class carrying the
         // intrinsic-specific methods (e.g. ItemButton:GetItemID).
         "ItemButton" => Some("ItemButton"),
+        "AuraContainer" => Some("AuraContainer"),
+        "AuraButton" => Some("AuraButton"),
         "EventFrame" => Some("EventFrame"),
         "EventButton" => Some("EventButton"),
         "EventEditBox" => Some("EventEditBox"),
@@ -189,6 +191,9 @@ struct FrameContext {
     frame_type: String,
     /// Whether this is a virtual template.
     is_virtual: bool,
+    /// Whether this defines an element type (`intrinsic="true"`): a class, like a
+    /// template, and no frame of its own.
+    is_intrinsic: bool,
     /// Parent classes from `inherits` attribute (comma/space-separated).
     inherits: Vec<String>,
     /// Mixin classes from `mixin` and `secureMixin` attributes.
@@ -439,6 +444,16 @@ fn process_open_tag(
         return;
     }
 
+    if tag_name == "Mixin" {
+        if let Some(mixin) = get_attr(e, b"key")
+            && is_valid_global_name(&mixin)
+            && mixin_is_public(get_attr(e, b"source").as_deref(), get_attr(e, b"targetPartition").as_deref())
+        {
+            handle_mixin_element(mixin, ctx);
+        }
+        return;
+    }
+
     if tag_name == "OnLoad"
         && let Some(method) = get_attr(e, b"method")
         && is_valid_global_name(&method)
@@ -572,6 +587,7 @@ fn handle_frame_element(
         name: resolved_name.clone(),
         frame_type: frame_type.to_string(),
         is_virtual,
+        is_intrinsic,
         inherits,
         mixins,
         fields: Vec::new(),
@@ -591,6 +607,41 @@ fn handle_frame_element(
         frame: Some(frame_ctx),
         onload: false,
     });
+}
+
+/// Whether the mixin a `<Mixin key="…" source="…" targetPartition="…"/>` element
+/// names is visible to addon code. The game copies a `source="secure"` mixin onto
+/// the frame's forbidden object table unless it targets the public one.
+pub fn mixin_is_public(source: Option<&str>, target_partition: Option<&str>) -> bool {
+    source != Some("secure") || target_partition == Some("public")
+}
+
+/// Handle a `<Mixin key="FooMixin"/>` element (in the enclosing frame's `<Mixins>`):
+/// the element form of a `mixin="FooMixin"` attribute.
+fn handle_mixin_element(mixin: String, ctx: &mut ScanContext) {
+    let Some(frame) = nearest_frame(&mut ctx.stack, 0) else {
+        return;
+    };
+    ctx.xml_bound_names.insert(mixin.clone());
+    if frame.mixins.contains(&mixin) {
+        return;
+    }
+    frame.mixins.push(mixin.clone());
+    // The field holding the frame on its parent was typed at the opening tag.
+    let (parent_key, parent_array) = (frame.parent_key.clone(), frame.parent_array.clone());
+    let Some(parent) = nearest_frame(&mut ctx.stack, 1) else {
+        return;
+    };
+    let mixin = AnnotationType::Simple(mixin);
+    for (name, typ, _) in &mut parent.fields {
+        if parent_key.as_ref() == Some(name) {
+            *typ = intersect_with(typ, mixin.clone());
+        } else if parent_array.as_ref() == Some(name)
+            && let AnnotationType::Array(element) = typ
+        {
+            **element = intersect_with(element, mixin.clone());
+        }
+    }
 }
 
 /// Handle a `<KeyValue>` element.
@@ -1016,7 +1067,8 @@ fn nearest_frame(stack: &mut [StackEntry], skip: usize) -> Option<&mut FrameCont
 
 /// Record what an inline `<OnLoad>` script does to its frame (see
 /// [`OnLoadScripts`]): `self.x = ...` adds member `x` to the frame and
-/// `self:GetParent().x = ...` to the frame enclosing it, both typed `any`, and
+/// `self:GetParent().x = ...` to the frame enclosing it, preserving function literals as callable.
+/// Other values are typed `any`. A call
 /// `F(self, ...)` runs global function `F` on it (`Mixin`, whose mixins the frame
 /// takes as parents, aside).
 fn record_onload_script(stack: &mut [StackEntry], text: &str) {
@@ -1031,17 +1083,22 @@ fn record_onload_script(stack: &mut [StackEntry], text: &str) {
     for node in root.descendants() {
         match node.kind() {
             SyntaxKind::VariableList => {
-                for target in node.children().filter(|n| n.kind() == SyntaxKind::DotAccess) {
+                // Match by assignment position, including targets outside the frame.
+                let values = node.parent().and_then(|stmt| stmt.children().find(|n| n.kind() == SyntaxKind::ExpressionList));
+                let mut values = values.iter().flat_map(|list| list.children());
+                for target in node.children() {
+                    let callable = values.next().is_some_and(|rhs| rhs.kind() == SyntaxKind::FunctionDefinition);
+                    if target.kind() != SyntaxKind::DotAccess { continue; }
                     let (Some(base), Some(field)) = (target.children().next(), last_name(&target)) else { continue };
                     if is_self(&base) {
-                        own.push(field);
+                        own.push((field, callable));
                     } else if base.kind() == SyntaxKind::MethodCall
                         && base.children().next().is_some_and(|r| is_self(&r))
                         && last_name(&base).as_deref() == Some("GetParent")
                         && base.children().find(|c| c.kind() == SyntaxKind::ArgumentList)
                             .is_some_and(|args| args.children().next().is_none())
                     {
-                        parent.push(field);
+                        parent.push((field, callable));
                     }
                 }
             }
@@ -1062,9 +1119,10 @@ fn record_onload_script(stack: &mut [StackEntry], text: &str) {
     }
     for (skip, fields) in [(0, own), (1, parent)] {
         let Some(frame) = nearest_frame(stack, skip) else { continue };
-        for field in fields {
+        for (field, callable) in fields {
             if !frame.fields.iter().any(|(n, _, _)| *n == field) {
-                frame.fields.push((field.clone(), AnnotationType::Simple("any".to_string()), Visibility::Public));
+                let ty = if callable { "function" } else { "any" };
+                frame.fields.push((field.clone(), AnnotationType::Simple(ty.to_string()), Visibility::Public));
             }
             if !frame.onload.fields.contains(&field) {
                 frame.onload.fields.push(field);
@@ -1214,7 +1272,7 @@ fn finalize_frame(mut ctx: FrameContext, path: &Path, scan: &mut ScanContext) {
     scan.classes.push(class_decl);
 
     // For non-virtual frames, also create an ExternalGlobal
-    if ctx.is_virtual {
+    if ctx.is_virtual || ctx.is_intrinsic {
         scan.templates.insert(name.clone());
     } else {
         scan.globals.push(ExternalGlobal {
@@ -1532,6 +1590,40 @@ mod tests {
         assert!(names.contains(&"PlayerFrame"));
         assert!(names.contains(&"PlayerFrameText"));
         assert!(names.contains(&"PlayerFrameIcon"));
+    }
+
+    #[test]
+    fn mixin_elements() {
+        // `<Mixin key="…"/>` is the element form of `mixin="…"`. A `source="secure"`
+        // mixin is on the frame's forbidden table unless it targets the public one.
+        let r = scan(r#"
+            <Ui>
+                <AuraContainer name="MyContainerTemplate" virtual="true">
+                    <Mixins>
+                        <Mixin key="MyInboundMixin" source="secure" targetPartition="public"/>
+                        <Mixin key="MyPrivateMixin" source="secure"/>
+                        <Mixin key="MyPlainMixin"/>
+                    </Mixins>
+                    <Frames>
+                        <Button parentKey="Close">
+                            <Mixins><Mixin key="MyCloseMixin"/></Mixins>
+                        </Button>
+                        <Frame parentArray="Rows">
+                            <Mixins><Mixin key="MyRowMixin"/></Mixins>
+                        </Frame>
+                    </Frames>
+                </AuraContainer>
+            </Ui>
+        "#);
+        let class = r.classes.iter().find(|c| c.name == "MyContainerTemplate").unwrap();
+        assert_eq!(class.parents, ["AuraContainer", "MyInboundMixin", "MyPlainMixin"]);
+        let simple = |name: &str| AnnotationType::Simple(name.to_string());
+        let field = |name: &str| class.fields.iter().find(|(n, _, _)| n == name).unwrap().1.clone();
+        assert_eq!(field("Close"), AnnotationType::Intersection(vec![simple("Button"), simple("MyCloseMixin")]));
+        assert_eq!(field("Rows"), AnnotationType::Array(Box::new(
+            AnnotationType::Intersection(vec![simple("Frame"), simple("MyRowMixin")]))));
+        assert!(r.xml_bound_names.contains("MyPlainMixin"));
+        assert!(!r.xml_bound_names.contains("MyPrivateMixin"));
     }
 
     #[test]
@@ -1875,6 +1967,7 @@ mod tests {
                             Scripted_OnLoad(self, 1);
                             Mixin(self, ScriptedMixin);
                             self.label = "x"
+                            other, self.SetText = 1, function(tooltip, text) end
                             local other = {}; other.notSelf = 1
                         </OnLoad>
                         <OnShow>self.shown = true</OnShow>
@@ -1888,7 +1981,8 @@ mod tests {
         let class = |name: &str| r.classes.iter().find(|c| c.name == name).unwrap();
         let scripted = class("ScriptedTemplate");
         // A child's `self:GetParent()` member and the script's own; another handler's aren't.
-        assert_eq!(scripted.onload.fields, ["toggle", "label"]);
+        assert_eq!(scripted.onload.fields, ["toggle", "label", "SetText"]);
+        assert!(scripted.fields.iter().any(|(n, t, _)| n == "SetText" && matches!(t, AnnotationType::Simple(s) if s == "function")));
         assert!(scripted.fields.iter().any(|(n, t, _)| n == "toggle" && matches!(t, AnnotationType::Simple(s) if s == "any")));
         assert!(!scripted.fields.iter().any(|(n, _, _)| n == "shown" || n == "notSelf"));
         // `Mixin` gives the frame its mixins instead.

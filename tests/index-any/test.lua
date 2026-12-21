@@ -293,3 +293,18 @@ local function untestedElement(key)
     --     ^ diag: unchecked-index
 end
 untestedElement("a")
+
+-- A declared local holds its type whatever is assigned to it.
+---@param path string[]
+---@param root any
+local function declaredLocal(path, root)
+    ---@type table
+    local node = {}
+    local untyped
+    for _, key in ipairs(path) do
+        node = node[key]
+        untyped = root
+    end
+    return node.value, untyped.value
+    --                 ^ diag: index-any
+end

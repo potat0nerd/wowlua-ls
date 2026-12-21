@@ -1535,6 +1535,15 @@ fn signature_help() {
 }
 
 #[test]
+fn libgetframe_types() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/libgetframe-types.lua",
+        with_stubs: true,
+        scan_dir: None,
+    });
+}
+
+#[test]
 fn libsharedmedia_types() {
     run_annotation_tests(&TestConfig {
         lua_file: "tests/libsharedmedia-types.lua",
@@ -1688,6 +1697,51 @@ fn redundant_condition() {
 }
 
 #[test]
+fn function_call_in_assignment_target_counts_as_read() {
+    let (tree, result) = analyze_source(r#"
+        local function layer(parent) return parent end
+        local owner, key = {}, "enabled"
+        layer(owner)[key] = true
+    "#);
+    for d in wowlua_ls::diagnostics::run_all(&result, &tree) {
+        assert!(!matches!(d.code, "unused-function" | "unused-local"), "{}", d.message);
+    }
+}
+
+#[test]
+fn implicit_method_receiver_does_not_shadow_outer_self() {
+    let (tree, result) = analyze_source(r#"
+        local M = {}
+        function M:Outer()
+            function M:Inner() return self end
+            return function(self) return self end
+        end
+    "#);
+    let diagnostics = wowlua_ls::diagnostics::run_all(&result, &tree);
+    let count = |code: &str| diagnostics.iter().filter(|d| d.code == code).count();
+    assert_eq!(count("shadowed-local"), 1);
+}
+
+#[test]
+fn call_result_field_does_not_narrow_local() {
+    for condition in [
+        "settings().autoOpen == true",
+        "true == settings().autoOpen",
+        "settings().nested.autoOpen == 'yes'",
+        "settings().autoOpen == nil",
+        "nil == settings().autoOpen",
+        "type(settings().autoOpen) == 'number'",
+        "'number' == type(settings().autoOpen)",
+        "settings().type(autoOpen) == 'number'",
+    ] {
+        let src = format!("local function autoOpen() end\nlocal function settings() return {{}} end\nif {condition} then autoOpen() end");
+        let (tree, result) = analyze_source(&src);
+        let diags = wowlua_ls::diagnostics::run_all(&result, &tree);
+        assert!(!diags.iter().any(|d| d.code == "cannot-call"), "{condition}");
+    }
+}
+
+#[test]
 fn non_boolean_condition() {
     run_annotation_tests(&TestConfig {
         lua_file: "tests/non-boolean-condition/test.lua",
@@ -1716,7 +1770,8 @@ fn non_boolean_condition_ranges_and_advice() {
     assert_eq!(reports(string, "( not ( x ) )"), one("x", "use `x == nil`"));
     assert_eq!(reports(string, "x and y"), one("x", "use `x ~= nil`"));
     assert_eq!(reports(string, "y or --[[c]] x"), one("x", "use `x ~= nil`"));
-    assert_eq!(reports(string, "not (y and x)"), one("x", "use `x == nil`"));
+    assert_eq!(reports(string, "not (y and x)"), one("x", "use `x ~= nil`"));
+    assert_eq!(reports(string, "not (not x or y)"), one("x", "use `x == nil`"));
     assert_eq!(reports(string, "x ~= nil and y"), vec![]);
 
     let flag = "---@param x boolean?\n---@param y string|false";
@@ -1736,7 +1791,7 @@ fn non_boolean_condition_ranges_and_advice() {
 
     let rest = "---@param x number\n---@param y any";
     assert_eq!(reports(rest, "x"), one("x", "it is always true"));
-    assert_eq!(reports(rest, "y"), one("y", "compare it with the value you mean, such as `nil` or `false`"));
+    assert_eq!(reports(rest, "y"), one("y", "use `y ~= nil` for a nil check (false is non-nil)"));
 }
 
 #[test]
@@ -9629,6 +9684,9 @@ fn test_unused_function_cross_file() {
     ] {
         assert!(!unused_names.contains(used), "{used} should not be flagged, got: {unused_names:?}");
     }
+    for exported in ["UnusedFnRowMixin:ExternalApi", "SlashCmdList.WOWLUALSTEST"] {
+        assert!(!unused_names.contains(exported), "{exported} is externally dispatched");
+    }
     for unused in ["UnusedFnRowMixin:CalledByNothing", "UnusedFnHandlers.NOT_AN_EVENT"] {
         assert!(unused_names.contains(unused), "{unused} should be flagged, got: {unused_names:?}");
     }
@@ -9979,6 +10037,15 @@ fn secrets_any() {
     // `secret-any`: `any` values are held to the rules for secrets until guarded.
     run_annotation_tests(&TestConfig {
         lua_file: "tests/secrets/any/test.lua",
+        with_stubs: true,
+        scan_dir: None,
+    });
+}
+
+#[test]
+fn call_any() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/call-any/test.lua",
         with_stubs: true,
         scan_dir: None,
     });

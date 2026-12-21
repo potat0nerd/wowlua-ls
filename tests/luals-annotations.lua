@@ -290,3 +290,96 @@ do
     show(secondOfTwo)
     --    ^ hover: (local) secondOfTwo: string
 end
+
+-- Annotations above `return function(...)` type the returned function.
+local function makeHandler()
+    ---@param count number
+    ---@return string
+    return function(count)
+        --          ^ hover: (param) count: number
+        return count .. "!"
+    end
+end
+local handlerText = makeHandler()(1)
+--    ^ hover: (local) handlerText: string
+
+-- With several functions returned it isn't clear which one they describe.
+local function makeHandlers()
+    return function(count)
+        --          ^ hover: (param) count: ?
+        return count
+    end, function(count) return count end
+end
+makeHandlers()
+
+-- A parameter whose alias allows nil may be left out, as a `T|nil` one may.
+---@alias LooseValue string|number|nil
+---@param label string
+---@param value LooseValue
+local function showLoose(label, value) return label, value end
+showLoose("a")
+showLoose()
+-- ^ diag: missing-parameter
+
+-- A list is a class with an index signature its elements fit.
+---@class MenuEntry
+---@field text string
+---@field onclick (fun())?
+---@class MenuEntries
+---@field [number] MenuEntry
+---@param entries MenuEntries
+local function showMenu(entries) return entries end
+local menuEntries = {}
+menuEntries[#menuEntries + 1] = { text = "a" }
+showMenu(menuEntries)
+local badEntries = {}
+badEntries[#badEntries + 1] = { text = 1 }
+showMenu(badEntries)
+--       ^ diag: type-mismatch
+
+-- A function that builds its value once and keeps it in a local: the first
+-- `return` is typed only after the last one, and the call waits for both.
+local keptTable
+local function getKept()
+    if keptTable ~= nil then return keptTable end
+    local made = { count = 1 }
+    keptTable = made
+    return made
+end
+local kept = getKept()
+local keptCount = kept.count
+--    ^ hover: (local) keptCount: number
+
+-- A local declared `---@type T` stays `T` when a value of no known type is
+-- assigned to it.
+---@return any
+local function readAnything() return nil end
+---@param ... any
+local function readDeclared(...)
+    local _
+    ---@type number
+    local seconds
+    _, seconds = ...
+    local later = seconds + 1
+--        ^ hover: (local) later: number
+--                ^ hover: (local) seconds: number
+
+    ---@type table
+    local node = {}
+    for i = 1, 3 do
+        node = node[i]
+    end
+
+    ---@type string?
+    local title
+    title = readAnything()
+    if title ~= nil then later = #title end
+--                                ^ hover: (local) title: string
+
+    ---@type number
+    local total = 0
+    total = "nine"
+--          ^ diag: assign-type-mismatch
+    return total
+end
+readDeclared()

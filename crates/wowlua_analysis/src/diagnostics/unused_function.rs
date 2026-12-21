@@ -195,6 +195,11 @@ pub fn collect_file_references(analysis: &AnalysisResult, own_functions: &OwnFun
         refs: FileReferences { is_meta: analysis.is_meta(), ..FileReferences::default() },
     };
 
+    // External consumers of explicitly exported methods are outside the scan.
+    for &idx in &analysis.ir.public_functions {
+        collector.record_function(idx);
+    }
+
     // Workspace globals, by name: the index's scope-0 symbols the file reads.
     let ext = &analysis.ir.ext;
     for &idx in &analysis.referenced_symbols {
@@ -557,7 +562,8 @@ fn find_unused_methods(
         };
 
         let method_name = display_name.rsplit(['.', ':']).next().unwrap_or(display_name);
-        if method_name.starts_with('_') {
+        // WoW dispatches registered slash commands by their string key.
+        if display_name.starts_with("SlashCmdList.") || method_name.starts_with('_') {
             continue;
         }
 

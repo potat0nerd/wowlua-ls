@@ -2658,6 +2658,7 @@ impl<'a> Analysis<'a> {
                 // binding benefits from exact types rather than broadened categories.
                 Self::union_of(self.written_element_types(idx, true)?)
             }
+            ValueType::Table(None) => Some(ValueType::Any),
             // A list carried across files inline (`TableShape` container).
             ValueType::TableShape(shape) => shape.value_type.map(|vt| *vt),
             // Union of array types: e.g. string[] | ItemKey[] → string | ItemKey.
@@ -2714,6 +2715,9 @@ impl<'a> Analysis<'a> {
     /// [`Self::map_facet_table_indices`] for the containers carried across
     /// files inline (`TableShape`): their (key, value) types.
     fn map_facet_shape_types(arg_type: &ValueType) -> Vec<(ValueType, ValueType)> {
+        if matches!(arg_type, ValueType::Table(None)) {
+            return vec![(ValueType::Union(vec![ValueType::Number, ValueType::String(None)]), ValueType::Any)];
+        }
         let mut shapes = Vec::new();
         arg_type.collect_shape_containers(&mut shapes);
         if matches!(arg_type, ValueType::Intersection(_)) && shapes.iter().any(|s| s.is_map()) {

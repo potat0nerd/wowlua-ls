@@ -158,6 +158,7 @@ pub(super) fn holds_unproven(analysis: &AnalysisResult, expr: ExprId, proof: Pro
                     && !matches!(analysis.expr(unwrap_to_inner_expr(&analysis.ir, *func)),
                         Expr::FieldAccess { table, .. } if follow(*table))
             }
+            Expr::SymbolRef(sym, ver) if is_declared_write(analysis, *sym, *ver) => false,
             Expr::SymbolRef(sym, ver) if !sym.is_external() => {
                 let version = analysis.sym(*sym).versions.get(*ver);
                 match version.and_then(|v| v.type_source).map(|source| (source, analysis.expr(source))) {
@@ -174,6 +175,14 @@ pub(super) fn holds_unproven(analysis: &AnalysisResult, expr: ExprId, proof: Pro
         }
     }
     trace(analysis, expr, proof, &mut HashSet::default())
+}
+
+/// Whether version `ver` of `sym` is a later assignment to a variable declared
+/// `---@type T`: the declaration says what it holds, whatever is assigned.
+fn is_declared_write(analysis: &AnalysisResult, sym: SymbolIndex, ver: usize) -> bool {
+    !sym.is_external()
+        && analysis.ir.symbol_type_annotations.get(&sym).is_some_and(|ty| !matches!(ty, ValueType::Any))
+        && analysis.sym(sym).versions.get(ver).is_some_and(|v| v.original_type_source.is_some())
 }
 
 /// Whether nothing declares what `expr` is ([`untyped_reason`]).
@@ -198,6 +207,7 @@ pub(super) fn untyped_reason(analysis: &AnalysisResult, expr: ExprId) -> Option<
         any |= is_any;
         let unknown = is_any || analysis.resolve_expr_type(current).is_none();
         let next = match analysis.expr(current) {
+            Expr::SymbolRef(sym, ver) if is_declared_write(analysis, *sym, *ver) => None,
             Expr::SymbolRef(sym, ver) if !sym.is_external() => {
                 if *ver == 0 && analysis.ir.param_symbols.contains(sym) {
                     let is_self = matches!(&analysis.sym(*sym).id, SymbolIdentifier::Name(name) if name == "self");

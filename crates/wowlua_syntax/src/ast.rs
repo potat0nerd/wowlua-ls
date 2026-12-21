@@ -346,12 +346,23 @@ impl<'a> Identifier<'a> {
         false
     }
     /// Like `names()` but includes numeric literal bracket keys in the chain
-    /// (formatted as `[N]`). Used for nil-guard field narrowing where numeric
-    /// indices are part of the identity (e.g. `obj.arr[1].field`).
+    /// (formatted as `[N]`) and plain variable ones (`variable_key_segment`). Used
+    /// for nil-guard field narrowing where they are part of the identity (e.g.
+    /// `obj.arr[1].field`).
     pub fn names_with_brackets(&self) -> Vec<String> {
         let mut result = Vec::new();
         Self::collect_names_with_brackets(self.node, &mut result);
         result
+    }
+
+    /// Whether the access path starts at a name, as required for symbol narrowing.
+    pub fn has_named_root(&self) -> bool {
+        let mut node = self.node;
+        while matches!(node.kind(), SyntaxKind::DotAccess | SyntaxKind::BracketAccess) {
+            let Some(base) = node.children().next() else { return false };
+            node = base;
+        }
+        node.kind() == SyntaxKind::NameRef
     }
 
     fn collect_names_with_brackets(node: SyntaxNode<'a>, out: &mut Vec<String>) {
@@ -378,7 +389,7 @@ impl<'a> Identifier<'a> {
             if let Some(key) = extract_bracket_literal_key(node) {
                 out.push(key);
             } else if let Some(var_key) = extract_bracket_variable_key(node) {
-                out.push(var_key);
+                out.push(variable_key_segment(&var_key));
             }
             return;
         }
@@ -988,6 +999,11 @@ pub fn extract_bracket_string_key(node: SyntaxNode<'_>) -> Option<String> {
         }
     }
     None
+}
+
+/// How a field chain spells the key of `t[name]`, told apart from `t.name`.
+pub fn variable_key_segment(name: &str) -> String {
+    format!("[{name}]")
 }
 
 /// Extract the variable name used as a bracket key when it's a simple NameRef.

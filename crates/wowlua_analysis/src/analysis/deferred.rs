@@ -2588,6 +2588,11 @@ fn gate_class_fields(ext: &Arc<PreResolvedGlobals>, per_file: &[(PathBuf, Arc<Fi
                 // more than `any` there (`AnyFieldWrites`, `Ir::slot_union_exprs`).
                 let effective = |f: &AccField| {
                     let mut f = f.clone();
+                    // A read from a bare table now yields any. As in the
+                    // writer, keep a concrete map alongside such a write.
+                    if f.tys.contains(&ValueType::Any) && has_typed_elements(&f.tys, ext) {
+                        f.tys.retain(|ty| !matches!(ty, ValueType::Any));
+                    }
                     if f.unresolved {
                         // Its writes but the bare tables, when they type it (a typed map
                         // beside a write it can't type), else what it reads it as.

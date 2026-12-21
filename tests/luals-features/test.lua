@@ -69,6 +69,8 @@ local function ambiguity(a, b)
     local lookup = a or b + 1
     local constant = a + 1 or b
     local compared = a == b or false
+    local ternary = a and b or 0 + b
+    local label = a and "none" or "(" .. b .. ")"
 end
 
 -- ── cast-type-mismatch ───────────────────────────────────────────────────────

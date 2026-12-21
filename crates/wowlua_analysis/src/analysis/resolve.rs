@@ -457,7 +457,7 @@ impl<'a> Analysis<'a> {
                 // on re-resolved params) get re-evaluated in the next fixpoint iteration.
                 // Builder chain call results are preserved via `builder_call_memo` so
                 // re-resolution doesn't duplicate the built tables.
-                self.resolved_expr_cache.fill(None);
+                self.clear_expr_cache();
                 // Repopulate pending_calls and symbol-backed FunctionCalls so call-site
                 // diagnostics (type-mismatch, need-check-nil) re-emit against the refreshed
                 // param types. Without this, calls drained on their first resolution
@@ -503,6 +503,7 @@ impl<'a> Analysis<'a> {
             }
         }
 
+        self.retype_dropped_reads();
         self.finalize_any_branch_merges();
         self.dedup_synthesized_return_overloads();
         // Order matters: deferred field assignments must run first so that
@@ -541,6 +542,9 @@ impl<'a> Analysis<'a> {
             self.reresolve_calls(&calls);
             self.reresolve_unresolved_after_deferred();
         }
+        if self.type_unresolved_writes_as_declared() {
+            self.reresolve_unresolved_after_deferred();
+        }
         self.warm_unresolved_field_reads();
         self.warm_slot_write_targets();
         self.warm_class_ctor_entries();
@@ -548,6 +552,28 @@ impl<'a> Analysis<'a> {
         self.finalize_enum_kinds();
         self.populate_deferred_overlay();
         self.ir.stand_ins_settled = true;
+    }
+
+    /// Forget every expression's type, for another pass to work out again.
+    pub(super) fn clear_expr_cache(&mut self) {
+        for (i, ty) in self.resolved_expr_cache.iter_mut().enumerate() {
+            if ty.take().is_some() {
+                self.dropped_reads.insert(ExprId(i));
+            }
+        }
+    }
+
+    /// Type the expressions `clear_expr_cache` dropped that no later pass asked for:
+    /// what only an already typed symbol or return read. The diagnostics read them
+    /// as they do in a file whose fixpoint never had to start over.
+    fn retype_dropped_reads(&mut self) {
+        let mut dropped: Vec<ExprId> = std::mem::take(&mut self.dropped_reads).into_iter()
+            .filter(|id| self.resolved_expr_cache.get(id.val()).is_none_or(Option::is_none))
+            .collect();
+        dropped.sort_unstable_by_key(|id| id.val());
+        for id in dropped {
+            self.resolve_expr(id);
+        }
     }
 
     /// Give the fields read where the fixpoint resolved no read — a condition (`if
@@ -773,13 +799,27 @@ impl<'a> Analysis<'a> {
     /// doesn't make the global `nil` for the rest of it. Decided each time the
     /// source resolves, which keeps its value: one that reads `nil` only until the
     /// fixpoint settles (a merge waiting on an `any` branch) types it in the end.
+    /// An `any` assigned to a variable declared `---@type T` leaves it `T`.
     fn written_version_type(&self, si: SymbolIndex, vi: usize, resolved: ValueType) -> ValueType {
+        if matches!(resolved, ValueType::Any)
+            && let Some(declared) = self.declared_type_of_write(si, vi)
+        {
+            return declared.clone();
+        }
         if !matches!(resolved, ValueType::Nil) {
             return resolved;
         }
         self.ir.stub_global_write(si, vi)
             .and_then(|stub| self.sym(stub).versions.last()?.resolved_type.clone())
             .unwrap_or(resolved)
+    }
+
+    /// The `---@type` the variable `si` was declared with, when version `vi` is a
+    /// later assignment to it. An assigned value whose type isn't known (`any`, or
+    /// nothing resolves) says nothing the declaration doesn't, so it holds.
+    fn declared_type_of_write(&self, si: SymbolIndex, vi: usize) -> Option<&ValueType> {
+        self.ir.symbols[si.val()].versions[vi].original_type_source?;
+        self.ir.symbol_type_annotations.get(&si).filter(|_| vi > 0)
     }
 
     /// True when `expr_id` is a narrowing whose operand resolved but which left
@@ -865,6 +905,27 @@ impl<'a> Analysis<'a> {
                 break;
             }
         }
+    }
+
+    /// Give the assignments that never resolved, to variables declared `---@type
+    /// T`, that type (`declared_type_of_write`). True when there were any.
+    fn type_unresolved_writes_as_declared(&mut self) -> bool {
+        let mut declared_any = false;
+        let declared_syms: Vec<SymbolIndex> = self.ir.symbol_type_annotations.keys().copied()
+            .filter(|si| !si.is_external())
+            .collect();
+        for si in declared_syms {
+            for vi in 1..self.ir.symbols[si.val()].versions.len() {
+                let ver = &self.ir.symbols[si.val()].versions[vi];
+                if ver.type_source.is_none() || ver.resolved_type.is_some() {
+                    continue;
+                }
+                let Some(declared) = self.declared_type_of_write(si, vi).cloned() else { continue };
+                self.ir.symbols[si.val()].versions[vi].resolved_type = Some(declared);
+                declared_any = true;
+            }
+        }
+        declared_any
     }
 
     /// After the fixpoint loop, determine each local `@enum` table's value kind
@@ -1503,7 +1564,7 @@ impl<'a> Analysis<'a> {
         // rewritten ExprIds and walk their parent chain, but there is no
         // parent-pointer map in the IR.
         if rewrote_any {
-            self.resolved_expr_cache.fill(None);
+            self.clear_expr_cache();
         }
         self.deferred_sibling_narrowings = remaining;
     }
@@ -5506,8 +5567,8 @@ impl<'a> Analysis<'a> {
     /// What a read of `field` through a receiver of type `table_type` resolves to
     /// (`resolve_field_access`).
     fn resolve_field_of(&mut self, table_type: ValueType, field: &str) -> Option<ValueType> {
-        // Field access on any yields any
-        if matches!(table_type, ValueType::Any) { return Some(ValueType::Any); }
+        // Bare tables have the same value type for named and bracket reads.
+        if matches!(table_type, ValueType::Any | ValueType::Table(None)) { return Some(ValueType::Any); }
         // Unwrap opaque aliases — field access works on the inner type
         let table_type = table_type.into_strip_opaque();
         let receiver_is_intersection = matches!(table_type, ValueType::Intersection(_));

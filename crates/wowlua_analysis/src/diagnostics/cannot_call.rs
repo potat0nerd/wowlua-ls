@@ -4,6 +4,15 @@ use super::{DiagnosticPass, WowDiagnostic};
 
 pub struct CannotCall;
 
+fn is_any_callee(ty: &ValueType) -> bool {
+    match ty {
+        ValueType::Any => true,
+        ValueType::Union(types) => types.iter().any(is_any_callee),
+        ValueType::OpaqueAlias(_, inner) | ValueType::Secret(inner) | ValueType::CaseInsensitive(inner) => is_any_callee(inner),
+        _ => false,
+    }
+}
+
 fn is_callable(ty: &ValueType, analysis: &AnalysisResult) -> bool {
     match ty {
         ValueType::Function(_) | ValueType::FunctionSig(_) => true,
@@ -47,6 +56,18 @@ impl DiagnosticPass for CannotCall {
             let Expr::FunctionCall { func: callee, ret_index, call_range, .. } = expr else { continue };
             if *ret_index != 0 { continue; }
             let Some(callee_type) = analysis.resolve_expr_type(*callee) else { continue };
+            if is_any_callee(&callee_type) {
+                let (start, end) = match analysis.expr(*callee) {
+                    Expr::FieldAccess { field_range: Some(range), .. } => *range,
+                    _ => *call_range,
+                };
+                let message = match super::secret_values::operand_name(analysis, *callee) {
+                    Some((_, name)) => format!("`{name}` has type `any` and may not be callable. Check `type({name}) == \"function\"` before calling it"),
+                    None => "A value of type `any` may not be callable. Check its type before calling it".to_string(),
+                };
+                super::CALL_ANY.emit(diags, message, start as usize, end as usize);
+                continue;
+            }
             if is_callable(&callee_type, analysis) { continue; }
             let type_str = analysis.format_type_depth(&callee_type, 1);
             super::CANNOT_CALL.emit(

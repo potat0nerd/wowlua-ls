@@ -46,6 +46,16 @@ pub fn return_type_at_slot(ir: &Ir, rets: &[SymbolIndex], slot: usize) -> Option
     acc
 }
 
+/// Whether some but not all of the `return` statements giving a value at `slot`
+/// are typed: [`return_type_at_slot`] then has an `Any` standing for the others.
+pub fn return_slot_partly_typed(ir: &Ir, rets: &[SymbolIndex], slot: usize) -> bool {
+    let mut typed = rets.iter()
+        .filter(|&&sym| matches!(&ir.sym(sym).id, SymbolIdentifier::FunctionRet(_, idx) if *idx == slot))
+        .map(|&sym| ir.sym(sym).versions.first().is_some_and(|v| v.resolved_type.is_some()));
+    let Some(first) = typed.next() else { return false };
+    typed.any(|t| t != first)
+}
+
 /// Query-time variant of `return_type_at_slot` used by `resolve_expr_type_impl`.
 /// Unions all resolved FunctionRets at the given slot but does NOT add `Any`
 /// for unresolved entries. When there is at least one concrete (non-call,
@@ -368,9 +378,9 @@ fn resolve_expr_type_uncleared(
             let table = *table;
             let field = field.clone();
             let table_type = resolve_expr_type_impl(ir, resolved_expr_cache, table, visited, depth + 1)?;
-            // A field of `any` is `any`, as in the fixpoint's `resolve_field_access`
+            // Fields of `any` and bare tables are `any`, as in the fixpoint's `resolve_field_access`
             // (which never caches `any`).
-            if matches!(table_type, ValueType::Any) {
+            if matches!(table_type, ValueType::Any | ValueType::Table(None)) {
                 return Some(ValueType::Any);
             }
             let table_type = table_type.into_strip_opaque();

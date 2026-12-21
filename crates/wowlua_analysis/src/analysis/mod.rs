@@ -1060,6 +1060,8 @@ pub struct Ir {
     /// return inference). `Any` values in their overloads are unrefined
     /// placeholders, not the intended type.
     pub synthesized_overload_funcs: HashSet<FunctionIndex>,
+    /// Methods explicitly exported to consumers outside the workspace.
+    pub public_functions: HashSet<FunctionIndex>,
     /// Maps table constructor indices to their expected class table indices.
     /// Populated during type resolution from `@type`, function call arguments,
     /// and bracket assignments on `table<K, V>` typed tables.
@@ -3296,6 +3298,27 @@ impl Ir {
         }
     }
 
+    /// The field-chain segment of the variable a bracket key reads (`k` of `t[k]`),
+    /// also where a guard on the key itself wraps the read (`if k and t[k] then`,
+    /// with `k` optional).
+    pub fn bracket_key_segment(&self, key: ExprId) -> Option<String> {
+        let mut current = key;
+        loop {
+            match self.expr(current) {
+                Expr::SymbolRef(sym, _) => return match &self.sym(*sym).id {
+                    SymbolIdentifier::Name(name) => Some(crate::ast::variable_key_segment(name)),
+                    _ => None,
+                },
+                Expr::Grouped(inner)
+                | Expr::StripNil(inner)
+                | Expr::StripFalsy(inner)
+                | Expr::TypeFilter(inner, _)
+                | Expr::CastRemove(inner, _) => current = *inner,
+                _ => return None,
+            }
+        }
+    }
+
     /// Extract the full field chain from a nested FieldAccess expression.
     /// E.g. `FieldAccess(FieldAccess(SymRef(self), "_state"), "x")` → `(self, ["_state", "x"])`
     pub fn extract_field_chain(&self, expr_id: ExprId) -> Option<(SymbolIndex, Vec<String>)> {
@@ -3313,13 +3336,8 @@ impl Ir {
                 }
                 Expr::BracketIndex { table, key, literal_key: None, .. } => {
                     // Variable bracket key: extract the variable name for chain matching
-                    if let Expr::SymbolRef(key_sym, _) = self.expr(*key)
-                        && let SymbolIdentifier::Name(name) = &self.sym(*key_sym).id {
-                        fields.push(name.clone());
-                        current = *table;
-                    } else {
-                        return None;
-                    }
+                    fields.push(self.bracket_key_segment(*key)?);
+                    current = *table;
                 }
                 Expr::SymbolRef(sym_idx, _) => {
                     fields.reverse();
@@ -5108,6 +5126,8 @@ pub struct Analysis<'a> {
     /// element types that never resolved then take what they can
     /// (`Ir::unknown_element_tables`, a table's named fields).
     elements_settled: bool,
+    /// The expressions whose types `clear_expr_cache` dropped.
+    dropped_reads: HashSet<ExprId>,
     /// The calls that waited on a variadic generic's argument with no type yet
     /// (`Mixin(f, M)` before `M` resolves): the fixpoint and the deferred field
     /// writes go first, then they resolve again with `variadic_settled`, giving
@@ -5446,6 +5466,7 @@ impl<'a> Analysis<'a> {
                 source_hash: crate::types::text_hash(tree.source()),
                 expression_args: HashMap::default(),
                 synthesized_overload_funcs: HashSet::default(),
+                public_functions: HashSet::default(),
                 tc_expected_class: HashMap::default(),
                 tc_arg_constructors: crate::collections::HashSet::default(),
                 tc_intersection_constructors: crate::collections::HashSet::default(),
@@ -5508,6 +5529,7 @@ impl<'a> Analysis<'a> {
             table_arg_calls: HashMap::default(),
             call_element_write_memo: HashMap::default(),
             elements_settled: false,
+            dropped_reads: HashSet::default(),
             variadic_waiting_calls: HashSet::default(),
             variadic_settled: false,
             deferred_class_eq_narrowings: Vec::new(),
@@ -5933,6 +5955,18 @@ pub fn is_table_subtype_impl(
                 && fields_structurally_match_impl(ir, resolved_expr_cache, *a, *b) {
                     return true;
                 }
+            // An array or dictionary (`Item[]`, a list filled by appends) is a class with
+            // an index signature (`@field [number] Item`) its keys and values fit, when
+            // the class requires no named field besides.
+            if at.class_name.is_none() && at.fields.is_empty() && bt.class_name.is_some()
+                && let (Some(ak), Some(av), Some(bk), Some(bv)) =
+                    (&at.key_type, &at.value_type, &bt.key_type, &bt.value_type)
+                && (ak.is_assignable_to(bk) || is_table_subtype_impl(ir, resolved_expr_cache, ak, bk))
+                && (av.is_assignable_to(bv) || is_table_subtype_impl(ir, resolved_expr_cache, av, bv))
+                && fields_structurally_match_impl(ir, resolved_expr_cache, *a, *b)
+            {
+                return true;
+            }
             // `table<string_literal_keys, V>` → @class structural match.
             // A dictionary annotated as `table<"r"|"g"|"b"|"a", number>` is
             // structurally assignable to a class whose required fields are all

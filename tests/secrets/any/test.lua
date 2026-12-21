@@ -283,3 +283,27 @@ local function writesField(holder)
     holder.value.x = 1
     --^ diag: secret-any ~`holder.value` is typed `any`
 end
+
+-- A declared local holds its type whatever is assigned to it.
+---@param ... any
+local function assignedDeclared(...)
+    ---@type number
+    local count
+    local _, other
+    _, count, other = ...
+    if count > 1 then return end
+    return other > 1
+    --     ^ diag: secret-any
+end
+
+---@param t table
+local function bareTable(t)
+    for _, v in pairs(t) do
+        print(v + 1)
+--            ^ diag: secret-any
+    end
+    print(t.value + 1)
+--        ^ diag: secret-any
+    print(t[1] + 1)
+--        ^ diag: secret-any
+end

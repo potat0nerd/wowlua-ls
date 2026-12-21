@@ -133,7 +133,9 @@ The type in parentheses is the other operand's. Several lines for one operator e
 
 ### Tags without an effect
 
-`@vararg T` is accepted as an older spelling of `@param ... T`. The LuaLS tags `@public`, `@async`, `@module`, `@source`, `@version`, and `@nodoc` are accepted without a diagnostic but have no effect.
+`@public` marks a method exported for use outside the workspace. The cross-file `unused-function` check treats it as referenced.
+
+`@vararg T` is accepted as an older spelling of `@param ... T`. The LuaLS tags `@async`, `@module`, `@source`, `@version`, and `@nodoc` are accepted without a diagnostic but have no effect.
 
 ### `@creates-global N`
 
@@ -376,7 +378,7 @@ The built-in WoW types the game resolves without regard to case are declared thi
 |---|---|
 | `string`, `number`, `boolean`, `nil`, `any` | Primitives |
 | `integer` | Integer subtype of number |
-| `table` | Any table |
+| `table` | A table with `number \| string` keys and `any` values. Values may be secret. |
 | `function` | Any function |
 | `A \| B` | Union |
 | `A & B` | Intersection |

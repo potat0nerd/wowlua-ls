@@ -209,3 +209,129 @@ local function setup()
     end
 end
 print(setup())
+
+-- A global another file sets is nil until that file has run.
+local function readShared()
+    if UntypedSettings then print(UntypedSettings.scale) end
+    if not UntypedNotes then return end
+    print(UntypedNotes.text, UntypedSettings or {})
+end
+readShared()
+-- The game's own are always there.
+if UIParent then print("shown") end
+-- ^ diag: redundant-condition
+
+-- Elements the constructor lists are there, whichever of its entries is read.
+local steps2 = { UP = { 0, 1 }, LEFT = { -1, 0 } }
+local function stepOf(name)
+    local step = steps2[name]
+    if not step then return 0 end
+    print(step[3] + 1)
+    --    ^ diag: unchecked-index
+    return step[1] * 2 + step[2]
+end
+print(stepOf("UP"))
+local page = { rows = { { title = "a" } } }
+print(page.rows[1].title)
+
+-- So is the entry of a name the key was compared with.
+local formats = { TOP = "%s^", LEFT = "<%s" }
+---@param side string
+---@return string
+local function formatSide(side)
+    if side == "TOP" or side == "LEFT" then return formats[side]:format("x") end
+    if side == "RIGHT" then return formats[side]:format("x") end
+    --                                                 ^ diag: need-check-nil
+    return ""
+end
+print(formatSide("TOP"))
+
+-- A nil check of an element holds under a variable key, also one that may be nil.
+local sets = { text = { count = 1 }, icon = { count = 2, size = 3 } }
+---@param kind string?
+---@param on boolean
+local function countSet(kind, on)
+    if kind and sets[kind] then print(sets[kind].count) end
+    if kind ~= nil and sets[kind] ~= nil then print(sets[kind].count) end
+    if kind == nil then return end
+    if on and sets[kind] ~= nil then print(sets[kind].count) end
+    print(sets[kind].count)
+    --               ^ diag: need-check-nil
+    if on or sets[kind] == nil then return end
+    print(sets[kind].count)
+end
+countSet("text", true)
+---@param kind string
+local function assertSet(kind)
+    assert(sets[kind] ~= nil)
+    print(sets[kind].count)
+end
+assertSet("text")
+
+-- The guild Discord channel is a chat type like the others.
+C_ChatInfo.SendChatMessage("hi", "GUILD_DISCORD")
+
+-- A key replaced by a name the table has reads an entry that's there.
+local sides = { LEFT = { x = -1 }, RIGHT = { x = 1 } }
+---@param side string
+---@param other string
+---@param third string
+---@return number
+local function sideOf(side, other, third)
+    if not sides[side] then side = "RIGHT" end
+    print(sides[side].x)
+    if sides[other] == nil then
+        print("unknown side")
+        other = "LEFT"
+    end
+    local entry = sides[other]
+    print(entry.x)
+    if not sides[third] then third = "TOP" end
+    -- Only the return reads this one: the pass `setting` above needs keeps its type.
+    return sides[third].x
+    --                  ^ diag: need-check-nil
+end
+print(sideOf("LEFT", "x", "y"))
+
+-- A check of an entry is about the key it was checked with.
+---@param side string
+---@param other string
+local function swapped(side, other)
+    if not sides[side] then return end
+    print(sides[side].x)
+    side = other
+    print(sides[side].x)
+    --               ^ diag: need-check-nil
+end
+swapped("LEFT", "RIGHT")
+
+-- `t.name` and `t[name]` are different entries.
+---@param record table<string, string?>
+---@param name string
+local function named(record, name)
+    if not record.name then return end
+    name = name .. "2"
+    print(record.name:upper())
+    print(record[name]:upper())
+    --                ^ diag: need-check-nil
+end
+named({}, "a")
+
+-- A function given to gsub gets the captures, and may return nothing.
+print((("a-b"):gsub("(%w)-(%w)", function(first, second)
+    --                                    ^ hover: (param) first: string
+    return second:upper() .. first:upper()
+end)))
+print((string.gsub("a", "%w", function(char)
+    --                                 ^ hover: (param) char: string
+    if char == "a" then return "b" end
+end)))
+print((string.gsub("a", "%w", function(char) print(char) end)))
+print((string.gsub("a", "%w", string.upper)), (string.gsub("a", "%w", { a = "b" })))
+
+-- A function that is one of the types a parameter takes gets its parameters from
+-- there, and may return a value nothing uses, as when it ends in a call.
+---@param action string|fun(name: string)
+local function run(action) if type(action) == "function" then action("a") end end
+run(function(name) return name:upper() end)
+--           ^ hover: (param) name: string

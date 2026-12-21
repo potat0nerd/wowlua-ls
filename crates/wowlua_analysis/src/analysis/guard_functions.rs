@@ -71,6 +71,18 @@ fn collect_facts(expr: &Expression<'_>, truthy: bool, params: &[String], out: &m
                     if let Some((subject, kind)) = equality_fact(lhs, rhs) {
                         let kind = if truthy == (op == Operator::Equals) { kind } else { kind.negated() };
                         push_fact(subject, kind, params, out);
+                    } else if truthy == (op == Operator::NotEquals) {
+                        // After x ~= nil, excluding false as well proves Lua truthiness.
+                        // A false comparison alone must still allow nil.
+                        let is_false = |e: &Expression<'_>| matches!(e, Expression::Literal(lit) if lit.get_bool() == Some(false));
+                        let subject = if is_false(rhs) { lhs } else if is_false(lhs) { rhs } else { return };
+                        let Some(names) = dotted_names(subject.syntax()) else { return };
+                        if let Some(fact) = out.iter_mut().find(|fact| {
+                            matches!(fact.kind, GuardFactKind::NonNil)
+                                && fact.param == names[0] && fact.chain == names[1..]
+                        }) {
+                            fact.kind = GuardFactKind::Truthy;
+                        }
                     }
                 }
                 _ => {}

@@ -430,7 +430,10 @@ pub(in crate::stub_gen) fn extract_params(
                             params.push(BlizzardParam {
                                 name: cap.get(1).unwrap().as_str().to_string(),
                                 type_name: cap.get(2).unwrap().as_str().to_string(),
-                                nilable: cap.get(3).unwrap().as_str() == "true",
+                                // An argument with a `Default` may be left out,
+                                // also where the docs say `Nilable = false`.
+                                nilable: cap.get(3).unwrap().as_str() == "true"
+                                    || (array_name == "Arguments" && param_text.contains("Default =")),
                                 inner_type: inner,
                                 mixin,
                                 secrecy,

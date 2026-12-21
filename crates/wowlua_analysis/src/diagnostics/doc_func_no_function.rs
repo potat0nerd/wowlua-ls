@@ -83,7 +83,7 @@ fn token_precedes_function(tok: &SyntaxToken<'_>) -> bool {
         }
         match n.kind() {
             SyntaxKind::FunctionDefinition => return true,
-            SyntaxKind::LocalAssignStatement | SyntaxKind::AssignStatement => {
+            SyntaxKind::LocalAssignStatement | SyntaxKind::AssignStatement | SyntaxKind::ReturnStatement => {
                 return statement_has_function_value(&n);
             }
             SyntaxKind::Field => {

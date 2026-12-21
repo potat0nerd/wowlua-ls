@@ -501,6 +501,75 @@ fn test_extract_xml_mixins_single() {
 }
 
 #[test]
+fn test_extract_xml_mixin_elements_and_intrinsics() {
+    // `<Mixin key="…"/>` elements count like the attribute, except those only the
+    // game's own code sees; an intrinsic is an element type, not a frame global.
+    let xml = r#"
+        <Ui>
+            <Frame name="PreviewFrame">
+                <Mixins>
+                    <Mixin key="PreviewFrameMixin"/>
+                    <Mixin key="PreviewPrivateMixin" source="secure"/>
+                </Mixins>
+                <Frames>
+                    <Button>
+                        <Mixins><Mixin key="PreviewButtonMixin"/></Mixins>
+                    </Button>
+                </Frames>
+            </Frame>
+            <Frame name="PreviewIntrinsic" intrinsic="true"/>
+        </Ui>
+    "#;
+    let (frames, resolved, _, _) = run_xml_scan(xml);
+    assert_eq!(frames.keys().collect::<Vec<_>>(), ["PreviewFrame"]);
+    assert_eq!(resolved.get("PreviewFrame"), Some(&vec!["PreviewFrameMixin".to_string()]));
+}
+
+#[test]
+fn test_scan_framexml_utility_tables_keeps_mixins_that_only_combine() {
+    // A mixin with no method of its own gets a class declaring the ones it combines;
+    // one built with an inline table has members the class wouldn't know.
+    let tmp = std::env::temp_dir().join("wowlua-ls-test-util-combined");
+    let _ = std::fs::remove_dir_all(&tmp);
+    let iface = tmp.join("Interface/AddOns/Blizzard_Shared");
+    std::fs::create_dir_all(&iface).unwrap();
+    std::fs::write(iface.join("Combined.lua"), "\
+WidgetSharedMixin = {}
+function WidgetSharedMixin:SetLabel(text)
+end
+WidgetInboundMixin = CreateFromMixins(WidgetSharedMixin);
+WidgetInlineMixin = CreateFromMixins(WidgetSharedMixin, { OnShow = nop });
+").unwrap();
+    let tables = scan_framexml_utility_tables(&[tmp.as_path()]);
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert_eq!(tables["WidgetInboundMixin"].parents, ["WidgetSharedMixin"]);
+    assert!(!tables.contains_key("WidgetInlineMixin"));
+    let (lua, _) = generate_framexml_utility_stubs(&tables, &HashSet::default());
+    assert!(lua.contains("---@class WidgetInboundMixin : WidgetSharedMixin\nWidgetInboundMixin = {}\n"));
+}
+
+#[test]
+fn test_argument_with_default_is_optional() {
+    let block = "\
+Arguments =
+{
+	{ Name = \"formatter\", Type = \"NumericFormatter\", Nilable = false },
+	{ Name = \"modifier\", Type = \"DurationTimeModifier\", Nilable = false, Default = \"RealTime\" },
+},
+Fields =
+{
+	{ Name = \"scale\", Type = \"number\", Nilable = false, Default = 1 },
+},
+";
+    let regs = BlizzardDocRegexes::new();
+    let nilable = |array: &str| -> Vec<bool> {
+        extract_params(block, array, &regs.param, &regs.inner_type, &regs.mixin).iter().map(|p| p.nilable).collect()
+    };
+    assert_eq!(nilable("Arguments"), [false, true]);
+    assert_eq!(nilable("Fields"), [false]);
+}
+
+#[test]
 fn test_extract_xml_frames_keep_widget_subtype() {
     // Named frames use the workspace XML scanner's element map: a subtype keeps its
     // own class (a DressUpModel has TryOn; a ModelScene isn't a Model at all).

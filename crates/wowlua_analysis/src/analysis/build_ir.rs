@@ -95,10 +95,31 @@ struct PendingExitNarrowing<'a> {
     if_chain: IfChain<'a>,
     parent_scope: ScopeIndex,
     exiting_prefix_len: usize,
+    /// The one branch that reaches the code after the chain, every other one and
+    /// the `else` exiting (`if x then f(x) else return end`): its condition held.
+    surviving: Option<usize>,
     ensure_initialized: bool,
+    /// The first branch's lowered condition.
+    first_condition: Option<ExprId>,
     /// `next_creation_order` when the chain was reached. Versions created from
     /// here until the narrowing runs belong to the branch bodies.
     creation_order: u32,
+}
+
+/// Whether a branch's body assigns to a name its condition reads, or a field of
+/// one, so the condition may not hold any more after the body.
+fn branch_rewrites_condition(branch: &IfBranch<'_>) -> bool {
+    let (Some(cond), Some(block)) = (branch.expression(), branch.block()) else { return false };
+    let mut read: Vec<String> = Vec::new();
+    for node in cond.syntax().descendants() {
+        if let Some(name) = Identifier::cast(node).and_then(|ident| ident.names().into_iter().next()) {
+            read.push(name);
+        }
+    }
+    block.syntax().descendants().filter_map(Assign::cast).any(|assign| {
+        assign.variable_list().is_some_and(|vars| vars.identifiers().iter()
+            .any(|ident| ident.names().first().is_some_and(|name| read.contains(name))))
+    })
 }
 
 /// Tracks a while loop whose exit condition should narrow symbols after the loop.
@@ -717,11 +738,13 @@ impl<'a> Analysis<'a> {
         if let Some(sym) = self.nil_defaulted_symbol(if_chain, scope_idx) {
             self.nil_defaulted_symbols.insert(sym);
         }
+        let mut first_condition = None;
         for (i, branch) in branches.iter().enumerate() {
             if i == 0 {
                 // First branch: lower condition in parent scope
                 if let Some(cond) = branch.expression() {
                     let expr_id = self.lower_expression(&cond, scope_idx);
+                    first_condition = Some(expr_id);
                     self.ir.record_condition_site(expr_id, cond.syntax().text_range(), ConditionKind::Branch, exit_else);
                 }
             }
@@ -795,12 +818,20 @@ impl<'a> Analysis<'a> {
             .take_while(|b| b.block().is_some_and(|blk| self.block_always_exits(&blk, scope_idx)))
             .count();
         let first_branch_exits = exiting_prefix_len > 0;
+        let surviving = (exit_else == ExitElse::from_has_exit(true)
+            && exiting_prefix_len < branches.len()
+            && branches[exiting_prefix_len + 1..].iter()
+                .all(|b| b.block().is_some_and(|blk| self.block_always_exits(&blk, scope_idx))))
+            .then_some(exiting_prefix_len)
+            .filter(|&i| !branch_rewrites_condition(&branches[i]));
         let ensure_initialized = branches.len() == 1 && !has_else;
-        let exit_narrowing = (exiting_prefix_len > 0 || ensure_initialized).then_some(PendingExitNarrowing {
+        let exit_narrowing = (exiting_prefix_len > 0 || surviving.is_some() || ensure_initialized).then_some(PendingExitNarrowing {
             if_chain: *if_chain,
             parent_scope: scope_idx,
             exiting_prefix_len,
+            surviving,
             ensure_initialized,
+            first_condition,
             creation_order: self.ir.next_creation_order,
         });
         // Record for post-branch merge: when all branches assign/narrow
@@ -944,6 +975,12 @@ impl<'a> Analysis<'a> {
                     }
                 }
             }
+            if let Some(cond) = exit.surviving.and_then(|i| branches[i].expression()) {
+                self.narrow_held_after_exit(&cond, scope_idx);
+                if let Some((_, block_end)) = self.block_range_containing(scope_idx, if_start) {
+                    self.record_secret_guard(&cond, scope_idx, scope_idx, true, (if_end, block_end));
+                }
+            }
             self.flavor_exit_from = None;
             // Detect complementary early-exit guard pairs:
             // `if a and not b then return` + `if not a and b then return`
@@ -963,6 +1000,9 @@ impl<'a> Analysis<'a> {
                 && let Some(cond) = branches[0].expression()
             {
                 self.analyze_ensure_initialized(&cond, &inner_block, scope_idx);
+                if let Some(cond_expr) = exit.first_condition {
+                    self.analyze_defaulted_key(&cond, cond_expr, &inner_block, scope_idx);
+                }
             }
             // Readers that run after analysis see every fact at once; scope them to
             // the code after the chain.
@@ -1809,8 +1849,8 @@ impl<'a> Analysis<'a> {
     /// dispatches by RHS kind (method def / value / multi-return), and applies
     /// post-assignment field narrowing.
     /// The value the assignment target `target` writes into: `t.x` for `t.x[k] = v`.
-    /// `None` for a plain name, and unless it is a variable or a chain of names and
-    /// plain keys below one, which reading again evaluates nothing twice.
+    /// Calls in the base are evaluated here because the field-write handler
+    /// skips call targets. Complex bracket keys are lowered separately.
     fn written_through<'t>(&self, target: SyntaxNode<'t>, scope_idx: ScopeIndex) -> Option<SyntaxNode<'t>> {
         let is_access = |node: SyntaxNode<'_>| matches!(node.kind(), SyntaxKind::DotAccess | SyntaxKind::BracketAccess);
         if !is_access(target) {
@@ -1825,6 +1865,9 @@ impl<'a> Analysis<'a> {
             if !keys.all(|key| matches!(key.kind(), SyntaxKind::NameRef | SyntaxKind::Literal)) {
                 return None;
             }
+        }
+        if matches!(root.kind(), SyntaxKind::FunctionCall | SyntaxKind::MethodCall) {
+            return Some(base);
         }
         if root.kind() != SyntaxKind::NameRef {
             return None;
@@ -2953,7 +2996,7 @@ impl<'a> Analysis<'a> {
             // Reassignment breaks any correlated-local group for this symbol.
             self.invalidate_correlated_locals(symbol_idx);
             self.invalidate_guard_implications(symbol_idx);
-            self.forget_root_field_values(symbol_idx, scope_idx);
+            self.forget_variable_field_values(symbol_idx, scope_idx);
             let new_scope_idx = self.insert_function_definition(func, scope_idx, false);
             let func_idx = FunctionIndex(self.ir.functions.len() - 1);
             self.apply_annotations(func_idx, scope_idx, assign.syntax());
@@ -3034,7 +3077,7 @@ impl<'a> Analysis<'a> {
             // Reassignment breaks any correlated-local group for this symbol.
             self.invalidate_correlated_locals(symbol_idx);
             self.invalidate_guard_implications(symbol_idx);
-            self.forget_root_field_values(symbol_idx, scope_idx);
+            self.forget_variable_field_values(symbol_idx, scope_idx);
             if let Some(expr_id) = type_source {
                 self.ir.set_type_source(symbol_idx, expr_id);
                 self.record_target_value(ident, expr_id, Self::write_is_annotated(&ctx, &target), None);
@@ -3959,6 +4002,9 @@ impl<'a> Analysis<'a> {
             self.function_owner_class.insert(func_idx, name.to_string());
         }
         let annotations = extract_annotations(node);
+        if annotations.public {
+            self.ir.public_functions.insert(func_idx);
+        }
         let generics = &annotations.generics;
 
         // Inherit class-level type params for colon methods.

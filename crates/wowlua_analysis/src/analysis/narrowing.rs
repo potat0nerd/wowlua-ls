@@ -537,6 +537,7 @@ impl<'a> Analysis<'a> {
 
     /// Bare-truthiness guard handling for `Expression::Identifier` conditions.
     fn narrow_identifier_guard(&mut self, ident: &Identifier<'_>, parent_scope: ScopeIndex, target_scope: ScopeIndex, is_then_branch: bool) {
+        if !ident.has_named_root() { return; }
                 // A boolean holding a guard's result narrows what the guard call
                 // would, on top of its own truthiness.
                 if let Some(fact) = self.secret_guard_fact(&Expression::Identifier(*ident), parent_scope, is_then_branch) {
@@ -778,7 +779,7 @@ impl<'a> Analysis<'a> {
                     } else {
                         None
                     };
-                    if let Some(Expression::Identifier(ident)) = ident_expr {
+                    if let Some(Expression::Identifier(ident)) = ident_expr && ident.has_named_root() {
                         let names = ident.names_with_brackets();
                         let should_narrow = (is_neq && is_then_branch) || (is_eq && !is_then_branch);
                         if should_narrow {
@@ -786,7 +787,7 @@ impl<'a> Analysis<'a> {
                                 if let Some(sym_idx) = self.get_symbol(&SymbolIdentifier::Name(names[0].clone()), parent_scope) {
                                     self.narrow_symbol_non_nil(sym_idx, target_scope);
                                 }
-                            } else if !ident.has_any_dynamic_bracket() {
+                            } else if !ident.has_complex_dynamic_bracket() {
                                 self.narrow_field_non_nil(&names, parent_scope, target_scope);
                             }
                         } else if names.len() == 1 {
@@ -1007,7 +1008,7 @@ impl<'a> Analysis<'a> {
                     } else {
                         None
                     };
-                    if let Some(Expression::Identifier(ident)) = ident_expr {
+                    if let Some(Expression::Identifier(ident)) = ident_expr && ident.has_named_root() {
                         let names = ident.names();
                         if names.len() == 1
                             && let Some(sym_idx) = self.get_symbol(&SymbolIdentifier::Name(names[0].clone()), parent_scope) {
@@ -1182,13 +1183,13 @@ impl<'a> Analysis<'a> {
                         } else {
                             None
                         };
-                        if let Some(Expression::Identifier(ident)) = ident_expr {
+                        if let Some(Expression::Identifier(ident)) = ident_expr && ident.has_named_root() {
                             let names = ident.names_with_brackets();
                             if names.len() == 1 {
                                 if let Some(sym_idx) = self.get_symbol(&SymbolIdentifier::Name(names[0].clone()), scope_idx) {
                                     self.narrow_symbol_strip_nil(sym_idx, scope_idx);
                                 }
-                            } else if !ident.has_any_dynamic_bracket() {
+                            } else if !ident.has_complex_dynamic_bracket() {
                                 // `if info.title == nil then return end` → info is then-type after
                                 self.narrow_field_non_nil(&names, scope_idx, scope_idx);
                             }
@@ -1281,7 +1282,7 @@ impl<'a> Analysis<'a> {
     /// Narrow the code after an exit taken unless `cond` holds: `type(x) == "table"`
     /// for `if not (type(x) == "table") then return end`. The counterpart of
     /// [`Self::analyze_early_exit_guard`], whose exit is taken when it does.
-    fn narrow_held_after_exit(&mut self, cond: &Expression<'_>, scope_idx: ScopeIndex) {
+    pub(super) fn narrow_held_after_exit(&mut self, cond: &Expression<'_>, scope_idx: ScopeIndex) {
         if let Some((inner, same)) = boolean_comparison(cond) {
             return ensure_sufficient_stack(|| if same {
                 self.narrow_held_after_exit(&inner, scope_idx);
@@ -1336,7 +1337,7 @@ impl<'a> Analysis<'a> {
                         let Expression::Identifier(ident) = other else { return };
                         let names = ident.names_with_brackets();
                         if names.len() >= 2 {
-                            if !ident.has_any_dynamic_bracket() {
+                            if !ident.has_complex_dynamic_bracket() {
                                 self.narrow_field_non_nil(&names, scope_idx, scope_idx);
                             }
                         } else if let Some(sym_idx) = names.first()
@@ -1374,6 +1375,60 @@ impl<'a> Analysis<'a> {
         }
     }
 
+    /// Defaulted-key narrowing: after `if not t[k] then k = "X" end` (or `t[k] == nil`),
+    /// `t[k]` is there if `t["X"]` is, which `Expr::AssignNarrow` decides once types
+    /// are known. `cond_expr` is the lowered condition.
+    pub(super) fn analyze_defaulted_key(&mut self, cond: &Expression<'_>, cond_expr: ExprId, block: &Block<'_>, scope_idx: ScopeIndex) {
+        let names = Self::extract_nil_guard_field(cond);
+        let (Some(root), Some(key)) = (names.first(), names.last()) else { return };
+        let Some(default) = Self::defaulted_key(block, root, key) else { return };
+        let Some(sym_idx) = self.get_symbol(&SymbolIdentifier::Name(root.clone()), scope_idx) else { return };
+        let Some(table) = self.guarded_table(cond_expr) else { return };
+        let entry = self.ir.push_expr(Expr::FieldAccess { table, field: default, field_range: None });
+        self.record_field_assignment_narrow(NarrowTarget::Field(sym_idx, names[1..].to_vec()), scope_idx, entry);
+    }
+
+    /// The string literal `block` leaves the variable of the chain segment `key` with,
+    /// when a statement of its own assigns it and none assigns the table's `root`.
+    fn defaulted_key(block: &Block<'_>, root: &str, key: &str) -> Option<String> {
+        let mut default = None;
+        for stmt in block.statements() {
+            let Statement::Assign(assign) = &stmt else { continue };
+            let targets = assign.variable_list()?.identifiers();
+            let values = assign.expression_list().map(|list| list.expressions()).unwrap_or_default();
+            for (i, target) in targets.iter().enumerate() {
+                let names = target.names_with_brackets();
+                if names.first().is_some_and(|name| name == root) {
+                    return None;
+                }
+                if let [name] = names.as_slice() && crate::ast::variable_key_segment(name) == key {
+                    default = match values.get(i) {
+                        Some(Expression::Literal(lit)) => lit.get_string()
+                            .map(|raw| raw.trim_matches(|c| c == '"' || c == '\'').to_string()),
+                        _ => None,
+                    };
+                }
+            }
+        }
+        default
+    }
+
+    /// The table `t` of the entry a lowered nil guard (`not t[k]`, `t[k] == nil`) tests.
+    fn guarded_table(&self, cond_expr: ExprId) -> Option<ExprId> {
+        let mut pending = vec![cond_expr];
+        while let Some(id) = pending.pop() {
+            match self.ir.expr(id) {
+                Expr::BracketIndex { table, .. } => return Some(*table),
+                Expr::Grouped(inner) | Expr::StripNil(inner) | Expr::StripFalsy(inner) | Expr::StripTruthy(inner)
+                | Expr::TypeFilter(inner, _) | Expr::CastRemove(inner, _) | Expr::AssignNarrow { inner, .. }
+                | Expr::UnaryOp { operand: inner, .. } => pending.push(*inner),
+                Expr::BinaryOp { lhs, rhs, .. } => pending.extend([*lhs, *rhs]),
+                _ => {}
+            }
+        }
+        None
+    }
+
     /// Extract symbols from a nil-guard condition that would be non-nil when the
     /// condition is false. Returns `(SymbolIndex, strip_falsy, var_name)` tuples.
     ///
@@ -1405,7 +1460,7 @@ impl<'a> Analysis<'a> {
                     } else {
                         None
                     };
-                    if let Some(Expression::Identifier(ident)) = ident_expr {
+                    if let Some(Expression::Identifier(ident)) = ident_expr && ident.has_named_root() {
                         let names = ident.names();
                         if names.len() == 1
                             && let Some(sym_idx) = ir.get_symbol(&SymbolIdentifier::Name(names[0].clone()), scope_idx) {
@@ -1583,7 +1638,7 @@ impl<'a> Analysis<'a> {
                     } else {
                         None
                     };
-                    if let Some(Expression::Identifier(ident)) = ident_expr {
+                    if let Some(Expression::Identifier(ident)) = ident_expr && ident.has_named_root() {
                         let names = ident.names_with_brackets();
                         if names.len() >= 2 && !ident.has_complex_dynamic_bracket() {
                             return names;
@@ -1776,13 +1831,13 @@ impl<'a> Analysis<'a> {
                         } else {
                             None
                         };
-                        if let Some(Expression::Identifier(ident)) = ident_expr {
+                        if let Some(Expression::Identifier(ident)) = ident_expr && ident.has_named_root() {
                             let names = ident.names_with_brackets();
                             if names.len() == 1 {
                                 if let Some(sym_idx) = self.get_symbol(&SymbolIdentifier::Name(names[0].clone()), scope_idx) {
                                     self.narrow_symbol_non_nil(sym_idx, scope_idx);
                                 }
-                            } else if !ident.has_any_dynamic_bracket() {
+                            } else if !ident.has_complex_dynamic_bracket() {
                                 self.try_narrow_field(&names, scope_idx);
                             }
                         }
@@ -3052,10 +3107,15 @@ impl<'a> Analysis<'a> {
             .insert(key, rhs_expr_id);
     }
 
-    /// A write to `sym_idx` itself in `scope_idx`: its field chains now read
-    /// through another table.
-    pub(super) fn forget_root_field_values(&mut self, sym_idx: SymbolIndex, scope_idx: ScopeIndex) {
-        self.forget_field_values(scope_idx, |target| matches!(target, NarrowTarget::Field(s, _) if *s == sym_idx));
+    /// A write to the variable `sym_idx` itself in `scope_idx`: its field chains now
+    /// read through another table, and the chains it's a key of (`t[k]`) another entry.
+    pub(super) fn forget_variable_field_values(&mut self, sym_idx: SymbolIndex, scope_idx: ScopeIndex) {
+        let key = match &self.ir.sym(sym_idx).id {
+            SymbolIdentifier::Name(name) => Some(crate::ast::variable_key_segment(name)),
+            _ => None,
+        };
+        self.forget_field_values(scope_idx, |target| matches!(target,
+            NarrowTarget::Field(s, chain) if *s == sym_idx || key.as_ref().is_some_and(|key| chain.contains(key))));
     }
 
     /// Record the field chains `forgotten` picks, among those with a write or
@@ -3456,8 +3516,10 @@ impl<'a> Analysis<'a> {
     /// Split two sides of a comparison into (identifier, other_expression).
     fn extract_ident_and_other<'b>(lhs: &'b Expression<'_>, rhs: &'b Expression<'_>) -> Option<(&'b crate::ast::Identifier<'b>, &'b Expression<'b>)> {
         match (lhs, rhs) {
-            (Expression::Identifier(id), _) => Some((id, rhs)),
-            (_, Expression::Identifier(id)) => Some((id, lhs)),
+            // A call or parenthesized expression has no symbol path. Its
+            // trailing field name must never resolve to a same-named local.
+            (Expression::Identifier(id), _) if id.has_named_root() => Some((id, rhs)),
+            (_, Expression::Identifier(id)) if id.has_named_root() => Some((id, lhs)),
             _ => None,
         }
     }
@@ -3621,7 +3683,7 @@ impl<'a> Analysis<'a> {
                     } else {
                         None
                     };
-                    if let Some(Expression::Identifier(ident)) = ident_expr {
+                    if let Some(Expression::Identifier(ident)) = ident_expr && ident.has_named_root() {
                         let names = ident.names();
                         let should_narrow = (is_neq && is_then_branch) || (is_eq && !is_then_branch);
                         if should_narrow && names.len() == 1
@@ -3745,11 +3807,11 @@ impl<'a> Analysis<'a> {
         let call = match call_expr { Expression::FunctionCall(c) => c, _ => unreachable!() };
         let ident = call.identifier()?;
         let names = ident.names();
-        if names.len() != 1 || names[0] != "type" { return None; }
+        if !ident.has_named_root() || names.len() != 1 || names[0] != "type" { return None; }
         let args = call.arguments()?;
         let exprs = args.expressions();
         if exprs.len() != 1 { return None; }
-        if let Expression::Identifier(arg_ident) = &exprs[0] {
+        if let Expression::Identifier(arg_ident) = &exprs[0] && arg_ident.has_named_root() {
             let arg_names = arg_ident.names();
             if arg_names.len() == 1 {
                 return self.get_symbol(&SymbolIdentifier::Name(arg_names[0].clone()), scope);
@@ -3776,11 +3838,11 @@ impl<'a> Analysis<'a> {
         let call = match call_expr { Expression::FunctionCall(c) => c, _ => unreachable!() };
         let ident = call.identifier()?;
         let names = ident.names();
-        if names.len() != 1 || names[0] != "type" { return None; }
+        if !ident.has_named_root() || names.len() != 1 || names[0] != "type" { return None; }
         let args = call.arguments()?;
         let exprs = args.expressions();
         if exprs.len() != 1 { return None; }
-        if let Expression::Identifier(arg_ident) = &exprs[0] {
+        if let Expression::Identifier(arg_ident) = &exprs[0] && arg_ident.has_named_root() {
             let arg_names = arg_ident.names();
             if arg_names.len() >= 2
                 && let Some(sym_idx) = self.get_symbol(&SymbolIdentifier::Name(arg_names[0].clone()), scope) {
@@ -3796,11 +3858,11 @@ impl<'a> Analysis<'a> {
     pub(super) fn extract_type_call_target(&self, call: &FunctionCall<'_>, scope: ScopeIndex) -> Option<SymbolIndex> {
         let ident = call.identifier()?;
         let names = ident.names();
-        if names.len() != 1 || names[0] != "type" { return None; }
+        if !ident.has_named_root() || names.len() != 1 || names[0] != "type" { return None; }
         let args = call.arguments()?;
         let exprs = args.expressions();
         if exprs.len() != 1 { return None; }
-        if let Expression::Identifier(arg_ident) = &exprs[0] {
+        if let Expression::Identifier(arg_ident) = &exprs[0] && arg_ident.has_named_root() {
             let arg_names = arg_ident.names();
             if arg_names.len() == 1 {
                 return self.get_symbol(&SymbolIdentifier::Name(arg_names[0].clone()), scope);
@@ -4662,7 +4724,7 @@ impl<'a> Analysis<'a> {
                     } else {
                         None
                     };
-                    if let Some(Expression::Identifier(ident)) = ident_expr {
+                    if let Some(Expression::Identifier(ident)) = ident_expr && ident.has_named_root() {
                         let names = ident.names();
                         if names.len() >= 2 {
                             let sym_idx = self.get_symbol(&SymbolIdentifier::Name(names[0].clone()), scope_idx)?;
@@ -4763,7 +4825,7 @@ impl<'a> Analysis<'a> {
                     } else {
                         None
                     };
-                    if let Some(Expression::Identifier(ident)) = ident_expr {
+                    if let Some(Expression::Identifier(ident)) = ident_expr && ident.has_named_root() {
                         let names = ident.names();
                         if names.len() == 1 {
                             return self.get_symbol(&SymbolIdentifier::Name(names[0].clone()), scope_idx)
@@ -5017,7 +5079,7 @@ impl<'a> Analysis<'a> {
                     } else {
                         None
                     };
-                    if let Some(Expression::Identifier(ident)) = ident_expr {
+                    if let Some(Expression::Identifier(ident)) = ident_expr && ident.has_named_root() {
                         let names = ident.names();
                         if names.len() == 1 {
                             return self.get_symbol(&SymbolIdentifier::Name(names[0].clone()), scope_idx)
@@ -5092,7 +5154,7 @@ impl<'a> Analysis<'a> {
                     } else {
                         None
                     };
-                    if let Some(Expression::Identifier(ident)) = ident_expr {
+                    if let Some(Expression::Identifier(ident)) = ident_expr && ident.has_named_root() {
                         let names = ident.names();
                         if names.len() == 1 {
                             return self.get_symbol(&SymbolIdentifier::Name(names[0].clone()), scope_idx)
@@ -5216,7 +5278,7 @@ impl<'a> Analysis<'a> {
                     } else {
                         None
                     };
-                    if let Some(Expression::Identifier(ident)) = ident_expr {
+                    if let Some(Expression::Identifier(ident)) = ident_expr && ident.has_named_root() {
                         let names = ident.names();
                         if names.len() >= 2 {
                             let sym_idx = self.get_symbol(&SymbolIdentifier::Name(names[0].clone()), scope_idx)?;

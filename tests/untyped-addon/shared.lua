@@ -13,3 +13,7 @@ function ns.Find(id) return cache[id] end
 function ns.Copy(id) return cache[id] and CopyTable(cache[id]) end
 
 ns.Options = { timer = { enabled = true } }
+
+-- Globals another file asks for before using them.
+UntypedSettings = { scale = 1 }
+CreateFrame("Frame"):SetScript("OnEvent", function() UntypedNotes = { text = "x" } end)

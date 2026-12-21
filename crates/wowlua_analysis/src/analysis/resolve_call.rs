@@ -2248,6 +2248,16 @@ impl<'a> Analysis<'a> {
             // body-scope-only lookup loses both pure-branched returns
             // (no body-scope return at all) and the branched contributions
             // to mixed body+branched returns.
+            // A `return` the fixpoint hasn't typed yet (`if f then return f end`,
+            // where a later statement of the body sets `f`) would type the call
+            // with an `any` its readers keep: the call waits for it, until nothing
+            // else resolves.
+            if !func_idx.is_external()
+                && !self.elements_settled
+                && super::queries::return_slot_partly_typed(&self.ir, &self.func(func_idx).rets, ret_index)
+            {
+                return None;
+            }
             let slot_type = super::queries::return_type_at_slot(
                 &self.ir,
                 &self.func(func_idx).rets,
@@ -2518,6 +2528,23 @@ impl<'a> Analysis<'a> {
         (projected_f_idx, class_type_param_subs)
     }
 
+    /// The signature a function literal passed for a parameter annotated `ann` has to
+    /// have, and whether that is all the parameter takes (`nil` aside) rather than the
+    /// one function of a union (`string|fun(...)`).
+    fn expected_callback_sig(&self, ann: &crate::annotations::AnnotationType) -> Option<(crate::annotations::OverloadSig, bool)> {
+        use crate::annotations::{AnnotationType, extract_fun_sig};
+        let sig = |ann: &AnnotationType| extract_fun_sig(ann, &self.ir.alias_fun_types, &self.ir.ext.alias_fun_types);
+        if let Some(sig) = sig(ann) {
+            return Some((sig, true));
+        }
+        let AnnotationType::Union(members) = ann else { return None };
+        if members.iter().any(|m| matches!(m, AnnotationType::Simple(s) if s == "function")) {
+            return None;
+        }
+        let mut sigs = members.iter().filter_map(sig);
+        sigs.next().filter(|_| sigs.next().is_none()).map(|sig| (sig, false))
+    }
+
     /// Propagate the callee's `fun()` parameter annotation types into inline
     /// function-literal arguments, enabling contextual typing of callbacks.
     fn propagate_inline_callback_params(
@@ -2537,11 +2564,14 @@ impl<'a> Analysis<'a> {
             if inline_func_idx.is_external() { continue; }
             // Get the callee's param annotation for this position
             let Some(ann) = param_annotations.get(i + self_offset) else { continue };
-            if let Some(sig) = crate::annotations::extract_fun_sig(
-                ann, &self.ir.alias_fun_types, &self.ir.ext.alias_fun_types,
-            ) {
-                // Annotation is directly a fun() type or alias — propagate params
-                for (j, param_info) in sig.params.iter().enumerate() {
+            if let Some((sig, only_function)) = self.expected_callback_sig(ann) {
+                // Annotation is a fun() type or alias — propagate params, a typed
+                // `...` (`fun(...: string)`) to every one from there on.
+                let vararg = sig.params.last().filter(|p| p.name == "..."
+                    && !matches!(&p.typ, crate::annotations::AnnotationType::Simple(s) if s.is_empty() || s == "any"));
+                let named = self.func(inline_func_idx).args.len();
+                let rest = vararg.map(|p| std::iter::repeat_n(p, named.saturating_sub(sig.params.len())));
+                for (j, param_info) in sig.params.iter().chain(rest.into_iter().flatten()).enumerate() {
                     if !self.param_untyped(inline_func_idx, j) { continue; }
                     if let Some(vt) = self.resolve_annotation_with_class_generics(
                         &param_info.typ, class_gen_context, class_type_param_subs,
@@ -2559,8 +2589,11 @@ impl<'a> Analysis<'a> {
                 // Propagate return types from fun() signature into inline function
                 if self.ir.functions[inline_func_idx.val()].return_annotations.is_empty() {
                     if sig.returns.is_empty() {
-                        // fun() with no return type — mark as explicitly void
-                        self.ir.functions[inline_func_idx.val()].explicit_void_return = true;
+                        // fun() with no return type — mark as explicitly void. One of
+                        // several types accepted (`string|fun()`) only types the params.
+                        if only_function {
+                            self.ir.functions[inline_func_idx.val()].explicit_void_return = true;
+                        }
                     } else {
                         let mut return_vts = Vec::new();
                         // Whether the last slot kept is a `...T` tail (`fun(...): ...any`),
@@ -2660,9 +2693,7 @@ impl<'a> Analysis<'a> {
             };
             if inline_func_idx.is_external() { continue; }
             let Some(ann) = param_annotations.get(i + self_offset) else { continue };
-            let Some(sig) = crate::annotations::extract_fun_sig(
-                ann, &self.ir.alias_fun_types, &self.ir.ext.alias_fun_types,
-            ) else { continue };
+            let Some((sig, _)) = self.expected_callback_sig(ann) else { continue };
             for (j, param_info) in sig.params.iter().enumerate() {
                 if param_info.name == "..." { continue; }
                 if !self.param_untyped(inline_func_idx, j) { continue; }
@@ -4764,7 +4795,7 @@ impl<'a> Analysis<'a> {
                 }
             }
             if !iter_progress { break; }
-            self.resolved_expr_cache.fill(None);
+            self.clear_expr_cache();
         }
         overall_progress
     }

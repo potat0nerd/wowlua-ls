@@ -484,6 +484,7 @@ pub(in crate::stub_gen) struct UtilTableInfo {
     /// The mixins the first branch builds this table from, when a later branch's
     /// method was left out because they provide it: the generated class declares
     /// them, so the method stays reachable even where no other stub declares them.
+    /// Also those of a mixin that only combines others and has no method of its own.
     parents: Vec<String>,
 }
 
@@ -546,6 +547,11 @@ pub(in crate::stub_gen) struct MixinScanRegexes {
     mixin: regex_lite::Regex,
     inherits: regex_lite::Regex,
     virtual_attr: regex_lite::Regex,
+    intrinsic_attr: regex_lite::Regex,
+    /// The attributes of a `<Mixin key="…" source="…" targetPartition="…"/>` element.
+    key: regex_lite::Regex,
+    source: regex_lite::Regex,
+    target_partition: regex_lite::Regex,
 }
 
 impl MixinScanRegexes {
@@ -557,6 +563,10 @@ impl MixinScanRegexes {
             mixin: regex_lite::Regex::new(r#"\bmixin\s*=\s*"([^"]+)""#).unwrap(),
             inherits: regex_lite::Regex::new(r#"\binherits\s*=\s*"([^"]+)""#).unwrap(),
             virtual_attr: regex_lite::Regex::new(r#"\bvirtual\s*=\s*"(?i:true)""#).unwrap(),
+            intrinsic_attr: regex_lite::Regex::new(r#"\bintrinsic\s*=\s*"(?i:true)""#).unwrap(),
+            key: regex_lite::Regex::new(r#"\bkey\s*=\s*"([^"]+)""#).unwrap(),
+            source: regex_lite::Regex::new(r#"\bsource\s*=\s*"([^"]+)""#).unwrap(),
+            target_partition: regex_lite::Regex::new(r#"\btargetPartition\s*=\s*"([^"]+)""#).unwrap(),
         }
     }
 }

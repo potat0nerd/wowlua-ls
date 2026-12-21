@@ -16,6 +16,12 @@ fn is_literal(expr: &Expression<'_>) -> bool {
     matches!(expr, Expression::Literal(_))
 }
 
+/// `c and x`, which makes the `or` after it an if-else: `c and x or "n" .. y` reads
+/// as it parses.
+fn is_and(expr: &Expression<'_>) -> bool {
+    matches!(expr, Expression::BinaryExpression(binary) if binary.kind() == Operator::And)
+}
+
 /// The operands of `expr` when it's arithmetic or a concatenation.
 fn arithmetic<'a>(expr: &Expression<'a>) -> Option<(Expression<'a>, Expression<'a>)> {
     let Expression::BinaryExpression(binary) = expr else { return None };
@@ -37,7 +43,7 @@ fn check_or_default(node: SyntaxNode<'_>, diags: &mut Vec<WowDiagnostic>) {
     {
         format!("({} or {})", text(&operand), text(&right))
     } else if let Some((operand, _)) = arithmetic(&right)
-        && is_literal(&operand) && arithmetic(&left).is_none()
+        && is_literal(&operand) && arithmetic(&left).is_none() && !is_and(&left)
     {
         format!("({} or {})", text(&left), text(&operand))
     } else {
