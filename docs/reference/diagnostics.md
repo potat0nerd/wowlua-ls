@@ -34,6 +34,7 @@ Complete reference of every diagnostic code. For an introduction to how diagnost
 | `nil-table-key` | Table key type annotation includes nil (`table<string?, V>`) |
 | `access-private` | Accessing `@field private` from outside |
 | `access-protected` | Accessing `@field protected` from outside hierarchy (also `_`-prefixed fields when `implicitProtectedPrefix` is enabled) |
+| `access-package` | Accessing `@field package` from a file other than the one declaring it |
 | `duplicate-index` | Duplicate keys in table constructors |
 | `redundant-value` | Extra values in assignments |
 | `unbalanced-assignments` | More variables than values in assignments, including when a function call returns fewer values than variables assigned |
@@ -51,8 +52,11 @@ Complete reference of every diagnostic code. For an introduction to how diagnost
 | `builds-field-not-self` | `@builds-field` method uses `@return ClassName` instead of `@return self` |
 | `unknown-diag-code` | Unknown code in `@diagnostic` directives |
 | `unknown-cast-variable` | `@cast` of a variable that isn't in scope |
+| `cast-type-mismatch` | `@cast` of a variable to a type none of its declared type's values have |
 | `duplicate-constructor` | Multiple `@constructor` on a single class |
 | `constructor-return` | `@constructor` with return other than `@return self` |
+| `ambiguity-1` | `a + b or 0` is `(a + b) or 0`, whose default is never used |
+| `unnecessary-assert` | `assert` of a value that is always truthy **(off by default)** |
 | `count-down-loop` | For-loop step direction doesn't match start/end |
 | `wrong-flavor-api` | API not available in all declared flavors |
 | `secret-arithmetic` | Arithmetic on a value that may be [secret](/guide/secrets) (retail) |
@@ -61,6 +65,11 @@ Complete reference of every diagnostic code. For an introduction to how diagnost
 | `secret-table-key` | Using a value that may be [secret](/guide/secrets) as a table key (retail) |
 | `secret-argument` | Passing a value that may be [secret](/guide/secrets) to an API that rejects secrets from addon code (retail) |
 | `secret-access` | Indexing (including a method call), calling, or taking the length of a value that may be [secret](/guide/secrets) (retail) |
+| `secret-any` | One of the operations above on an `any` value, or a parameter without a declared type, that no guard has proven readable (retail) **(off by default)** |
+| [`call-any`](/guide/diagnostics#call-any) | Calling a value typed `any` without establishing that it is callable **(off by default)** |
+| `index-any` | Indexing an `any` value, or a parameter without a declared type, without a `type()` check **(off by default)** |
+| `map-as-list` | Using `ipairs(map)`, `#map`, or a numeric loop counter to read a table whose keys exclude numbers. Use `pairs(map)` to visit its entries. |
+| `unchecked-index` | Using a list or dictionary element (`list[i].name`, `list[i] + 1`) without checking that it's there. A nil check, or a comparison with the list's length (`if i <= #list then`), passes, and so does an element the table's constructor lists **(off by default)** |
 | `redundant-class-generic` | Method redeclares class-level `@generic` |
 | `cannot-call` | Calling a value whose type is not callable |
 | `invalid-op` | Arithmetic, concatenation, or `<`/`>`/`<=`/`>=` applied to incompatible types (e.g. `+` on strings instead of `..`), or `#` on a value that has no length **(off by default)** |
@@ -94,6 +103,7 @@ Complete reference of every diagnostic code. For an introduction to how diagnost
 | `redundant-or` | `or` where left side is always truthy (RHS is dead code) **(off by default)** |
 | `redundant-and` | `and` where left side is always falsy (RHS is dead code) or always truthy (operator is a no-op) **(off by default)** |
 | `redundant-condition` | `if`/`elseif`/`while` condition is [provably constant](#redundant-condition) **(off by default)** |
+| `non-boolean-condition` | `if`/`elseif`/`while`/`repeat…until` condition or boolean conversion operand [isn't a `boolean`](#non-boolean-condition) **(off by default)** |
 | `implicit-nil-return` | Bare `return` in function with optional `@return` **(off by default)** |
 | `unknown-param-type` | Parameter has an unknown or `any` type **(off by default)** |
 | `unknown-return-type` | Returned value has an unknown or `any` type **(off by default)** |
@@ -143,7 +153,18 @@ Flags `if`/`elseif`/`while`/`repeat...until` conditions that are provably always
 - **Self-comparison**: `x < x` or `x > x` (always false). `<=`/`>=`/`==`/`~=` self-comparisons are left alone, since NaN breaks them.
 - **Redundant `type()` guard**: `type(x) == "number"` where `x` is already known to be a `number` (always true) or can never be a `number` (always false).
 
-Loop idioms (`while true`, `repeat...until false`) are not flagged, and neither are conditions referencing variables reassigned inside loops.
+Loop idioms (`while true`, `repeat...until false`) are not flagged, and neither are conditions referencing variables reassigned inside loops. Tests of a global that may not exist yet aren't flagged either: one only a function assigns, one another file of the workspace sets (a saved variable, a frame from XML), any global read as `_G.Name`, or one some of the project's flavors lack. The result of a function that looks something up (`return cache[id]`) isn't taken to always be there either, unless a `@return` says so.
+
+### `non-boolean-condition`
+
+Flags `if`/`elseif`/`while`/`repeat...until` conditions that rely on Lua's truthiness (everything but `nil` and `false` counts as true) instead of being a `boolean`. `if x then` must be written as the test it stands for, such as `if x ~= nil then`.
+
+- **Operands are checked one by one**: `and`, `or` and `not` don't hide a value. `if not x then`, and both sides of `if x and y then`, are flagged.
+- **`boolean` passes**: comparisons, `boolean` variables and fields, and calls returning `boolean`. So does a `boolean|secret<boolean>`, which `secret-condition` covers.
+- **`boolean?` is flagged**: `nil` and `false` are different values. Write `x == true` (or `x ~= true` for `not x`).
+- **`any` and unresolved types are flagged**: they aren't known to be a `boolean`. Annotate the value or compare it.
+
+Both `not not x` and `x and true or false` check `x` in assignments and returns. Use `x == true` or `x == false` to test for a specific boolean. For an explicit presence check, use `x ~= nil`, which accepts `false`. Ordinary fallback expressions are allowed, so `local name = custom or "default"` and `return x and x.name` aren't reported.
 
 ### `unused-function`
 
@@ -154,10 +175,15 @@ Flags function definitions that are never referenced anywhere in the workspace. 
 - Called anywhere in the workspace, including `self:Method()` calls
 - Referenced as a value (e.g. passed as a callback, stored in a variable or table)
 - Named by a string where the API takes a method name, such as `self:ScheduleTimer("OnTick", 1)` (parameters typed `keyof T`)
+- Called by that name on a value whose type isn't known (`local function refresh(row) row:Update() end`), as it may be this method
+- Named in an XML file's scripts: `<OnLoad method="OnLoad"/>`, `<OnClick function="Addon_OnClick"/>`, or inline code such as `self:GetParent():Update()`
+- Named like a game event (`function Module:PLAYER_LOGIN()`), as an event handler often calls `Module[event](Module, ...)`
+- Called by macro text in a string: `"/run MyAddon_Toggle()"`
 
 **What is skipped (not flagged):**
 
 - Functions whose name starts with `_` (convention for intentionally unused)
+- Methods explicitly marked `---@public` and handlers registered on WoW's `SlashCmdList`
 - Functions defined in library files (directories marked with `library` in `.wowluarc.json`)
 - Interface methods: if 2+ distinct tables define a method taking `self` (`function T:Method()` or `function T.Method(self)`) with the same name, those methods are treated as callbacks a framework calls. This also covers a method and its override in a subclass. Static functions such as `function Module.Reset()` are always checked and don't count toward the 2.
 
@@ -178,10 +204,14 @@ These diagnostics apply to `.toc` files only. See the [TOC Files guide](/guide/t
 
 | Alias | Maps to |
 |---|---|
-| `invisible` | `access-private`, `access-protected` |
+| `cast-local-type` | `assign-type-mismatch` |
+| `invisible` | `access-private`, `access-protected`, `access-package` |
+| `lowercase-global`, `global-element` | `create-global` |
+| `missing-global-doc` | `missing-param-annotation`, `missing-return-annotation` |
+| `no-unknown` | `unknown-param-type`, `unknown-return-type`, `unknown-local-type`, `unknown-field-type` |
 | `param-type-mismatch` | `type-mismatch` |
 | `return-type-mismatch` | `return-mismatch` |
 
-LuaLS codes with no equivalent here (e.g. `lowercase-global`, `cast-type-mismatch`,
+LuaLS codes with no equivalent here (e.g. `await-in-sync`, `spell-check`,
 `unused-label`) are accepted in `---@diagnostic` directives without an
 `unknown-diag-code` warning. They suppress nothing.

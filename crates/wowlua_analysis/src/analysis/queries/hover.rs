@@ -1,5 +1,44 @@
 use super::*;
 
+/// What a literal that doesn't show its value stands for: a hexadecimal or
+/// scientific number, or a string with escapes or with more bytes than characters.
+fn literal_hover_at(tree: &SyntaxTree, offset: u32) -> Option<HoverResult> {
+    let token = SyntaxNode::new_root(tree).token_at_offset(TextSize::from(offset)).right_biased()?;
+    let text = token.text();
+    match token.kind() {
+        SyntaxKind::Number => {
+            let hex = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X"));
+            let value = match hex {
+                // Larger ones have no exact value in Lua's doubles.
+                Some(digits) => u64::from_str_radix(digits, 16).ok().filter(|n| *n <= 1 << 53)?.to_string(),
+                None if text.contains(['e', 'E']) => {
+                    let value = text.parse::<f64>().ok().filter(|n| n.is_finite() && (*n == 0.0 || (1e-6..1e15).contains(n)))?;
+                    value.to_string()
+                }
+                None => return None,
+            };
+            Some(HoverResult { type_str: format!("(number) {text} = {value}"), doc: None })
+        }
+        SyntaxKind::String if text.starts_with(['"', '\'']) => {
+            let source = text.get(1..text.len().checked_sub(1)?)?;
+            let bytes = crate::diagnostics::unescape_string(source);
+            if bytes == source.as_bytes() && source.is_ascii() { return None; }
+            let value = String::from_utf8_lossy(&bytes);
+            let characters = value.chars().count();
+            let size = if characters == bytes.len() {
+                format!("{characters} characters")
+            } else {
+                format!("{characters} characters, {} bytes", bytes.len())
+            };
+            // A fence longer than any run of backticks in the value.
+            let longest = value.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+            let fence = "`".repeat(longest.max(2) + 1);
+            Some(HoverResult { type_str: format!("(string) {size}"), doc: Some(format!("{fence}text\n{value}\n{fence}")) })
+        }
+        _ => None,
+    }
+}
+
 impl AnalysisResult {
     pub fn hover_at(&self, tree: &SyntaxTree, offset: u32) -> Option<HoverResult> {
         let _secrecy = self.secrecy_display_at(offset);
@@ -187,13 +226,8 @@ impl AnalysisResult {
                                 has_unresolvable = true;
                             }
                         }
-                        // If the primary was a nil placeholder (skipped) and
-                        // any reassignment couldn't be resolved, the field
-                        // could hold any type — widen to Any.
-                        if has_unresolvable && skip_primary
-                            && !types.contains(&ValueType::Any)
-                        {
-                            types.push(ValueType::Any);
+                        if has_unresolvable {
+                            super::super::widen_untyped_write(&mut types, skip_primary);
                         }
                         if types.is_empty() {
                             ("?".to_string(), None, false)
@@ -454,7 +488,7 @@ impl AnalysisResult {
         if let Some(result) = self.annotation_name_hover_at(tree, offset) {
             return Some(result);
         }
-        None
+        literal_hover_at(tree, offset)
     }
 
     /// Hover on a class or alias name inside an annotation comment.
@@ -649,6 +683,7 @@ impl AnalysisResult {
             crate::annotations::Visibility::Public => "accessor",
             crate::annotations::Visibility::Private => "private accessor",
             crate::annotations::Visibility::Protected => "protected accessor",
+            crate::annotations::Visibility::Package => "package accessor",
         };
         // Format the class type the same way as hovering on the base class variable
         let table_type = ValueType::Table(Some(table_idx));

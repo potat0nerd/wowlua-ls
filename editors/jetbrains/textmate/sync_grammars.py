@@ -103,7 +103,7 @@ def main() -> None:
         delimiters = drop_comment_punctuation(grammar)
         dst.write_text(
             json.dumps(grammar, indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8",
+            encoding="utf-8", newline="\n",
         )
         print(f"{lang}: wrote {dst.relative_to(here.parent)} "
               f"({flattened} captures flattened, {delimiters} comment delimiter scopes dropped)")

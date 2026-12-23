@@ -67,6 +67,7 @@ mod locations;
 mod memory;
 mod rebuild;
 mod refactor;
+mod rewrite;
 mod scan;
 mod selection_thread;
 mod semantic_token_encoding;
@@ -621,6 +622,8 @@ pub struct WorkspaceScanResult {
     pub callback_registries: Vec<crate::annotations::CallbackRegistryDecl>,
     pub string_consts: Vec<crate::annotations::StringArrayConstDecl>,
     pub xml_bound_names: HashSet<String>,
+    /// The names XML scripts use (`XmlScanResult::script_names`).
+    pub xml_script_names: HashSet<String>,
     /// The files the scan found but couldn't read: what they declare is missing.
     pub unreadable: Vec<UnreadableFile>,
 }
@@ -656,6 +659,8 @@ struct DirectoryScanResult {
     file_string_consts: HashMap<PathBuf, Vec<crate::annotations::StringArrayConstDecl>>,
     /// Global names bound by XML (mixin table names, handler function names).
     xml_bound_names: HashSet<String>,
+    /// The names XML scripts use (`XmlScanResult::script_names`).
+    xml_script_names: HashSet<String>,
     /// The files the scan found but couldn't read (see [`WorkspaceScanResult`]).
     unreadable: Vec<UnreadableFile>,
 }
@@ -867,7 +872,7 @@ pub fn start_ls()  -> Result<(), Box<dyn Error + Sync + Send>> {
             work_done_progress_options: Default::default(),
         })),
         code_action_provider: Some(CodeActionProviderCapability::Options(CodeActionOptions {
-            code_action_kinds: Some(vec![CodeActionKind::QUICKFIX, CodeActionKind::SOURCE, CodeActionKind::REFACTOR_EXTRACT]),
+            code_action_kinds: Some(vec![CodeActionKind::QUICKFIX, CodeActionKind::SOURCE, CodeActionKind::REFACTOR_EXTRACT, CodeActionKind::REFACTOR_REWRITE]),
             ..Default::default()
         })),
         document_symbol_provider: Some(lsp_types::OneOf::Left(true)),
@@ -899,6 +904,10 @@ pub fn start_ls()  -> Result<(), Box<dyn Error + Sync + Send>> {
             workspace_diagnostics: !is_neovim,
             work_done_progress_options: Default::default(),
         })),
+        implementation_provider: Some(lsp_types::ImplementationProviderCapability::Simple(true)),
+        color_provider: Some(lsp_types::ColorProviderCapability::Simple(true)),
+        document_formatting_provider: Some(lsp_types::OneOf::Left(true)),
+        document_range_formatting_provider: Some(lsp_types::OneOf::Left(true)),
         document_on_type_formatting_provider: Some(DocumentOnTypeFormattingOptions {
             first_trigger_character: "\n".to_string(),
             more_trigger_character: None,
@@ -1057,6 +1066,7 @@ pub fn start_ls()  -> Result<(), Box<dyn Error + Sync + Send>> {
     if !scan_result.xml_bound_names.is_empty() {
         configs.set_xml_bound_globals(scan_result.xml_bound_names.clone());
     }
+    configs.set_xml_script_names(scan_result.xml_script_names.clone());
     let scan_files = scan_result.file_globals.len();
     log::debug!("Scanned workspace in {:.1?} ({} files)", scan_start.elapsed(), scan_files);
 
@@ -2380,6 +2390,7 @@ const EXTRACTED_FUNC_NAME: &str = "newFunction";
 mod tests {
     use super::*;
     use crate::annotations::{AnnotationType, Visibility};
+    use crate::lsp::uri::{test_path, test_uri};
 
     fn empty_class(name: &str) -> ClassDecl {
         ClassDecl::for_test(name)
@@ -2398,10 +2409,10 @@ mod tests {
     fn workspace_roots_union_root_uri_and_folders() {
         let resolve_workspace_roots = |root_uri, folders| prune_nested_roots(workspace_folder_paths(root_uri, folders));
         let folder = |p: &str| lsp_types::WorkspaceFolder {
-            uri: lsp_types::Uri::from_str(&format!("file://{p}")).unwrap(),
+            uri: test_uri(p),
             name: p.rsplit('/').next().unwrap().to_string(),
         };
-        let pb = PathBuf::from;
+        let pb = test_path;
 
         // rootUri absent, one folder -> that folder is the single root.
         let folders = vec![folder("/tmp/MyAddon")];
@@ -2416,14 +2427,14 @@ mod tests {
 
         // rootUri present -> primary (first), then any additional folders, deduped
         // (the folder equal to rootUri is not repeated).
-        let root_uri = lsp_types::Uri::from_str("file:///tmp/MyAddon").unwrap();
+        let root_uri = test_uri("/tmp/MyAddon");
         assert_eq!(
             resolve_workspace_roots(Some(&root_uri), Some(&two)),
             vec![pb("/tmp/MyAddon"), pb("/tmp/OtherAddon")],
         );
 
         // rootUri not among the folders -> it leads, folders follow.
-        let other_root = lsp_types::Uri::from_str("file:///tmp/Root").unwrap();
+        let other_root = test_uri("/tmp/Root");
         assert_eq!(
             resolve_workspace_roots(Some(&other_root), Some(&folders)),
             vec![pb("/tmp/Root"), pb("/tmp/MyAddon")],
@@ -3351,9 +3362,9 @@ mod tests {
         let tree = crate::syntax::parser::parse(lua_source);
         let root = crate::syntax::SyntaxNode::new_root(&tree);
 
-        let mut ws = WorkspaceState::for_test(Some(PathBuf::from("/project")));
+        let mut ws = WorkspaceState::for_test(Some(test_path("/project")));
 
-        let uri: lsp_types::Uri = "file:///project/test.lua".parse().unwrap();
+        let uri: lsp_types::Uri = test_uri("/project/test.lua");
         let scope = maybe_rebuild_workspace(&uri, root, &mut ws);
         assert!(scope.is_rebuild(), "adding @event must trigger workspace rebuild");
         // Event changes are hard to name-diff, so they force a Full warm.
@@ -3361,7 +3372,7 @@ mod tests {
         assert!(ws.ws_generation > 0, "ws_generation must be bumped after rebuild");
 
         // File's events must be stored for future change detection.
-        let stored_events = ws.ws_file_events.get(&PathBuf::from("/project/test.lua"));
+        let stored_events = ws.ws_file_events.get(&test_path("/project/test.lua"));
         assert!(stored_events.is_some(), "events must be stored in ws_file_events");
         let events = stored_events.unwrap();
         assert_eq!(events.len(), 1);
@@ -3389,14 +3400,14 @@ mod tests {
         let root = crate::syntax::SyntaxNode::new_root(&tree);
 
         // Primary root is /primary; the edited file is under the attached /secondary.
-        let mut ws = WorkspaceState::for_test(Some(PathBuf::from("/primary")));
-        ws.roots = vec![PathBuf::from("/primary"), PathBuf::from("/secondary")];
+        let mut ws = WorkspaceState::for_test(Some(test_path("/primary")));
+        ws.roots = vec![test_path("/primary"), test_path("/secondary")];
 
-        let uri: lsp_types::Uri = "file:///secondary/types.lua".parse().unwrap();
+        let uri: lsp_types::Uri = test_uri("/secondary/types.lua");
         let scope = maybe_rebuild_workspace(&uri, root, &mut ws);
         assert!(scope.is_rebuild(), "edit in a secondary workspace root must trigger a rebuild");
         assert!(
-            ws.ws_file_classes.contains_key(&PathBuf::from("/secondary/types.lua")),
+            ws.ws_file_classes.contains_key(&test_path("/secondary/types.lua")),
             "the secondary-root file's classes must be registered",
         );
     }
@@ -3411,10 +3422,10 @@ mod tests {
         let tree = crate::syntax::parser::parse(lua_source);
         let root = crate::syntax::SyntaxNode::new_root(&tree);
 
-        let mut ws = WorkspaceState::for_test(Some(PathBuf::from("/project")));
+        let mut ws = WorkspaceState::for_test(Some(test_path("/project")));
 
-        let uri: lsp_types::Uri = "file:///project/test.lua".parse().unwrap();
-        let file_path = PathBuf::from("/project/test.lua");
+        let uri: lsp_types::Uri = test_uri("/project/test.lua");
+        let file_path = test_path("/project/test.lua");
 
         // Pre-populate globals/classes/aliases so only the events path is tested.
         // (Without this, globals_changed is true because the file isn't in the map yet.)
@@ -3461,6 +3472,48 @@ mod tests {
         // The inserted function should contain the extracted function name.
         assert!(edits[0].new_text.contains(EXTRACTED_FUNC_NAME),
             "inserted text should contain function name: {}", edits[0].new_text);
+    }
+
+    /// Go to implementation lists every class below one, not just its children, and
+    /// those classes' own definitions of a method.
+    #[test]
+    fn implementations_reach_indirect_subclasses() {
+        let mut ws = WorkspaceState::for_test(None);
+        let mut documents: HashMap<String, Document> = HashMap::default();
+        let dir = std::env::temp_dir().join("wowlua-ls-implementations");
+        let base = "---@class Animal\nAnimal = {}\nfunction Animal:Speak() end\n\
+                    ---@class Dog : Animal\nDog = {}\n";
+        let below = "---@class Puppy : Dog\nPuppy = {}\nfunction Puppy:Speak() end\n\
+                     ---@class Rock\nRock = {}\nfunction Rock:Speak() end\n";
+        let uris = [("a.lua", base), ("b.lua", below)].map(|(name, text)| {
+            let path = dir.join(name);
+            let uri = crate::lsp::uri::abs_path_to_uri(&path).unwrap();
+            let tree = parse_lua(text);
+            let root = crate::syntax::SyntaxNode::new_root(&tree);
+            let (globals, _) = crate::annotations::scan_file_globals_with_synth(
+                root, Some(&path), crate::annotations::CorrelatedReturns::Skip,
+                crate::annotations::ProtectedPrefix::Explicit, &crate::annotations::CreatesGlobalMap::default());
+            let mut classes = crate::annotations::scan_all_annotations(root).classes;
+            for class in &mut classes {
+                class.def_path = Some(path.clone());
+            }
+            ws.ws_file_globals.insert(path.clone(), globals);
+            ws.ws_file_classes.insert(path, classes);
+            let analysis = analyze_lua_parsed(&uri, &ws.pre_globals, &ws.configs, &tree);
+            documents.insert(uri.to_string(), Document {
+                text: text.to_string(), pending_text: None, analysis: Some(analysis), tree: Some(tree),
+                toc: None, plugin_diags: Vec::new(), dirty: false, ws_generation: ws.ws_generation,
+                pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None, ignored: false,
+            });
+            uri
+        });
+        let found = |line, character| -> Vec<(bool, u32)> {
+            implementations_at(&uris[0], Position { line, character }, &documents, &ws).into_iter()
+                .map(|l| (l.uri == uris[1], l.range.start.line))
+                .collect()
+        };
+        assert_eq!(found(1, 2), [(false, 3), (true, 0)], "of the class: Dog, then Puppy");
+        assert_eq!(found(2, 18), [(true, 2)], "of the method: Puppy's, not Rock's");
     }
 
     // ---- Incremental-warm building blocks (Part A) ----
@@ -3771,9 +3824,9 @@ mod tests {
     fn maybe_rebuild_workspace_returns_incremental_for_class_edit() {
         // Adding a parent to a @class must produce an Incremental scope naming the
         // edited class (mirrors the TimeUtil osdateparam edit that motivated this).
-        let mut ws = WorkspaceState::for_test(Some(PathBuf::from("/project")));
-        let uri: lsp_types::Uri = "file:///project/test.lua".parse().unwrap();
-        let file_path = PathBuf::from("/project/test.lua");
+        let mut ws = WorkspaceState::for_test(Some(test_path("/project")));
+        let uri: lsp_types::Uri = test_uri("/project/test.lua");
+        let file_path = test_path("/project/test.lua");
 
         // Seed the file with a class that has no parent.
         let src1 = "---@class TimeParts\n---@field year number\nlocal x = 1\n";
@@ -3803,9 +3856,9 @@ mod tests {
     /// fields its methods write would drop out of the workspace until restart.
     #[test]
     fn too_deep_code_keeps_the_files_instance_fields() {
-        let mut ws = WorkspaceState::for_test(Some(PathBuf::from("/project")));
-        let uri: lsp_types::Uri = "file:///project/test.lua".parse().unwrap();
-        let file_path = PathBuf::from("/project/test.lua");
+        let mut ws = WorkspaceState::for_test(Some(test_path("/project")));
+        let uri: lsp_types::Uri = test_uri("/project/test.lua");
+        let file_path = test_path("/project/test.lua");
         let class = "---@class Counter\nlocal Counter = {}\nfunction Counter:Reset() self.count = 0 end\n";
         let rebuild = |ws: &mut WorkspaceState, src: &str| {
             let tree = crate::syntax::parser::parse(src);
@@ -3826,8 +3879,8 @@ mod tests {
     fn secret_annotation_edits_trigger_rebuild() {
         // A `@secret-*` edit changes other files' analysis (guard narrowing,
         // exemptions, payload hover), so `globals_match`/`events_match` must see it.
-        let mut ws = WorkspaceState::for_test(Some(PathBuf::from("/project")));
-        let uri: lsp_types::Uri = "file:///project/test.lua".parse().unwrap();
+        let mut ws = WorkspaceState::for_test(Some(test_path("/project")));
+        let uri: lsp_types::Uri = test_uri("/project/test.lua");
         let mut rebuild = |src: String| {
             let tree = crate::syntax::parser::parse(&src);
             maybe_rebuild_workspace(&uri, crate::syntax::SyntaxNode::new_root(&tree), &mut ws)
@@ -3906,8 +3959,8 @@ mod tests {
         // entry) keeps `fields` identical but stops it being a scan-inferred
         // placeholder, which changes where other files' deep method definitions
         // (`function C.cache.f()`) land.
-        let mut ws = WorkspaceState::for_test(Some(PathBuf::from("/project")));
-        let uri: lsp_types::Uri = "file:///project/test.lua".parse().unwrap();
+        let mut ws = WorkspaceState::for_test(Some(test_path("/project")));
+        let uri: lsp_types::Uri = test_uri("/project/test.lua");
         let mut rebuild = |src: &str| {
             let tree = crate::syntax::parser::parse(src);
             maybe_rebuild_workspace(&uri, crate::syntax::SyntaxNode::new_root(&tree), &mut ws)
@@ -3930,8 +3983,8 @@ mod tests {
     fn ctor_instance_field_edits_trigger_rebuild() {
         // A field a constructor sets on its `setmetatable` instance is a field of the
         // instance's class, though the file never writes through `self`.
-        let mut ws = WorkspaceState::for_test(Some(PathBuf::from("/project")));
-        let uri: lsp_types::Uri = "file:///project/test.lua".parse().unwrap();
+        let mut ws = WorkspaceState::for_test(Some(test_path("/project")));
+        let uri: lsp_types::Uri = test_uri("/project/test.lua");
         let mut rebuild = |src: &str| {
             let tree = crate::syntax::parser::parse(src);
             maybe_rebuild_workspace(&uri, crate::syntax::SyntaxNode::new_root(&tree), &mut ws)
@@ -3955,8 +4008,8 @@ mod tests {
     fn ctor_element_edits_trigger_rebuild() {
         // A global constructor's positional and `[key]` entries decide what other
         // files read through a dynamic index, though the scan keeps only named ones.
-        let mut ws = WorkspaceState::for_test(Some(PathBuf::from("/project")));
-        let uri: lsp_types::Uri = "file:///project/test.lua".parse().unwrap();
+        let mut ws = WorkspaceState::for_test(Some(test_path("/project")));
+        let uri: lsp_types::Uri = test_uri("/project/test.lua");
         let mut rebuild = |src: &str| {
             let tree = crate::syntax::parser::parse(src);
             maybe_rebuild_workspace(&uri, crate::syntax::SyntaxNode::new_root(&tree), &mut ws)
@@ -3973,8 +4026,8 @@ mod tests {
         // A field's call binds its callee's generics from the arguments the scan
         // names, so renaming one rebuilds; a global's call records none, so the
         // same edit there doesn't.
-        let mut ws = WorkspaceState::for_test(Some(PathBuf::from("/project")));
-        let uri: lsp_types::Uri = "file:///project/test.lua".parse().unwrap();
+        let mut ws = WorkspaceState::for_test(Some(test_path("/project")));
+        let uri: lsp_types::Uri = test_uri("/project/test.lua");
         let mut rebuild = |src: &str| {
             let tree = crate::syntax::parser::parse(src);
             maybe_rebuild_workspace(&uri, crate::syntax::SyntaxNode::new_root(&tree), &mut ws)
@@ -3994,8 +4047,8 @@ mod tests {
     #[test]
     fn narrowing_annotation_edits_trigger_rebuild() {
         // `@type-narrows` and `@narrows-arg` narrow at call sites in other files.
-        let mut ws = WorkspaceState::for_test(Some(PathBuf::from("/project")));
-        let uri: lsp_types::Uri = "file:///project/test.lua".parse().unwrap();
+        let mut ws = WorkspaceState::for_test(Some(test_path("/project")));
+        let uri: lsp_types::Uri = test_uri("/project/test.lua");
         let mut rebuild = |src: String| {
             let tree = crate::syntax::parser::parse(&src);
             maybe_rebuild_workspace(&uri, crate::syntax::SyntaxNode::new_root(&tree), &mut ws)
@@ -4012,8 +4065,8 @@ mod tests {
     fn noreturn_edits_trigger_rebuild() {
         // Whether a call to the function leaves its block is decided in the
         // calling file, so adding or removing `@noreturn` must rebuild.
-        let mut ws = WorkspaceState::for_test(Some(PathBuf::from("/project")));
-        let uri: lsp_types::Uri = "file:///project/test.lua".parse().unwrap();
+        let mut ws = WorkspaceState::for_test(Some(test_path("/project")));
+        let uri: lsp_types::Uri = test_uri("/project/test.lua");
         let mut rebuild = |src: String| {
             let tree = crate::syntax::parser::parse(&src);
             maybe_rebuild_workspace(&uri, crate::syntax::SyntaxNode::new_root(&tree), &mut ws)
@@ -4034,8 +4087,8 @@ mod tests {
     #[test]
     fn returns_enum_edits_trigger_rebuild() {
         // A `@returns-enum` call's argument values are the members other files see.
-        let mut ws = WorkspaceState::for_test(Some(PathBuf::from("/project")));
-        let uri: lsp_types::Uri = "file:///project/test.lua".parse().unwrap();
+        let mut ws = WorkspaceState::for_test(Some(test_path("/project")));
+        let uri: lsp_types::Uri = test_uri("/project/test.lua");
         let mut rebuild = |src: String| {
             let tree = crate::syntax::parser::parse(&src);
             maybe_rebuild_workspace(&uri, crate::syntax::SyntaxNode::new_root(&tree), &mut ws)
@@ -4072,8 +4125,8 @@ mod tests {
     fn ctor_method_edits_trigger_rebuild() {
         // A constructor's function entries are methods other files call, so
         // editing one's signature must rebuild.
-        let mut ws = WorkspaceState::for_test(Some(PathBuf::from("/project")));
-        let uri: lsp_types::Uri = "file:///project/test.lua".parse().unwrap();
+        let mut ws = WorkspaceState::for_test(Some(test_path("/project")));
+        let uri: lsp_types::Uri = test_uri("/project/test.lua");
         let mut rebuild = |src: String| {
             let tree = crate::syntax::parser::parse(&src);
             maybe_rebuild_workspace(&uri, crate::syntax::SyntaxNode::new_root(&tree), &mut ws)
@@ -4090,8 +4143,8 @@ mod tests {
     fn table_ctor_entry_edits_trigger_rebuild() {
         // A global table's constructor entries are its fields in other files, so
         // editing one must rebuild; moving the constructor must not.
-        let mut ws = WorkspaceState::for_test(Some(PathBuf::from("/project")));
-        let uri: lsp_types::Uri = "file:///project/test.lua".parse().unwrap();
+        let mut ws = WorkspaceState::for_test(Some(test_path("/project")));
+        let uri: lsp_types::Uri = test_uri("/project/test.lua");
         let mut rebuild = |src: &str| {
             let tree = crate::syntax::parser::parse(src);
             maybe_rebuild_workspace(&uri, crate::syntax::SyntaxNode::new_root(&tree), &mut ws)
@@ -4117,9 +4170,9 @@ mod tests {
     fn maybe_rebuild_workspace_refreshes_callback_registries() {
         // Editing a `GenerateCallbackEvents(...)` event list must refresh the
         // per-file callback-registry map (so completion/validation aren't stale).
-        let mut ws = WorkspaceState::for_test(Some(PathBuf::from("/project")));
-        let uri: lsp_types::Uri = "file:///project/reg.lua".parse().unwrap();
-        let file_path = PathBuf::from("/project/reg.lua");
+        let mut ws = WorkspaceState::for_test(Some(test_path("/project")));
+        let uri: lsp_types::Uri = test_uri("/project/reg.lua");
+        let file_path = test_path("/project/reg.lua");
 
         let src1 = "---@generates-events 1 Event\nfunction Reg:GenerateCallbackEvents(events) end\nReg:GenerateCallbackEvents({ \"Foo\" })\n";
         let tree1 = crate::syntax::parser::parse(src1);
@@ -4935,14 +4988,14 @@ end
     /// dirty docs (post-rebuild warming) still batch.
     #[test]
     fn batch_analyze_skips_documents_with_pending_edits() {
-        let mut ws = WorkspaceState::for_test(Some(PathBuf::from("/project")));
+        let mut ws = WorkspaceState::for_test(Some(test_path("/project")));
 
         // Three trivial dirty docs, seeded into the ws scan maps so `would_rebuild`
         // is false (the only other reason `try_batch_analyze` bails). Trivial content
         // scans to empty globals/classes/aliases regardless of synth/protected config,
         // so the seed matches whatever the batch recomputes.
         let mut documents: HashMap<String, Document> = HashMap::default();
-        let uris: Vec<String> = (0..3).map(|i| format!("file:///project/f{i}.lua")).collect();
+        let uris: Vec<String> = (0..3).map(|i| test_uri(&format!("/project/f{i}.lua")).to_string()).collect();
         for uri_str in &uris {
             let uri: lsp_types::Uri = uri_str.parse().unwrap();
             let path = uri_to_abs_path(&uri).unwrap();
@@ -5000,10 +5053,10 @@ end
     /// flag once it reconciles the file.
     #[test]
     fn batch_analyze_skips_edited_docs_with_consumed_pending_text() {
-        let mut ws = WorkspaceState::for_test(Some(PathBuf::from("/project")));
+        let mut ws = WorkspaceState::for_test(Some(test_path("/project")));
 
         let mut documents: HashMap<String, Document> = HashMap::default();
-        let uris: Vec<String> = (0..3).map(|i| format!("file:///project/f{i}.lua")).collect();
+        let uris: Vec<String> = (0..3).map(|i| test_uri(&format!("/project/f{i}.lua")).to_string()).collect();
         let mut paths: Vec<PathBuf> = Vec::new();
         for uri_str in &uris {
             let uri: lsp_types::Uri = uri_str.parse().unwrap();
@@ -5073,7 +5126,7 @@ end
     /// one, which `maybe_rebuild_workspace` never reaches.)
     #[test]
     fn did_close_removes_edited_flag() {
-        let mut ws = WorkspaceState::for_test(Some(PathBuf::from("/project")));
+        let mut ws = WorkspaceState::for_test(Some(test_path("/project")));
         let (connection, _client_conn) = Connection::memory();
         let client = ClientSupport::default();
         let bg = BackgroundChannels {
@@ -5083,7 +5136,7 @@ end
         };
         let mut progress_counter = 0i32;
 
-        let uri: lsp_types::Uri = "file:///project/f.lua".parse().unwrap();
+        let uri: lsp_types::Uri = test_uri("/project/f.lua");
         let path = uri_to_abs_path(&uri).unwrap();
         let mut documents: HashMap<String, Document> = HashMap::default();
         documents.insert(uri.to_string(), Document {
@@ -5119,7 +5172,7 @@ end
     /// it back until the next file.
     #[test]
     fn completion_drained_behind_an_edit_sees_the_edit() {
-        let mut ws = WorkspaceState::for_test(Some(PathBuf::from("/project")));
+        let mut ws = WorkspaceState::for_test(Some(test_path("/project")));
         let (server, client) = Connection::memory();
         let client_support = ClientSupport::default();
         let bg = BackgroundChannels {
@@ -5129,7 +5182,7 @@ end
         };
         let mut progress_counter = 0i32;
 
-        let uri: lsp_types::Uri = "file:///project/f.lua".parse().unwrap();
+        let uri: lsp_types::Uri = test_uri("/project/f.lua");
         let text = "local settings = { alpha = 1 }\n";
         let tree = parse_lua(text);
         let analysis = analyze_lua_parsed(&uri, &ws.pre_globals, &ws.configs, &tree);
@@ -5824,8 +5877,8 @@ end
     /// show, isn't.
     #[test]
     fn display_text_edits_refresh_without_rebuild() {
-        let mut ws = WorkspaceState::for_test(Some(PathBuf::from("/project")));
-        let uri: lsp_types::Uri = "file:///project/ledger.lua".parse().unwrap();
+        let mut ws = WorkspaceState::for_test(Some(test_path("/project")));
+        let uri: lsp_types::Uri = test_uri("/project/ledger.lua");
         let scan = |src: &str, ws: &mut WorkspaceState| {
             let tree = crate::syntax::parser::parse(src);
             maybe_rebuild_workspace(&uri, crate::syntax::SyntaxNode::new_root(&tree), ws)

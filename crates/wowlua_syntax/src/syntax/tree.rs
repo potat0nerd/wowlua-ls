@@ -491,6 +491,23 @@ impl TreeBuilder {
         self.node_stack.push((new_id, wrapped, true));
     }
 
+    /// The kind and extent of the last node added to the current one.
+    pub fn last_node(&self) -> Option<(SyntaxKind, u32, u32)> {
+        let (_, children, _) = self.node_stack.last()?;
+        children.iter().rev().find_map(|child| match child {
+            Child::Node(id) => {
+                let node = &self.nodes[id.0 as usize];
+                Some((node.kind, node.start, node.end))
+            }
+            Child::Token(_) => None,
+        })
+    }
+
+    /// How many errors were recorded so far.
+    pub fn error_count(&self) -> usize {
+        self.errors.len()
+    }
+
     /// Record a parse error.
     pub fn error(&mut self, start: u32, end: u32, message: String) {
         self.errors.push(ParseError { start, end, message, kind: ParseErrorKind::Syntax });

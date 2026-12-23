@@ -131,14 +131,15 @@ local fwdAnyInline ---@type any
 local strLocal = passthrough(nil)
 _consume(strLocal)
 
--- Fires on a reassignment with the assigned value's type: the annotation says `number`.
+-- No fire on a reassignment either: the variable holds what it's declared as,
+-- like its first value (`strLocal`).
 ---@return any
 local function anyValue() end
 -- ^ diag: unknown-return-type ~return value 1 is annotated `any`
 ---@type number
 local annotatedNum = 1
 annotatedNum = anyValue()
--- ^ diag: unknown-local-type ~has type `any`
+_consume(annotatedNum)
 
 -- Fires: an `@as any` cast isn't an annotation of the local.
 local cast = 5 --[[@as any]]

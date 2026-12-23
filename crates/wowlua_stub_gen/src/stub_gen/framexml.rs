@@ -1600,8 +1600,9 @@ pub(in crate::stub_gen) fn scan_framexml_utility_tables(ui_source_dirs: &[&Path]
 
     // Scan each file into a local map in parallel, then fold with the same
     // dedup semantics (rayon preserves path order in collect). Each file also
-    // yields its tables' mixin parents.
-    type Partial = (HashMap<String, UtilTableInfo>, Vec<(String, Vec<String>)>);
+    // yields its tables' mixin parents, and whether an inline table gives the table
+    // members besides.
+    type Partial = (HashMap<String, UtilTableInfo>, Vec<(String, Vec<String>, bool)>);
     let partials: Vec<Partial> = lua_files.par_iter().map(|path| {
         let mut tables: HashMap<String, UtilTableInfo> = HashMap::default();
         let mut parents = Vec::new();
@@ -1616,7 +1617,8 @@ pub(in crate::stub_gen) fn scan_framexml_utility_tables(ui_source_dirs: &[&Path]
                 .map(str::to_string)
                 .collect();
             if !mixins.is_empty() {
-                parents.push((cap[1].to_string(), mixins));
+                let members_inline = content[cap.get(0).unwrap().end()..].starts_with('{');
+                parents.push((cap[1].to_string(), mixins, members_inline));
             }
         }
 
@@ -1671,11 +1673,21 @@ pub(in crate::stub_gen) fn scan_framexml_utility_tables(ui_source_dirs: &[&Path]
         (tables, parents)
     }).collect();
 
+    // Mixins that are nothing but others combined (`FooInboundMixin =
+    // CreateFromMixins(FooSharedMixin);`, no method of their own), by the first
+    // definition: their class is their parents'.
+    let mut combined: HashMap<String, Vec<String>> = HashMap::default();
+    for (name, mixins, members_inline) in partials.iter().flat_map(|(_, parents)| parents) {
+        if name.ends_with("Mixin") && !members_inline {
+            combined.entry(name.clone()).or_insert_with(|| mixins.clone());
+        }
+    }
+
     // The first branch's mixin parents, and the method names each of its tables defines.
     let mut first_parents: HashMap<String, Vec<String>> = HashMap::default();
     let mut first_methods: HashMap<String, HashSet<String>> = HashMap::default();
     for (file_tables, file_parents) in &partials[..first_branch_files] {
-        for (name, mixins) in file_parents {
+        for (name, mixins, _) in file_parents {
             let list = first_parents.entry(name.clone()).or_default();
             for mixin in mixins {
                 if !list.contains(mixin) {
@@ -1743,6 +1755,14 @@ pub(in crate::stub_gen) fn scan_framexml_utility_tables(ui_source_dirs: &[&Path]
                     info.factory_closures.push(f);
                 }
             }
+        }
+    }
+
+    for (name, parents) in combined {
+        let info = tables.entry(name).or_default();
+        if info.methods.is_empty() && info.factory_closures.is_empty() && info.parents.is_empty() {
+            info.is_mixin = true;
+            info.parents = parents;
         }
     }
 

@@ -551,6 +551,57 @@ pub(super) fn handle_request(
                 send_response(connection, id, &result);
             }
         }
+        "textDocument/implementation" => {
+            if let Ok((id, params)) = cast_req::<request::GotoImplementation>(req) {
+                let uri = params.text_document_position_params.text_document.uri;
+                let position = params.text_document_position_params.position;
+                let docs: &HashMap<String, Document> = documents;
+                let mut locations = implementations_at(&uri, position, docs, ws);
+                if locations.is_empty() {
+                    // Nothing overrides it, so it's its own implementation.
+                    let result = with_doc_at_position(docs, &uri, position, |doc, tree, analysis, offset| {
+                        let defs = analysis.definitions_at(tree, offset);
+                        definition_results_to_response(&defs, &uri, doc, docs, false, offset)
+                    });
+                    match result {
+                        Some(GotoDefinitionResponse::Scalar(location)) => locations.push(location),
+                        Some(GotoDefinitionResponse::Array(found)) => locations = found,
+                        _ => {}
+                    }
+                }
+                send_response(connection, id, &GotoDefinitionResponse::Array(locations));
+            }
+        }
+        "textDocument/documentColor" => {
+            if let Ok((id, params)) = cast_req::<request::DocumentColor>(req) {
+                let result = documents.get(&params.text_document.uri.to_string())
+                    .filter(|doc| doc.has_editor_text())
+                    .map(document_colors)
+                    .unwrap_or_default();
+                send_response(connection, id, &result);
+            }
+        }
+        "textDocument/colorPresentation" => {
+            if let Ok((id, params)) = cast_req::<request::ColorPresentationRequest>(req) {
+                let result: Vec<lsp_types::ColorPresentation> = documents.get(&params.text_document.uri.to_string())
+                    .filter(|doc| doc.has_editor_text())
+                    .and_then(|doc| color_presentation(doc, params.range, params.color))
+                    .into_iter().collect();
+                send_response(connection, id, &result);
+            }
+        }
+        "textDocument/formatting" => {
+            if let Ok((id, params)) = cast_req::<request::Formatting>(req) {
+                let result = format_document(&params.text_document.uri, &params.options, None, documents, ws);
+                send_response(connection, id, &result);
+            }
+        }
+        "textDocument/rangeFormatting" => {
+            if let Ok((id, params)) = cast_req::<request::RangeFormatting>(req) {
+                let result = format_document(&params.text_document.uri, &params.options, Some(params.range), documents, ws);
+                send_response(connection, id, &result);
+            }
+        }
         "textDocument/hover" => {
             if let Ok((id, params)) = cast_req::<request::HoverRequest>(req) {
                 let uri = params.text_document_position_params.text_document.uri;
@@ -1029,6 +1080,8 @@ pub(super) fn handle_request(
                     for_variable_types: ws.configs.hint_for_variable_types_for(&file_path),
                     parameter_types: ws.configs.hint_parameter_types_for(&file_path),
                     chained_return_types: ws.configs.hint_chained_return_types_for(&file_path),
+                    array_indexes: ws.configs.hint_array_indexes_for(&file_path),
+                    semicolons: ws.configs.hint_semicolons_for(&file_path),
                 };
 
                 let result: Option<Vec<lsp_types::InlayHint>> = documents.get(&uri.to_string())
@@ -1082,10 +1135,11 @@ pub(super) fn handle_request(
                                 Some(lsp_types::InlayHint {
                                     position,
                                     label: lsp_types::InlayHintLabel::String(h.label),
-                                    kind: Some(match h.kind {
-                                        InlayHintKindTag::Parameter => lsp_types::InlayHintKind::PARAMETER,
-                                        InlayHintKindTag::Type => lsp_types::InlayHintKind::TYPE,
-                                    }),
+                                    kind: match h.kind {
+                                        InlayHintKindTag::Parameter => Some(lsp_types::InlayHintKind::PARAMETER),
+                                        InlayHintKindTag::Type => Some(lsp_types::InlayHintKind::TYPE),
+                                        InlayHintKindTag::Other => None,
+                                    },
                                     padding_left: Some(h.padding_left),
                                     padding_right: Some(h.padding_right),
                                     text_edits: None,
@@ -1273,6 +1327,68 @@ pub(super) fn handle_request(
     } else {
         log::debug!("Request {} took {:.1?}", method, elapsed);
     }
+}
+
+/// The edits formatting a document, or the lines `range` covers. `None` when
+/// formatting is off for the file, or the file has syntax errors.
+fn format_document(
+    uri: &lsp_types::Uri,
+    options: &lsp_types::FormattingOptions,
+    range: Option<Range>,
+    documents: &HashMap<String, Document>,
+    ws: &WorkspaceState,
+) -> Option<Vec<lsp_types::TextEdit>> {
+    let doc = documents.get(&uri.to_string()).filter(|doc| doc.has_editor_text() && doc.toc.is_none())?;
+    if !ws.configs.format_enable_for(&uri_to_abs_path(uri).unwrap_or_default()) {
+        return None;
+    }
+    let text = doc.pending_text.as_deref().unwrap_or(&doc.text);
+    let options = crate::lsp::formatting::FormatOptions {
+        tab_size: options.tab_size.max(1) as usize,
+        insert_spaces: options.insert_spaces,
+        insert_final_newline: options.insert_final_newline.unwrap_or(true),
+    };
+    let lines = range.map(|range| {
+        // A selection ending before a line's first character leaves that line out.
+        let ends_before = range.end.character == 0 && range.end.line > range.start.line;
+        (range.start.line as usize, range.end.line as usize - usize::from(ends_before))
+    });
+    let edits = crate::lsp::formatting::format_edits(text, options, lines)?;
+    let numbers = crate::lsp::SafeLinePositions::new(text);
+    Some(edits.into_iter().map(|edit| lsp_types::TextEdit {
+        range: numbers.lsp_range(edit.start, edit.end, use_utf8()),
+        new_text: edit.new_text,
+    }).collect())
+}
+
+fn document_colors(doc: &Document) -> Vec<lsp_types::ColorInformation> {
+    let text = doc.pending_text.as_deref().unwrap_or(&doc.text);
+    let spans = if doc.toc.is_some() {
+        crate::lsp::document_color::colors_in_text(text)
+    } else if let Some(tree) = doc.tree.as_ref().filter(|_| doc.pending_text.is_none()) {
+        crate::lsp::document_color::colors_in_lua(tree)
+    } else {
+        crate::lsp::document_color::colors_in_lua(&parse_lua(text))
+    };
+    let numbers = crate::lsp::SafeLinePositions::new(text);
+    spans.into_iter().map(|span| {
+        let [red, green, blue, alpha] = span.rgba;
+        lsp_types::ColorInformation {
+            range: numbers.lsp_range(span.start, span.end, use_utf8()),
+            color: lsp_types::Color { red, green, blue, alpha },
+        }
+    }).collect()
+}
+
+/// `color` as the text to put at `range`, in the form of the color there now.
+fn color_presentation(doc: &Document, range: Range, color: lsp_types::Color) -> Option<lsp_types::ColorPresentation> {
+    let text = doc.pending_text.as_deref().unwrap_or(&doc.text);
+    let offset = |p: Position| crate::lsp::lsp_position_to_offset(text, p.line, p.character, use_utf8()) as usize;
+    let (start, end) = (offset(range.start), offset(range.end));
+    let existing = text.get(start..end)?;
+    let escape = text[..start].ends_with("|c");
+    let label = crate::lsp::document_color::color_text(existing, escape, [color.red, color.green, color.blue, color.alpha]);
+    Some(lsp_types::ColorPresentation { label, ..Default::default() })
 }
 
 /// Handle an LSP notification (didChange, didOpen, didSave, didClose).
@@ -2101,6 +2217,7 @@ pub(super) fn rescan_workspace_from_disk(
         file_callback_registries,
         file_string_consts,
         xml_bound_names: _,
+        xml_script_names: _,
         unreadable,
     } = scan_directory_tracked(
         &ws.roots,

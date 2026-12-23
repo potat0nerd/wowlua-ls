@@ -68,6 +68,14 @@ impl DiagnosticPass for InvalidOp {
             if analysis.resolve_expr_type(site.expr_id).is_some() && !erroring_concat && !erroring_arithmetic { continue; }
             // Permissive types (Any, TypeVariable) — skip to avoid noise
             if is_type_permissive(&lhs_type) || is_type_permissive(&rhs_type) { continue; }
+            // A parameter typed from how the body uses it: the operation is part of
+            // what the type was guessed from.
+            if [lhs, rhs].iter().any(|&operand| {
+                matches!(analysis.expr(super::unwrap_to_inner_expr(&analysis.ir, operand)),
+                    Expr::SymbolRef(sym, _) if analysis.ir.body_typed_params.contains(sym))
+            }) {
+                continue;
+            }
 
             let sym = op_symbol(op);
             let lhs_str = analysis.format_type_depth(&lhs_type, 1);

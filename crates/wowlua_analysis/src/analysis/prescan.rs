@@ -1228,7 +1228,8 @@ impl<'a> Analysis<'a> {
                     let Some(expr_list) = la.expression_list() else { continue };
                     let names = name_list.names();
                     let exprs = expr_list.expressions();
-                    if names.len() != 1 || exprs.len() != 1 { continue; }
+                    // `local lib, oldMinor = LibStub:NewLibrary(...)`: the first is the class.
+                    if names.is_empty() || exprs.len() != 1 { continue; }
                     let Expression::FunctionCall(c) = &exprs[0] else { continue };
                     (Some(names[0].clone()), *c)
                 }
@@ -1303,7 +1304,12 @@ impl<'a> Analysis<'a> {
             let backtick_positions =
                 collect_defclass_backtick_positions(func, is_method_call, defclass_name, lib_method.is_none());
 
-            let Some((class_name, _)) = addon_name_arg.class_name_at(&call_args, &backtick_positions) else { continue };
+            let Some((class_name, _)) = addon_name_arg.class_name_at(&call_args, &backtick_positions)
+                // As in `scan_defclass_calls`.
+                .filter(|(name, _)| !name.is_empty())
+            else {
+                continue;
+            };
 
             let constraint_table = func.generics.iter()
                 .find(|(n, _)| n == defclass_name)
@@ -2454,6 +2460,23 @@ impl<'a> Analysis<'a> {
                 }
             }
             AnnotationType::Union(members) => {
+                // `` `T` | FrameType ``: a literal the case-insensitive enum beside the
+                // name spells another way (`"FRAME"`) names that member's class.
+                if let Some(literal) = self.ir.string_literals.get(&arg_expr_id).cloned() {
+                    for member in members {
+                        let AnnotationType::Backtick(inner) = member else { continue };
+                        let AnnotationType::Simple(name) = inner.as_ref() else { continue };
+                        if !generic_names.contains(name) { continue; }
+                        let class = members.iter()
+                            .filter(|m| matches!(m, AnnotationType::Simple(_)))
+                            .find_map(|m| self.resolve_annotation_type_mut(m)?.case_insensitive_spelling(&literal))
+                            .and_then(|spelling| self.ir.classes.get(&spelling).copied());
+                        if let Some(class) = class {
+                            subs.insert(name.clone(), ValueType::Table(Some(class)));
+                            return;
+                        }
+                    }
+                }
                 // Try every union alternative. Each member may bind a different
                 // generic (e.g. `(fun(): T) | U` binds T from a function arg, U
                 // from a non-function arg), so we don't short-circuit.
@@ -2625,6 +2648,7 @@ impl<'a> Analysis<'a> {
                 // binding benefits from exact types rather than broadened categories.
                 Self::union_of(self.written_element_types(idx, true)?)
             }
+            ValueType::Table(None) => Some(ValueType::Any),
             // A list carried across files inline (`TableShape` container).
             ValueType::TableShape(shape) => shape.value_type.map(|vt| *vt),
             // Union of array types: e.g. string[] | ItemKey[] → string | ItemKey.
@@ -2681,6 +2705,9 @@ impl<'a> Analysis<'a> {
     /// [`Self::map_facet_table_indices`] for the containers carried across
     /// files inline (`TableShape`): their (key, value) types.
     fn map_facet_shape_types(arg_type: &ValueType) -> Vec<(ValueType, ValueType)> {
+        if matches!(arg_type, ValueType::Table(None)) {
+            return vec![(ValueType::Union(vec![ValueType::Number, ValueType::String(None)]), ValueType::Any)];
+        }
         let mut shapes = Vec::new();
         arg_type.collect_shape_containers(&mut shapes);
         if matches!(arg_type, ValueType::Intersection(_)) && shapes.iter().any(|s| s.is_map()) {

@@ -39,6 +39,15 @@ pub struct Parser<'a> {
     lexer: lexer::Lexer<'a>,
     builder: TreeBuilder,
     peek: Option<Tok>,
+    /// Whether the code being parsed is in a loop of its function, for `break`.
+    in_loop: bool,
+    /// Whether the function being parsed takes `...`, as a file does.
+    takes_varargs: bool,
+    /// Where a name that Lua reads as `obj.`'s on the line above starts. It's
+    /// parsed as a statement of its own, for what is typed above another line.
+    name_after_dot: Option<u32>,
+    /// Where the last expression that isn't a statement ended.
+    not_a_statement: Option<u32>,
 }
 
 impl<'a> Parser<'a> {
@@ -48,6 +57,10 @@ impl<'a> Parser<'a> {
             lexer: lexer::Lexer::new(text),
             builder: TreeBuilder::new(text.to_string()),
             peek: None,
+            in_loop: false,
+            takes_varargs: true,
+            name_after_dot: None,
+            not_a_statement: None,
         }
     }
 
@@ -76,6 +89,22 @@ impl<'a> Parser<'a> {
                 LexError::UnterminatedComment => {
                     self.builder.error(raw.start, self.text.len() as u32,
                         "unterminated comment, expected closing `]]`".to_string());
+                }
+                LexError::EscapeTooLarge => {
+                    self.builder.error(raw.start, raw.end, "escape sequence too large: `\\255` is the highest".to_string());
+                }
+                LexError::NestedLongBracket => {
+                    self.builder.error(raw.start, raw.end, "`[[` can't be inside `[[…]]`; use `[=[…]=]` around it".to_string());
+                }
+                LexError::NonAscii => {
+                    let text = &self.text[raw.start as usize..raw.end as usize];
+                    let message = match text.chars().next() {
+                        Some(space) if raw.kind == SK::Whitespace => {
+                            format!("U+{:04X} isn't a space to Lua; use an ordinary one", u32::from(space))
+                        }
+                        _ => format!("`{text}` can't be a name: Lua's names are ASCII letters, digits and `_`"),
+                    };
+                    self.builder.error(raw.start, raw.end, message);
                 }
             }
         }
@@ -164,6 +193,33 @@ impl<'a> Parser<'a> {
         self.builder.error(pos, pos, msg);
     }
 
+    /// The next token that isn't trivia, without consuming or emitting anything.
+    fn peek_past_trivia(&mut self) -> Option<Tok> {
+        if let Some(tok) = self.peek().filter(|t| !t.kind.is_trivia()) {
+            return Some(tok);
+        }
+        let mut lexer = self.lexer.clone();
+        loop {
+            let raw = lexer.next_token()?;
+            if !raw.kind.is_trivia() {
+                return Some(Tok { kind: raw.kind, start: raw.start, end: raw.end });
+            }
+        }
+    }
+
+    /// Whether the next token is one `parse_statement` reports as unexpected, so
+    /// what is missing before it needs no error too.
+    fn at_unexpected(&mut self) -> bool {
+        self.skip_trivia();
+        self.peek().is_some_and(|t| !is_stmt_starter(t.kind) && !is_block_terminator(t.kind))
+    }
+
+    /// Whether the next token is the name a `.` on a line above takes.
+    fn is_at_name_after_dot(&mut self) -> bool {
+        let next = self.current_pos();
+        self.name_after_dot == Some(next)
+    }
+
     fn text_at(&self, start: u32, end: u32) -> &str {
         &self.text[start as usize..end as usize]
     }
@@ -186,6 +242,10 @@ impl<'a> Parser<'a> {
             self.builder.finish_node();
             return;
         }
+        // Lua 5.1 takes a `;` only after a statement, and nothing after the block's
+        // `return` or `break` but that.
+        let mut after_statement = false;
+        let mut last: Option<Tok> = None;
         loop {
             let Some(tok) = self.peek() else {
                 if terminator.is_some() {
@@ -203,6 +263,24 @@ impl<'a> Parser<'a> {
             {
                 break;
             }
+            if tok.kind == SK::Semicolon {
+                self.bump();
+                if !after_statement {
+                    self.error(tok.start, tok.end, "unexpected `;`: it can only follow a statement".to_string());
+                }
+                after_statement = false;
+                self.skip_trivia();
+                continue;
+            }
+            let is_name_after_dot = self.name_after_dot == Some(tok.start);
+            if let Some(last) = last.take_if(|_| is_stmt_starter(tok.kind) && !is_name_after_dot) {
+                let keyword = self.text_at(last.start, last.end);
+                self.error(last.start, last.end, format!("`{keyword}` must be the last statement in its block; write `do {keyword} end`"));
+            }
+            if matches!(tok.kind, SK::ReturnKeyword | SK::BreakKeyword) {
+                last = Some(tok);
+            }
+            after_statement = true;
             self.parse_statement();
             self.skip_trivia();
         }
@@ -222,8 +300,12 @@ impl<'a> Parser<'a> {
             SK::LocalKeyword => self.parse_local(),
             SK::FunctionKeyword => self.parse_function_def_stmt(),
             SK::ReturnKeyword => self.parse_return(),
-            SK::BreakKeyword => { self.bump(); }
-            SK::Semicolon => { self.bump(); }
+            SK::BreakKeyword => {
+                self.bump();
+                if !self.in_loop {
+                    self.error(tok.start, tok.end, "`break` outside a loop".to_string());
+                }
+            }
             SK::Name | SK::LeftBracket => self.parse_expr_statement(),
             // Stray block terminators — no matching opener at this level.
             // Consume the single token with an error so the parse_block loop can
@@ -252,6 +334,21 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn parse_loop_body(&mut self, terminator: SK) {
+        let outer = std::mem::replace(&mut self.in_loop, true);
+        self.parse_block(Some(terminator));
+        self.in_loop = outer;
+    }
+
+    /// A function's parameters and body, up to its `end`.
+    fn parse_function_body(&mut self) {
+        let takes_varargs = self.parse_param_list();
+        let outer = (self.in_loop, self.takes_varargs);
+        (self.in_loop, self.takes_varargs) = (false, takes_varargs);
+        self.parse_block(Some(SK::EndKeyword));
+        (self.in_loop, self.takes_varargs) = outer;
+    }
+
     fn parse_do_block(&mut self) {
         self.builder.start_node(SK::DoBlock);
         let start = self.bump().unwrap();
@@ -274,7 +371,7 @@ impl<'a> Parser<'a> {
         self.builder.finish_node();
         self.skip_trivia();
         if self.bump_if(SK::DoKeyword) {
-            self.parse_block(Some(SK::EndKeyword));
+            self.parse_loop_body(SK::EndKeyword);
             self.skip_trivia();
             if !self.bump_if(SK::EndKeyword) {
                 self.error(start.start, start.end, "`while` is not closed, expected `end`".to_string());
@@ -288,7 +385,7 @@ impl<'a> Parser<'a> {
     fn parse_repeat_loop(&mut self) {
         self.builder.start_node(SK::RepeatUntilLoop);
         let start = self.bump().unwrap();
-        self.parse_block(Some(SK::UntilKeyword));
+        self.parse_loop_body(SK::UntilKeyword);
         self.skip_trivia();
         if self.bump_if(SK::UntilKeyword) {
             self.skip_trivia();
@@ -378,14 +475,17 @@ impl<'a> Parser<'a> {
             self.emit_trivia(&trivia1);
             self.builder.token(SK::Name, name.start, name.end);
             self.emit_trivia(&trivia2);
-            self.bump(); // `=`
+            let assign = self.bump().unwrap(); // `=`
             self.skip_trivia();
             self.builder.start_node(SK::ExpressionList);
-            self.parse_expression_list();
+            let values = self.parse_expression_list();
             self.builder.finish_node();
+            if !(2..=3).contains(&values) {
+                self.error(assign.start, assign.end, "expected a start and a limit after `=`, and optionally a step".to_string());
+            }
             self.skip_trivia();
             if self.bump_if(SK::DoKeyword) {
-                self.parse_block(Some(SK::EndKeyword));
+                self.parse_loop_body(SK::EndKeyword);
                 self.skip_trivia();
                 if !self.bump_if(SK::EndKeyword) {
                     self.error(for_tok.start, for_tok.end, "`for` is not closed, expected `end`".to_string());
@@ -413,12 +513,14 @@ impl<'a> Parser<'a> {
                 self.error_here("expected `in` after variable list".to_string());
             } else {
                 self.builder.start_node(SK::ExpressionList);
-                self.parse_expression_list();
+                if self.parse_expression_list() == 0 {
+                    self.error_here("expected expression after `in`".to_string());
+                }
                 self.builder.finish_node();
             }
             self.skip_trivia();
             if self.bump_if(SK::DoKeyword) {
-                self.parse_block(Some(SK::EndKeyword));
+                self.parse_loop_body(SK::EndKeyword);
                 self.skip_trivia();
                 if !self.bump_if(SK::EndKeyword) {
                     self.error(for_tok.start, for_tok.end, "`for` is not closed, expected `end`".to_string());
@@ -450,8 +552,7 @@ impl<'a> Parser<'a> {
             self.skip_trivia();
             if self.at(SK::Name) { self.bump(); }
             else { self.error_here("expected function name".to_string()); }
-            self.parse_param_list();
-            self.parse_block(Some(SK::EndKeyword));
+            self.parse_function_body();
             self.skip_trivia();
             if !self.bump_if(SK::EndKeyword) {
                 self.error(local_tok.start, local_tok.end, "`function` is not closed, expected `end`".to_string());
@@ -464,10 +565,7 @@ impl<'a> Parser<'a> {
             self.parse_name_list();
             self.skip_trivia();
             if self.at(SK::Assign) {
-                self.bump();
-                self.builder.start_node(SK::ExpressionList);
-                self.parse_expression_list();
-                self.builder.finish_node();
+                self.parse_assigned_values();
             }
             self.builder.finish_node();
         } else {
@@ -487,8 +585,7 @@ impl<'a> Parser<'a> {
         } else {
             self.error_here("expected function name or parameters".to_string());
         }
-        self.parse_param_list();
-        self.parse_block(Some(SK::EndKeyword));
+        self.parse_function_body();
         self.skip_trivia();
         if !self.bump_if(SK::EndKeyword) {
             self.error(start.start, start.end, "`function` is not closed, expected `end`".to_string());
@@ -551,25 +648,49 @@ impl<'a> Parser<'a> {
         self.builder.finish_node();
     }
 
+    /// `=` and the values after it.
+    fn parse_assigned_values(&mut self) {
+        let Some(assign) = self.bump() else { return };
+        self.builder.start_node(SK::ExpressionList);
+        if self.parse_expression_list() == 0 && !self.at_unexpected() {
+            self.error(assign.start, assign.end, "expected expression after `=`".to_string());
+        }
+        self.builder.finish_node();
+    }
+
+    /// Report the variable just parsed if it can't be assigned to: a call, or an
+    /// expression in parentheses.
+    fn check_assignable(&mut self, errors_before: usize) {
+        if let Some((kind, start, end)) = self.builder.last_node()
+            && !matches!(kind, SK::NameRef | SK::DotAccess | SK::BracketAccess)
+            && self.builder.error_count() == errors_before
+        {
+            self.error(start, end, "can't assign to this: it isn't a variable or a field".to_string());
+        }
+    }
+
     /// Expression statement: function call or assignment.
     /// Uses checkpoint to wrap in AssignStatement if `=` follows.
     fn parse_expr_statement(&mut self) {
         let cp = self.checkpoint();
+        let errors_before = self.builder.error_count();
+        let is_name_after_dot = self.is_at_name_after_dot();
 
         // Parse first suffixed expression
         self.parse_suffixed_expression();
         self.skip_trivia();
 
-        let Some(next) = self.peek() else { return };
-
-        if next.kind == SK::Comma || next.kind == SK::Assign {
+        if self.peek().is_some_and(|next| matches!(next.kind, SK::Comma | SK::Assign)) {
+            self.check_assignable(errors_before);
             // Multi-assignment or assignment
             // Wrap what we've parsed so far in VariableList
             self.builder.start_node_at(cp, SK::VariableList);
             while self.at(SK::Comma) {
                 self.bump();
                 self.skip_trivia();
+                let errors_before = self.builder.error_count();
                 self.parse_suffixed_expression();
+                self.check_assignable(errors_before);
                 self.skip_trivia();
             }
             self.builder.finish_node(); // VariableList
@@ -578,16 +699,25 @@ impl<'a> Parser<'a> {
             self.builder.start_node_at(cp, SK::AssignStatement);
             self.skip_trivia();
             if self.at(SK::Assign) {
-                self.bump();
-                self.builder.start_node(SK::ExpressionList);
-                self.parse_expression_list();
-                self.builder.finish_node();
+                self.parse_assigned_values();
             } else {
                 self.error_here("expected `=` or function call".to_string());
             }
             self.builder.finish_node(); // AssignStatement
+        } else if let Some((kind, start, end)) = self.builder.last_node()
+            && !matches!(kind, SK::FunctionCall | SK::MethodCall)
+            && self.builder.error_count() == errors_before
+            && !is_name_after_dot
+            && !self.is_at_name_after_dot()
+            && !self.at_unexpected()
+        {
+            // Only a call is a statement on its own. One error for a line of words.
+            let same_line = self.not_a_statement.is_some_and(|last| !self.text_at(last, start).contains('\n'));
+            if !same_line {
+                self.error(start, end, "expected `=` or a function call: this isn't a statement".to_string());
+            }
+            self.not_a_statement = Some(end);
         }
-        // If neither comma nor assign, it was a bare function call — already emitted.
     }
 
     // ── Expressions ──
@@ -661,8 +791,7 @@ impl<'a> Parser<'a> {
                 self.builder.start_node(SK::Literal);
                 self.bump();
                 self.builder.finish_node();
-                // String literals can be call args: foo "hello"
-                self.parse_suffixes();
+                self.parse_literal_suffixes(tok);
                 true
             }
             SK::TrueKeyword | SK::FalseKeyword | SK::NilKeyword => {
@@ -675,13 +804,18 @@ impl<'a> Parser<'a> {
                 self.builder.start_node(SK::Literal);
                 self.bump();
                 self.builder.finish_node();
+                if !self.takes_varargs {
+                    self.error(tok.start, tok.end, "`...` in a function without a `...` parameter".to_string());
+                }
                 true
             }
             SK::LeftBracket => {
                 self.builder.start_node(SK::GroupedExpression);
                 self.bump();
                 self.skip_trivia();
-                self.parse_expression();
+                if !self.parse_expression() && self.at(SK::RightBracket) {
+                    self.error_here("expected expression in `()`".to_string());
+                }
                 self.skip_trivia();
                 if !self.bump_if(SK::RightBracket) {
                     self.error_here("expected `)`".to_string());
@@ -697,8 +831,7 @@ impl<'a> Parser<'a> {
             SK::FunctionKeyword => {
                 self.builder.start_node(SK::FunctionDefinition);
                 self.bump();
-                self.parse_param_list();
-                self.parse_block(Some(SK::EndKeyword));
+                self.parse_function_body();
                 self.skip_trivia();
                 if !self.bump_if(SK::EndKeyword) {
                     self.error_here("`function` is not closed, expected `end`".to_string());
@@ -717,6 +850,21 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// What follows a string or number. Lua doesn't index or call one that isn't in
+    /// parentheses, so a `(` there starts another statement (`x = 1 (f)()`), while
+    /// a `.`, `:` or `[` can only be a mistake, parsed as what it was meant to be.
+    fn parse_literal_suffixes(&mut self, literal: Tok) {
+        if self.peek_past_trivia().is_some_and(|t| matches!(t.kind, SK::Dot | SK::Colon | SK::LeftSquareBracket)) {
+            let message = if literal.kind == SK::String {
+                "a string must be in parentheses to be indexed, as in `(\"…\"):len()`"
+            } else {
+                "a number can't be indexed"
+            };
+            self.error(literal.start, literal.end, message.to_string());
+            self.parse_suffixes();
+        }
+    }
+
     /// Parse suffixes: `.field`, `:method(args)`, `[key]`, `(args)`, `"str"`, `{tbl}`.
     /// Uses checkpoint to retroactively wrap the base expression.
     fn parse_suffixes(&mut self) {
@@ -729,8 +877,8 @@ impl<'a> Parser<'a> {
             let saw_newline = self.skip_trivia_track_newline();
             let Some(tok) = self.peek() else { break };
             let is_suffix = match tok.kind {
-                SK::Dot | SK::Colon | SK::LeftSquareBracket => true,
-                SK::LeftBracket | SK::LeftCurlyBracket | SK::String => !saw_newline,
+                SK::Dot | SK::Colon | SK::LeftSquareBracket | SK::LeftCurlyBracket | SK::String => true,
+                SK::LeftBracket => !saw_newline,
                 _ => false,
             };
             if is_suffix && self.builder.depth_if_wrapped(cp) > MAX_SYNTAX_DEPTH {
@@ -760,27 +908,34 @@ impl<'a> Parser<'a> {
                         // Incomplete dot access — emit dot token and break
                         self.builder.token(dot_tok.kind, dot_tok.start, dot_tok.end);
                         for t in &ws_after_dot { self.builder.token(t.kind, t.start, t.end); }
+                        match self.peek_past_trivia() {
+                            Some(name) if name.kind == SK::Name => self.name_after_dot = Some(name.start),
+                            _ => self.error(dot_tok.start, dot_tok.end, "expected name after `.`".to_string()),
+                        }
                         break;
                     }
                 }
                 // Colon doesn't need the newline guard: `:` cannot start a Lua
                 // statement, so `expr\n:method()` is unambiguously a method call.
-                // Only `(`, `{`, and string literals create the classic ambiguity.
+                // Only `(` creates the classic ambiguity.
                 SK::Colon => {
                     self.builder.start_node_at(cp, SK::MethodCall);
                     self.bump(); // `:`
                     self.skip_trivia();
-                    if self.at(SK::Name) { self.bump(); }
-                    else {
+                    let name = self.peek().filter(|t| t.kind == SK::Name);
+                    let Some(name) = name else {
                         self.error_here("expected name after `:`".to_string());
                         self.builder.finish_node();
                         break;
-                    }
+                    };
+                    self.bump();
                     self.skip_trivia();
                     // Only parse call args if they're present (for error recovery
                     // with incomplete input like `:method` without parentheses)
                     if self.peek().is_some_and(|t| matches!(t.kind, SK::LeftBracket | SK::LeftCurlyBracket | SK::String)) {
                         self.parse_call_args();
+                    } else {
+                        self.error(name.start, name.end, "expected arguments: a method can only be called".to_string());
                     }
                     self.builder.finish_node();
                 }
@@ -788,7 +943,9 @@ impl<'a> Parser<'a> {
                     self.builder.start_node_at(cp, SK::BracketAccess);
                     self.bump(); // `[`
                     self.skip_trivia();
-                    self.parse_expression();
+                    if !self.parse_expression() && self.at(SK::RightSquareBracket) {
+                        self.error_here("expected expression in `[]`".to_string());
+                    }
                     self.skip_trivia();
                     if !self.bump_if(SK::RightSquareBracket) {
                         self.error_here("expected `]`".to_string());
@@ -796,9 +953,9 @@ impl<'a> Parser<'a> {
                     self.builder.finish_node();
                 }
                 // Lua ambiguity: `f()\n(g)` can be `f()(g)` or two statements.
-                // When `(`, `{`, or a string literal follows a newline, treat it as
-                // a new statement rather than a call continuation.
-                SK::LeftBracket | SK::LeftCurlyBracket | SK::String if !saw_newline => {
+                // When `(` follows a newline, treat it as a new statement rather than
+                // a call continuation. `{` and a string can't start one.
+                SK::LeftBracket | SK::LeftCurlyBracket | SK::String if is_suffix => {
                     self.builder.start_node_at(cp, SK::FunctionCall);
                     self.parse_call_args();
                     self.builder.finish_node();
@@ -857,7 +1014,9 @@ impl<'a> Parser<'a> {
                 self.builder.start_node(SK::GroupedExpression);
                 self.bump();
                 self.skip_trivia();
-                self.parse_expression();
+                if !self.parse_expression() && self.at(SK::RightBracket) {
+                    self.error_here("expected expression in `()`".to_string());
+                }
                 self.skip_trivia();
                 if !self.bump_if(SK::RightBracket) {
                     self.error_here("expected `)`".to_string());
@@ -873,9 +1032,11 @@ impl<'a> Parser<'a> {
 
     // ── Lists ──
 
-    fn parse_expression_list(&mut self) -> bool {
+    /// Returns how many expressions there are.
+    fn parse_expression_list(&mut self) -> usize {
         self.skip_trivia();
-        if !self.parse_expression() { return false; }
+        if !self.parse_expression() { return 0; }
+        let mut count = 1;
         loop {
             self.skip_trivia();
             if !self.at(SK::Comma) { break; }
@@ -885,8 +1046,9 @@ impl<'a> Parser<'a> {
                 self.error_here("expected expression after `,`".to_string());
                 break;
             }
+            count += 1;
         }
-        true
+        count
     }
 
     fn parse_name_list(&mut self) {
@@ -903,14 +1065,16 @@ impl<'a> Parser<'a> {
         self.builder.finish_node();
     }
 
-    fn parse_param_list(&mut self) {
+    /// Returns whether they include `...`.
+    fn parse_param_list(&mut self) -> bool {
         self.skip_trivia();
         self.builder.start_node(SK::ParameterList);
         if !self.bump_if(SK::LeftBracket) {
             self.error_here("expected `(`".to_string());
             self.builder.finish_node();
-            return;
+            return true;
         }
+        let mut takes_varargs = false;
         self.skip_trivia();
         if !self.at(SK::RightBracket) {
             loop {
@@ -919,13 +1083,20 @@ impl<'a> Parser<'a> {
                     let vt = self.peek().unwrap();
                     self.builder.token(SK::ParameterVarArgs, vt.start, vt.end);
                     self.advance();
+                    takes_varargs = true;
                     break;
-                } else if self.at(SK::Name) || self.peek().is_some_and(|t| t.kind.is_keyword()) {
-                    // Accept keywords as parameter names (e.g. `repeat` in DoTradeSkill)
-                    let tok = self.peek().unwrap();
+                } else if let Some(tok) = self.peek().filter(|t| t.kind == SK::Name || t.kind.is_keyword()) {
+                    // A keyword isn't a name, but was meant as one (e.g. `repeat` in
+                    // generated declarations of DoTradeSkill).
                     self.builder.token(SK::Parameter, tok.start, tok.end);
                     self.advance();
+                    if tok.kind != SK::Name {
+                        self.error(tok.start, tok.end, format!("`{}` is a keyword, not a name", self.text_at(tok.start, tok.end)));
+                    }
                 } else {
+                    if self.at(SK::RightBracket) {
+                        self.error_here("expected parameter name after `,`".to_string());
+                    }
                     break;
                 }
                 self.skip_trivia();
@@ -938,6 +1109,7 @@ impl<'a> Parser<'a> {
             self.error_here("expected `)`".to_string());
         }
         self.builder.finish_node();
+        takes_varargs
     }
 
     // ── Table constructor ──
@@ -954,6 +1126,15 @@ impl<'a> Parser<'a> {
             self.error_here("expected `}`".to_string());
         }
         self.builder.finish_node();
+    }
+
+    /// `=` and the value after it.
+    fn parse_field_value(&mut self) {
+        let Some(assign) = self.bump() else { return };
+        self.skip_trivia();
+        if !self.parse_expression() {
+            self.error(assign.start, assign.end, "expected expression after `=`".to_string());
+        }
     }
 
     fn parse_field_list(&mut self) {
@@ -973,21 +1154,19 @@ impl<'a> Parser<'a> {
                 // [expr] = expr
                 self.bump();
                 self.skip_trivia();
-                self.parse_expression();
+                if !self.parse_expression() && self.at(SK::RightSquareBracket) {
+                    self.error_here("expected expression in `[]`".to_string());
+                }
                 self.skip_trivia();
                 if !self.bump_if(SK::RightSquareBracket) { self.error_here("expected `]`".to_string()); }
                 self.skip_trivia();
-                if !self.bump_if(SK::Assign) { self.error_here("expected `=`".to_string()); }
-                self.skip_trivia();
-                self.parse_expression();
+                if self.at(SK::Assign) { self.parse_field_value(); } else { self.error_here("expected `=`".to_string()); }
             } else if tok.kind == SK::Name && self.peek_after_current() == Some(SK::Assign) {
                 // name = expr. A name not followed by `=` starts a positional
                 // value, which the expression parser below takes whole.
                 self.bump(); // Name
                 self.skip_trivia();
-                self.bump(); // `=`
-                self.skip_trivia();
-                self.parse_expression();
+                self.parse_field_value();
             } else if !self.parse_expression() {
                 self.builder.finish_node();
                 break;
@@ -1660,6 +1839,51 @@ mod tests {
         assert!(dump.contains("FunctionDefinition"), "tree:\n{}", dump);
         // `z` should still be present somewhere in the tree
         assert!(dump.contains("\"z\""), "tree:\n{}", dump);
+    }
+
+    /// What the game's client loads parses without an error, and what it refuses
+    /// has one (each checked with `loadstring` in the 12.2 client).
+    #[test]
+    fn accepts_what_the_client_loads() {
+        for text in [
+            "x = 5.", "x = 5.e3", "x = .5", "x = 0X1F", "x = 0x1P4", "x = 0x1e+1", "x = 1 ..'a'", "x = '\\255'", "x = '\\2555'",
+            "x =\u{c}1\u{b}", "x = [==[ a [[ b ]==]", "x = f\n{}", "x = f\n'a'", "f:m\n{}", "x = 1 (f)()", "x = 'a' (f)()",
+            "x = ('a'):upper()", "(a).b = 1", "x = a.\nb", "return a.\nb", "a.b.\nc = 1", "f();", "x = ...", "return 1;", "do return end x = 1",
+            "while x do break; end", "repeat local a break until a", "for i = 1, 2 do end", "for i = 1, 2, 3 do end",
+            "function f(...) return ... end", "function f(a, ...) local x = { ... } end", "x = { 1, }", "x = { a = 1; }",
+        ] {
+            let tree = parse(text);
+            assert!(tree.errors.is_empty(), "{text:?}: {:?}", tree.errors);
+        }
+    }
+
+    #[test]
+    fn rejects_what_the_client_refuses() {
+        let mut wrong = Vec::new();
+        for (text, message) in [
+            ("x", "expected `=` or a function call"), ("a.b", "expected `=` or a function call"), ("(x)", "expected `=` or a function call"),
+            ("x\ny = 1", "expected `=` or a function call"), ("goto done", "expected `=` or a function call"),
+            ("t.", "expected name after `.`"), ("x = t.", "expected name after `.`"),
+            ("f:m", "expected arguments"), ("f() = 1", "can't assign to this"), ("(a) = 1", "can't assign to this"), ("a, f() = 1", "can't assign to this"),
+            ("local a =", "expected expression after `=`"), ("x = ", "expected expression after `=`"), ("x = { a = , b }", "expected expression after `=`"),
+            ("()", "expected expression in `()`"), ("x = t[]", "expected expression in `[]`"), ("x = { [] = 1 }", "expected expression in `[]`"),
+            ("function f(a, ) end", "expected parameter name"), ("function f(end) end", "`end` is a keyword"),
+            ("return 1 x = 1", "`return` must be the last statement"), ("return return", "`return` must be the last statement"),
+            ("while x do break x = 1 end", "`break` must be the last statement"), ("break", "`break` outside a loop"),
+            ("while x do f(function() break end) end", "`break` outside a loop"), ("function f() return ... end", "`...` in a function without"),
+            (";", "unexpected `;`"), ("x = 1;;", "unexpected `;`"), ("x = 'a':upper()", "a string must be in parentheses"),
+            ("for i = 1 do end", "expected a start and a limit"), ("for i = 1, 2, 3, 4 do end", "expected a start and a limit"),
+            ("for k in do end", "expected expression after `in`"), ("x = '\\256'", "escape sequence too large"),
+            ("x = [[ a [[ b ]]", "`[[` can't be inside"), ("--[[ a [[ b ]]", "`[[` can't be inside"), ("x = 0x", "malformed number"),
+            ("x = 0x1p-4", "malformed number"), ("x = 1..2", "malformed number"), ("x = 1...2", "malformed number"), ("x = 3_", "malformed number"),
+            ("local \u{e9} = 1", "`\u{e9}` can't be a name"), ("x = 1\u{a0}", "U+00A0 isn't a space"),
+        ] {
+            let errors: Vec<String> = parse(text).errors.into_iter().map(|e| e.message).collect();
+            if errors.len() != 1 || !errors[0].starts_with(message) {
+                wrong.push((text, errors));
+            }
+        }
+        assert!(wrong.is_empty(), "each has one error, the one listed: {wrong:#?}");
     }
 
     /// An incomplete expression (unclosed parenthesis) should be localised so that

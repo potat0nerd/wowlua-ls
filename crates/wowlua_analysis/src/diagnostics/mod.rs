@@ -2,7 +2,9 @@ mod access;
 mod annotation_metadata;
 mod assign_type_mismatch;
 mod ast_checks;
+mod call_arguments;
 mod call_arity;
+mod call_sites;
 mod cannot_call;
 mod class_shadows_builtin;
 mod create_global;
@@ -17,8 +19,10 @@ mod function_annotation_checks;
 mod generic_constraint_mismatch;
 mod grouped_return_mismatch;
 mod incomplete_signature_doc;
+mod index_any;
 mod inject_field;
 mod invalid_op;
+mod lua_strings;
 mod malformed_annotation;
 mod missing_annotation;
 mod missing_fields;
@@ -28,7 +32,9 @@ mod missing_return_value;
 mod need_check_nil;
 mod nil_index;
 mod nil_table_key;
+mod non_boolean_condition;
 mod not_precedence;
+mod precedence_checks;
 mod param_constraint_mismatch;
 mod redefined_local;
 mod redundant_condition;
@@ -36,6 +42,8 @@ mod redundant_logical;
 mod return_mismatch;
 pub mod secret_values;
 mod shadowed_local;
+mod string_arguments;
+mod suspicious_code;
 mod trailing_space;
 mod type_mismatch;
 mod undefined_doc_class;
@@ -43,6 +51,7 @@ mod undefined_doc_name;
 pub mod undefined_field;
 mod undefined_global;
 mod unknown_cast_variable;
+mod cast_type_mismatch;
 mod unknown_diag_code;
 mod unknown_field_type;
 mod unknown_local_type;
@@ -52,16 +61,19 @@ mod unused_local;
 pub mod unused_function;
 mod unused_vararg;
 pub mod expression_type;
+mod value_checks;
 mod wrong_flavor_api;
 mod callback_events;
 
+pub use lua_strings::unescape as unescape_string;
+
 use lsp_types::DiagnosticSeverity;
 
-use crate::analysis::{AnalysisResult, StructuralMismatchDetail};
+use crate::analysis::{AnalysisResult, NarrowTarget, StructuralMismatchDetail};
 use crate::syntax::SyntaxNode;
 use crate::syntax::stack::ensure_sufficient_stack;
 use crate::syntax::tree::{ParseErrorKind, SyntaxTree};
-use crate::types::{Expr, ExprId, InjectFieldCheck, TableIndex, ValueType};
+use crate::types::{Expr, ExprId, InjectFieldCheck, ScopeIndex, SymbolIdentifier, TableIndex, ValueType};
 
 // ── Diagnostic catalog ─────────────────────────────────────────────────────────
 
@@ -98,6 +110,10 @@ pub const DEPRECATED: DiagnosticDef              = DiagnosticDef { code: "deprec
 pub const DISCARD_RETURNS: DiagnosticDef         = DiagnosticDef { code: "discard-returns",          severity: DiagnosticSeverity::WARNING };
 pub const ACCESS_PRIVATE: DiagnosticDef          = DiagnosticDef { code: "access-private",           severity: DiagnosticSeverity::WARNING };
 pub const ACCESS_PROTECTED: DiagnosticDef        = DiagnosticDef { code: "access-protected",         severity: DiagnosticSeverity::WARNING };
+pub const ACCESS_PACKAGE: DiagnosticDef          = DiagnosticDef { code: "access-package",           severity: DiagnosticSeverity::WARNING };
+pub const AMBIGUITY: DiagnosticDef               = DiagnosticDef { code: "ambiguity-1",              severity: DiagnosticSeverity::WARNING };
+pub const CAST_TYPE_MISMATCH: DiagnosticDef      = DiagnosticDef { code: "cast-type-mismatch",       severity: DiagnosticSeverity::WARNING };
+pub const UNNECESSARY_ASSERT: DiagnosticDef      = DiagnosticDef { code: "unnecessary-assert",       severity: DiagnosticSeverity::WARNING };
 pub const TYPE_MISMATCH: DiagnosticDef           = DiagnosticDef { code: "type-mismatch",            severity: DiagnosticSeverity::WARNING };
 pub const RETURN_MISMATCH: DiagnosticDef         = DiagnosticDef { code: "return-mismatch",          severity: DiagnosticSeverity::WARNING };
 pub const FIELD_TYPE_MISMATCH: DiagnosticDef     = DiagnosticDef { code: "field-type-mismatch",      severity: DiagnosticSeverity::WARNING };
@@ -155,6 +171,31 @@ pub const NOT_PRECEDENCE: DiagnosticDef          = DiagnosticDef { code: "not-pr
 pub const REDUNDANT_OR: DiagnosticDef            = DiagnosticDef { code: "redundant-or",             severity: DiagnosticSeverity::HINT };
 pub const REDUNDANT_AND: DiagnosticDef           = DiagnosticDef { code: "redundant-and",            severity: DiagnosticSeverity::HINT };
 pub const REDUNDANT_CONDITION: DiagnosticDef     = DiagnosticDef { code: "redundant-condition",      severity: DiagnosticSeverity::HINT };
+pub const NON_BOOLEAN_CONDITION: DiagnosticDef   = DiagnosticDef { code: "non-boolean-condition",    severity: DiagnosticSeverity::WARNING };
+pub const UNKNOWN_EVENT: DiagnosticDef = DiagnosticDef { code: "unknown-event", severity: DiagnosticSeverity::WARNING };
+pub const UNKNOWN_SCRIPT: DiagnosticDef = DiagnosticDef { code: "unknown-script", severity: DiagnosticSeverity::WARNING };
+pub const INVALID_FORMAT: DiagnosticDef = DiagnosticDef { code: "invalid-format", severity: DiagnosticSeverity::WARNING };
+pub const INVALID_PATTERN: DiagnosticDef = DiagnosticDef { code: "invalid-pattern", severity: DiagnosticSeverity::WARNING };
+pub const EXPANDED_ARGUMENT: DiagnosticDef = DiagnosticDef { code: "expanded-argument", severity: DiagnosticSeverity::WARNING };
+pub const METHOD_WITHOUT_SELF: DiagnosticDef = DiagnosticDef { code: "method-without-self", severity: DiagnosticSeverity::WARNING };
+pub const DISCARDED_PCALL: DiagnosticDef = DiagnosticDef { code: "discarded-pcall", severity: DiagnosticSeverity::WARNING };
+pub const INVALID_SORT_COMPARATOR: DiagnosticDef = DiagnosticDef { code: "invalid-sort-comparator", severity: DiagnosticSeverity::WARNING };
+pub const FALSY_TERNARY: DiagnosticDef = DiagnosticDef { code: "falsy-ternary", severity: DiagnosticSeverity::WARNING };
+pub const MAP_AS_LIST: DiagnosticDef = DiagnosticDef { code: "map-as-list", severity: DiagnosticSeverity::WARNING };
+pub const CALL_ANY: DiagnosticDef = DiagnosticDef { code: "call-any", severity: DiagnosticSeverity::WARNING };
+pub const INDEX_ANY: DiagnosticDef = DiagnosticDef { code: "index-any", severity: DiagnosticSeverity::WARNING };
+pub const UNCHECKED_INDEX: DiagnosticDef = DiagnosticDef { code: "unchecked-index", severity: DiagnosticSeverity::WARNING };
+pub const MODIFIED_IN_LOOP: DiagnosticDef = DiagnosticDef { code: "modified-in-loop", severity: DiagnosticSeverity::WARNING };
+pub const NIL_IN_LIST: DiagnosticDef = DiagnosticDef { code: "nil-in-list", severity: DiagnosticSeverity::WARNING };
+pub const LOOP_VARIABLE_ASSIGNMENT: DiagnosticDef = DiagnosticDef { code: "loop-variable-assignment", severity: DiagnosticSeverity::WARNING };
+pub const OVERWRITTEN_GLOBAL: DiagnosticDef = DiagnosticDef { code: "overwritten-global", severity: DiagnosticSeverity::WARNING };
+pub const DUPLICATE_CONDITION: DiagnosticDef = DiagnosticDef { code: "duplicate-condition", severity: DiagnosticSeverity::WARNING };
+pub const IDENTICAL_BRANCHES: DiagnosticDef = DiagnosticDef { code: "identical-branches", severity: DiagnosticSeverity::WARNING };
+pub const SELF_ASSIGNMENT: DiagnosticDef = DiagnosticDef { code: "self-assignment", severity: DiagnosticSeverity::WARNING };
+pub const CONSTANT_COMPARISON: DiagnosticDef = DiagnosticDef { code: "constant-comparison", severity: DiagnosticSeverity::WARNING };
+pub const INFINITE_RECURSION: DiagnosticDef = DiagnosticDef { code: "infinite-recursion", severity: DiagnosticSeverity::WARNING };
+pub const INFINITE_LOOP: DiagnosticDef = DiagnosticDef { code: "infinite-loop", severity: DiagnosticSeverity::WARNING };
+pub const NEWLINE_CALL: DiagnosticDef = DiagnosticDef { code: "newline-call", severity: DiagnosticSeverity::ERROR };
 pub const WRONG_FLAVOR_API: DiagnosticDef        = DiagnosticDef { code: "wrong-flavor-api",         severity: DiagnosticSeverity::WARNING };
 pub const UNKNOWN_PARAM_TYPE: DiagnosticDef      = DiagnosticDef { code: "unknown-param-type",       severity: DiagnosticSeverity::HINT };
 pub const UNKNOWN_RETURN_TYPE: DiagnosticDef     = DiagnosticDef { code: "unknown-return-type",      severity: DiagnosticSeverity::HINT };
@@ -175,6 +216,7 @@ pub const SECRET_CONDITION: DiagnosticDef         = DiagnosticDef { code: "secre
 pub const SECRET_TABLE_KEY: DiagnosticDef         = DiagnosticDef { code: "secret-table-key",         severity: DiagnosticSeverity::WARNING };
 pub const SECRET_ARGUMENT: DiagnosticDef          = DiagnosticDef { code: "secret-argument",          severity: DiagnosticSeverity::WARNING };
 pub const SECRET_ACCESS: DiagnosticDef            = DiagnosticDef { code: "secret-access",            severity: DiagnosticSeverity::WARNING };
+pub const SECRET_ANY: DiagnosticDef               = DiagnosticDef { code: "secret-any",               severity: DiagnosticSeverity::WARNING };
 pub const SAFETY_LIMIT: DiagnosticDef            = DiagnosticDef { code: "safety-limit",             severity: DiagnosticSeverity::ERROR };
 
 const CATALOG: &[&DiagnosticDef] = &[
@@ -194,11 +236,18 @@ const CATALOG: &[&DiagnosticDef] = &[
     &MISSING_PARAM_ANNOTATION, &MISSING_RETURN_ANNOTATION, &EMPTY_BLOCK,
     &TRAILING_SPACE, &REDUNDANT_RETURN, &NOT_PRECEDENCE, &WRONG_FLAVOR_API,
     &UNKNOWN_PARAM_TYPE, &UNKNOWN_RETURN_TYPE, &UNKNOWN_LOCAL_TYPE, &UNKNOWN_FIELD_TYPE,
-    &REDUNDANT_CLASS_GENERIC, &CANNOT_CALL, &SHADOWED_LOCAL,
+    &REDUNDANT_CLASS_GENERIC, &CANNOT_CALL, &CALL_ANY, &SHADOWED_LOCAL,
     &MIXED_ENUM_VALUES, &INVALID_CLASS_PARENT, &INVALID_OP, &NIL_TABLE_KEY, &SAFETY_LIMIT,
-    &REDUNDANT_OR, &REDUNDANT_AND, &REDUNDANT_CONDITION, &UNKNOWN_CALLBACK_EVENT,
+    &REDUNDANT_OR, &REDUNDANT_AND, &REDUNDANT_CONDITION, &NON_BOOLEAN_CONDITION, &UNKNOWN_CALLBACK_EVENT,
     &CLASS_SHADOWS_BUILTIN, &SECRET_COMPARISON, &SECRET_ARITHMETIC, &SECRET_CONDITION,
-    &SECRET_TABLE_KEY, &SECRET_ARGUMENT, &SECRET_ACCESS,
+    &SECRET_TABLE_KEY, &SECRET_ARGUMENT, &SECRET_ACCESS, &SECRET_ANY,
+    &UNKNOWN_EVENT, &UNKNOWN_SCRIPT, &INVALID_FORMAT, &INVALID_PATTERN,
+    &EXPANDED_ARGUMENT, &METHOD_WITHOUT_SELF, &DISCARDED_PCALL, &INVALID_SORT_COMPARATOR,
+    &FALSY_TERNARY, &MAP_AS_LIST, &UNCHECKED_INDEX, &INDEX_ANY, &MODIFIED_IN_LOOP,
+    &NIL_IN_LIST, &LOOP_VARIABLE_ASSIGNMENT, &OVERWRITTEN_GLOBAL, &DUPLICATE_CONDITION,
+    &IDENTICAL_BRANCHES, &SELF_ASSIGNMENT, &CONSTANT_COMPARISON, &INFINITE_RECURSION,
+    &INFINITE_LOOP, &NEWLINE_CALL,
+    &ACCESS_PACKAGE, &AMBIGUITY, &CAST_TYPE_MISMATCH, &UNNECESSARY_ASSERT,
 ];
 
 pub fn append_structural_details_suffix(
@@ -210,22 +259,23 @@ pub fn append_structural_details_suffix(
     let mut wrong = Vec::new();
     for d in details {
         match d {
-            StructuralMismatchDetail::Missing { field } => missing.push(field.as_str()),
-            StructuralMismatchDetail::WrongType { field, expected: exp_ty, actual: act_ty } => {
-                wrong.push(format!("'{}' (expected `{}`, got `{}`)",
-                    field,
-                    analysis.format_value_type_depth(exp_ty, 1),
-                    analysis.format_value_type_depth(act_ty, 1),
-                ));
+            StructuralMismatchDetail::Missing { field } => missing.push(field.clone()),
+            StructuralMismatchDetail::WrongType { field, expected, actual } => {
+                push_mismatch_leaves(analysis, field.clone(), actual, expected, 0, &mut missing, &mut wrong);
             }
         }
     }
     if !missing.is_empty() {
         missing.sort_unstable();
+        // A game class has hundreds of members.
+        let unnamed = missing.len().saturating_sub(MAX_MISSING_FIELDS_NAMED);
         message.push_str(&format!("; missing field{}: {}",
             if missing.len() > 1 { "s" } else { "" },
-            missing.iter().map(|f| format!("'{}'", f)).collect::<Vec<_>>().join(", "),
+            missing.iter().take(MAX_MISSING_FIELDS_NAMED).map(|f| format!("'{}'", f)).collect::<Vec<_>>().join(", "),
         ));
+        if unnamed > 0 {
+            message.push_str(&format!(" and {unnamed} more"));
+        }
     }
     if !wrong.is_empty() {
         wrong.sort();
@@ -236,13 +286,94 @@ pub fn append_structural_details_suffix(
     }
 }
 
+/// How many of a value's missing fields a message names.
+const MAX_MISSING_FIELDS_NAMED: usize = 8;
+
+/// How deep into nested tables a mismatch is followed to the field that causes it.
+const MAX_MISMATCH_DEPTH: usize = 8;
+/// How many of one array's elements a message describes.
+const MAX_MISMATCH_ELEMENTS: usize = 3;
+
+/// Describe why the value at `path` isn't an `expected`, as the fields inside it
+/// that are missing or wrong (`cards[1].rows[2].opts`): a table built of nested
+/// tables says no more about itself than `table[]`. The value itself is described
+/// when nothing inside it explains the mismatch.
+fn push_mismatch_leaves(
+    analysis: &AnalysisResult,
+    path: String,
+    actual: &ValueType,
+    expected: &ValueType,
+    depth: usize,
+    missing: &mut Vec<String>,
+    wrong: &mut Vec<String>,
+) {
+    if depth < MAX_MISMATCH_DEPTH {
+        if let Some(details) = analysis.nested_mismatch_details(actual, expected) {
+            for detail in details {
+                match detail {
+                    StructuralMismatchDetail::Missing { field } => missing.push(join_field_path(&path, &field)),
+                    StructuralMismatchDetail::WrongType { field, expected, actual } => {
+                        push_mismatch_leaves(analysis, join_field_path(&path, &field), &actual, &expected, depth + 1, missing, wrong);
+                    }
+                }
+            }
+            return;
+        }
+        let elements = mismatched_elements(analysis, actual, expected);
+        if !elements.is_empty() {
+            for (index, actual, expected) in elements {
+                push_mismatch_leaves(analysis, format!("{path}[{index}]"), &actual, &expected, depth + 1, missing, wrong);
+            }
+            return;
+        }
+    }
+    wrong.push(format!("'{}' (expected `{}`, got `{}`)",
+        path,
+        analysis.format_value_type_depth(expected, 1),
+        analysis.format_value_type_depth(actual, 1),
+    ));
+}
+
+/// `path.field`, or `path[N]` for a positional field, which is named `[N]`.
+fn join_field_path(path: &str, field: &str) -> String {
+    if path.is_empty() || field.starts_with('[') { format!("{path}{field}") } else { format!("{path}.{field}") }
+}
+
+/// The first elements of the list constructor `actual` that don't fit the element
+/// type of the array `expected` (`T[]`, or `T[]?`), as `(index, type, element type)`.
+fn mismatched_elements(analysis: &AnalysisResult, actual: &ValueType, expected: &ValueType) -> Vec<(usize, ValueType, ValueType)> {
+    let ValueType::Table(Some(list)) = actual else { return Vec::new() };
+    let mut arrays = match expected {
+        ValueType::Union(members) => members.as_slice(),
+        other => std::slice::from_ref(other),
+    }.iter().filter_map(|t| match t {
+        ValueType::Table(Some(idx)) => Some(analysis.table(*idx)),
+        _ => None,
+    });
+    // One table type to fit: between several, which the list was meant for is a guess.
+    let (Some(array), None) = (arrays.next(), arrays.next()) else { return Vec::new() };
+    let (Some(ValueType::Number), Some(element), None) = (&array.key_type, &array.value_type, &array.class_name) else {
+        return Vec::new();
+    };
+    analysis.table(*list).array_fields.iter().enumerate()
+        .filter_map(|(i, &expr)| Some((i + 1, analysis.resolve_expr_type(expr)?)))
+        .filter(|(_, ty)| !ty.is_assignable_to(element) && !analysis.is_table_subtype(ty, element))
+        .map(|(i, ty)| (i, ty, element.clone()))
+        .take(MAX_MISMATCH_ELEMENTS)
+        .collect()
+}
+
 pub fn append_structural_mismatch_suffix(
     message: &mut String,
     analysis: &AnalysisResult,
     actual: &ValueType,
     expected: &ValueType,
 ) {
-    let Some(details) = analysis.structural_mismatch_details(actual, expected) else { return };
+    let details = analysis.structural_mismatch_details(actual, expected).unwrap_or_else(|| {
+        mismatched_elements(analysis, actual, expected).into_iter()
+            .map(|(index, actual, expected)| StructuralMismatchDetail::WrongType { field: format!("[{index}]"), expected, actual })
+            .collect()
+    });
     append_structural_details_suffix(message, analysis, &details);
 }
 
@@ -311,6 +442,7 @@ pub fn run_all(analysis: &AnalysisResult, tree: &SyntaxTree) -> Vec<WowDiagnosti
         &undefined_field::UndefinedField,
         &need_check_nil::NeedCheckNil,
         &nil_index::NilIndex,
+        &index_any::IndexAny,
         &duplicate_set_field::DuplicateSetField,
         &missing_fields::MissingFields,
         &generic_constraint_mismatch::GenericConstraintMismatch,
@@ -320,6 +452,7 @@ pub fn run_all(analysis: &AnalysisResult, tree: &SyntaxTree) -> Vec<WowDiagnosti
         &invalid_op::InvalidOp,
         &redundant_logical::RedundantLogical,
         &redundant_condition::RedundantCondition,
+        &non_boolean_condition::NonBooleanCondition,
         &discard_returns::DiscardReturns,
         &wrong_flavor_api::WrongFlavorApi,
         &callback_events::CallbackEvents,
@@ -341,6 +474,7 @@ pub fn run_all(analysis: &AnalysisResult, tree: &SyntaxTree) -> Vec<WowDiagnosti
         &function_annotation_checks::FunctionAnnotationChecks,
         &undefined_doc_name::UndefinedDocName,
         &unknown_cast_variable::UnknownCastVariable,
+        &cast_type_mismatch::CastTypeMismatch,
         &duplicate_index::DuplicateIndex,
         &malformed_annotation::MalformedAnnotation,
         &missing_return_value::MissingReturnValue,
@@ -354,6 +488,10 @@ pub fn run_all(analysis: &AnalysisResult, tree: &SyntaxTree) -> Vec<WowDiagnosti
         &destructure_arity::DestructureArity,
         &class_shadows_builtin::ClassShadowsBuiltin,
         &secret_values::SecretValues,
+        &string_arguments::StringArguments,
+        &call_arguments::CallArguments,
+        &value_checks::ValueChecks,
+        &suspicious_code::SuspiciousCode,
     ];
     for pass in run_passes {
         if meta && !pass.runs_in_meta() { continue; }
@@ -364,6 +502,7 @@ pub fn run_all(analysis: &AnalysisResult, tree: &SyntaxTree) -> Vec<WowDiagnosti
         let node_passes: &[&dyn DiagnosticPass] = &[
             &ast_checks::AstChecks,
             &not_precedence::NotPrecedence,
+            &precedence_checks::PrecedenceChecks,
             &unused_vararg::UnusedVararg,
         ];
         let root = SyntaxNode::new_root(tree);
@@ -441,7 +580,12 @@ pub const SYNTAX_CODE: &str = "syntax";
 /// Aliases from other language servers (e.g. LuaLS) mapped to our codes.
 /// Each entry is (alias, &[our_codes]).
 pub const CODE_ALIASES: &[(&str, &[&str])] = &[
-    ("invisible", &[ACCESS_PRIVATE.code, ACCESS_PROTECTED.code]),
+    ("invisible", &[ACCESS_PRIVATE.code, ACCESS_PROTECTED.code, ACCESS_PACKAGE.code]),
+    ("cast-local-type", &[ASSIGN_TYPE_MISMATCH.code]),
+    ("global-element", &[CREATE_GLOBAL.code]),
+    ("lowercase-global", &[CREATE_GLOBAL.code]),
+    ("missing-global-doc", &[MISSING_PARAM_ANNOTATION.code, MISSING_RETURN_ANNOTATION.code]),
+    ("no-unknown", &[UNKNOWN_PARAM_TYPE.code, UNKNOWN_RETURN_TYPE.code, UNKNOWN_LOCAL_TYPE.code, UNKNOWN_FIELD_TYPE.code]),
     ("param-type-mismatch", &[TYPE_MISMATCH.code]),
     ("return-type-mismatch", &[RETURN_MISMATCH.code]),
 ];
@@ -452,27 +596,18 @@ pub const CODE_ALIASES: &[(&str, &[&str])] = &[
 /// flagging `unknown-diag-code` (they suppress nothing here, since we don't emit
 /// them — codes that *do* map to one of ours belong in `CODE_ALIASES` instead).
 pub const LUALS_ONLY_CODES: &[&str] = &[
-    "ambiguity-1",
     "await-in-sync",
-    "cast-local-type",
-    "cast-type-mismatch",
     "close-non-object",
     "codestyle-check",
     "different-requires",
-    "global-element",
     "global-in-nil-env",
-    "lowercase-global",
-    "missing-global-doc",
     "missing-local-export-doc",
     "name-style-check",
     "newfield-call",
-    "newline-call",
-    "no-unknown",
     "not-yieldable",
     "spell-check",
     "undefined-env-child",
     "unknown-operator",
-    "unnecessary-assert",
     "unused-label",
 ];
 
@@ -492,10 +627,35 @@ pub const DEFAULT_DISABLED_CODES: &[&str] = &[
     UNKNOWN_RETURN_TYPE.code,
     UNKNOWN_LOCAL_TYPE.code,
     UNKNOWN_FIELD_TYPE.code,
+    SECRET_ANY.code,
+    INDEX_ANY.code,
+    CALL_ANY.code,
     INVALID_OP.code,
     REDUNDANT_OR.code,
     REDUNDANT_AND.code,
     REDUNDANT_CONDITION.code,
+    NON_BOOLEAN_CONDITION.code,
+    UNKNOWN_EVENT.code,
+    UNKNOWN_SCRIPT.code,
+    INVALID_FORMAT.code,
+    INVALID_PATTERN.code,
+    EXPANDED_ARGUMENT.code,
+    METHOD_WITHOUT_SELF.code,
+    DISCARDED_PCALL.code,
+    INVALID_SORT_COMPARATOR.code,
+    FALSY_TERNARY.code,
+    UNCHECKED_INDEX.code,
+    MODIFIED_IN_LOOP.code,
+    NIL_IN_LIST.code,
+    LOOP_VARIABLE_ASSIGNMENT.code,
+    OVERWRITTEN_GLOBAL.code,
+    DUPLICATE_CONDITION.code,
+    IDENTICAL_BRANCHES.code,
+    SELF_ASSIGNMENT.code,
+    CONSTANT_COMPARISON.code,
+    INFINITE_RECURSION.code,
+    INFINITE_LOOP.code,
+    UNNECESSARY_ASSERT.code,
     UNUSED_FUNCTION.code,
     UNKNOWN_CALLBACK_EVENT.code,
 ];
@@ -671,6 +831,7 @@ pub fn unwrap_to_inner_expr(ir: &crate::analysis::Ir, mut id: ExprId) -> ExprId 
 /// - **locals assigned from uncertain sources**: a local whose defining
 ///   expression is itself uncertain (e.g. `local x = self.lateinit_field`)
 ///   inherits that uncertainty (single-level only).
+/// - **globals other files set**: nil until the file that sets them has run.
 /// - **flavor-restricted globals**: external globals only available in some
 ///   flavors may not exist at runtime when the project targets multiple flavors.
 pub fn is_expr_truthiness_uncertain(analysis: &AnalysisResult, expr_id: ExprId) -> bool {
@@ -691,10 +852,14 @@ impl TruthinessUncertainty {
         || is_field_without_direct_annotation(analysis, expr_id)
         || is_dynamic_bracket_index(analysis, expr_id)
         || is_element_read_call(analysis, expr_id)
+        || is_call_of_uncertain_return(analysis, expr_id)
         || is_unannotated_param_ref(analysis, expr_id)
         || is_uninitialized_upvalue_ref(analysis, expr_id)
         || is_symbol_from_uncertain_source(analysis, expr_id)
         || is_flavor_restricted_global(analysis, expr_id)
+        || is_global_set_by_function(analysis, expr_id)
+        || is_global_of_another_file(analysis, expr_id)
+        || is_global_env_read(analysis, expr_id)
         || is_overridable_method_call(analysis, expr_id)
         || self.logical_chain_with_uncertain_term(analysis, expr_id)
     }
@@ -727,6 +892,12 @@ impl TruthinessUncertainty {
     }
 }
 
+/// Whether `expr` is a plain read of `self`.
+pub(super) fn is_self_read(analysis: &AnalysisResult, expr: ExprId) -> bool {
+    matches!(analysis.ir.narrow_target(expr), Some(NarrowTarget::Symbol(sym))
+        if matches!(&analysis.sym(sym).id, SymbolIdentifier::Name(name) if name == "self"))
+}
+
 /// Field-access call whose receiver class has a subclass that defines its own
 /// version of the same field. The call's resolved return type comes from the
 /// base implementation, but at runtime the actual subclass method may produce
@@ -744,6 +915,10 @@ impl TruthinessUncertainty {
 /// subclass implementation. Walks transitive subclasses via the precomputed
 /// `direct_subclasses()` index — typically a handful of classes — instead of
 /// scanning every class in the workspace.
+///
+/// A `self:M()` whose `M` only ever returns nil (`function Base:M() return nil end`)
+/// is a placeholder for the objects the methods are copied into, which needn't be
+/// subclasses anyone declared.
 fn is_overridable_method_call(analysis: &AnalysisResult, expr_id: ExprId) -> bool {
     let inner = unwrap_to_inner_expr(&analysis.ir, expr_id);
     let Expr::FunctionCall { func, .. } = analysis.expr(inner) else { return false };
@@ -752,6 +927,12 @@ fn is_overridable_method_call(analysis: &AnalysisResult, expr_id: ExprId) -> boo
     let Expr::FieldAccess { table, field, .. } = analysis.expr(func_inner) else { return false };
     let receiver_expr = *table;
     let method_name = field.clone();
+
+    if is_self_read(analysis, receiver_expr)
+        && analysis.resolve_expr_type(inner) == Some(ValueType::Nil)
+    {
+        return true;
+    }
 
     let Some(receiver_ty) = analysis.resolve_expr_type(receiver_expr) else { return false };
     let mut receiver_classes: Vec<TableIndex> = Vec::new();
@@ -838,6 +1019,48 @@ fn is_uninitialized_upvalue_ref(analysis: &AnalysisResult, expr_id: ExprId) -> b
     analysis.ir.upvalue_entries.get(&(*sym_idx, *ver)).is_some_and(|e| e.uninitialized)
 }
 
+/// `_G.Shared`: reading a global through the environment asks whether it's there
+/// yet (`if not _G.Shared then _G.Shared = {} end`), which depends on the order files
+/// load in, and for the game's on the addons it loads on demand
+/// (`_G["EncounterJournal"]`).
+fn is_global_env_read(analysis: &AnalysisResult, expr_id: ExprId) -> bool {
+    let ir = &analysis.ir;
+    ir.global_env_reads.contains(&unwrap_to_inner_expr(ir, expr_id))
+}
+
+/// A read of a global the file assigns only inside functions or blocks (`if not Shared then
+/// Shared = {} end`, a saved variable, a registry several addons share): typed by
+/// those values, but nil until one of them runs.
+fn is_global_set_by_function(analysis: &AnalysisResult, expr_id: ExprId) -> bool {
+    let ir = &analysis.ir;
+    let id = unwrap_to_inner_expr(ir, expr_id);
+    let Expr::SymbolRef(read, read_ver) = *analysis.expr(id) else { return false };
+    let SymbolIdentifier::Name(name) = &analysis.sym(read).id else { return false };
+    let Some(global) = ir.global_env_symbol(name) else { return false };
+    if global.is_external() || (read != global && !read.is_external()) { return false; }
+    // A read below an assignment its own code runs through has that value.
+    if read == global
+        && ir.sym(global).versions.get(read_ver).filter(|ver| ver.type_source.is_some())
+            .and_then(|ver| ir.scope_at_offset(ver.def_node.start))
+            .is_some_and(|assigned| ir.own_global_reads.get(&id).is_none_or(|&scope| ir.is_scope_eq_or_descendant(scope, assigned)))
+    {
+        return false;
+    }
+    let mut assigned = ir.sym(global).versions.iter()
+        .filter(|ver| ver.type_source.is_some())
+        .peekable();
+    assigned.peek().is_some() && assigned.all(|ver| ir.scope_at_offset(ver.def_node.start).is_some_and(|scope| scope != ScopeIndex(0)))
+}
+
+/// A read of a global only other files of the workspace define (a saved variable, a
+/// registry, a frame from XML): nil until the file that sets it has run, which the
+/// order files load in decides, and a function it's set in may not have been called.
+fn is_global_of_another_file(analysis: &AnalysisResult, expr_id: ExprId) -> bool {
+    let ir = &analysis.ir;
+    let Expr::SymbolRef(read, _) = *analysis.expr(unwrap_to_inner_expr(ir, expr_id)) else { return false };
+    read.is_external() && !analysis.is_stub_symbol(read)
+}
+
 /// External global with flavor restrictions: may not exist in all targeted
 /// flavors, so nil-checking it is valid even though its static type is truthy.
 /// Only suppresses when the global's flavor mask doesn't cover all of the
@@ -891,6 +1114,35 @@ fn is_dynamic_bracket_index(analysis: &AnalysisResult, expr_id: ExprId) -> bool 
             return false;
     }
     any_table_has_value_type(analysis, &table_type)
+}
+
+/// Call of a function of the workspace whose return type is only inferred, and may
+/// be a lookup that misses (`function M.Get(id) return cache[id] end`), which the
+/// type doesn't show. Another file's function doesn't say what it returns, so any is
+/// taken to.
+fn is_call_of_uncertain_return(analysis: &AnalysisResult, expr_id: ExprId) -> bool {
+    let ir = &analysis.ir;
+    let id = unwrap_to_inner_expr(ir, expr_id);
+    let Expr::FunctionCall { func, ret_index, .. } = *analysis.expr(id) else { return false };
+    let Some(ValueType::Function(Some(func_idx))) = analysis.resolve_expr_type(func).map(ValueType::into_strip_opaque) else {
+        return false;
+    };
+    let f = analysis.func(func_idx);
+    if !f.return_annotations_raw.is_empty() || f.returns_self || f.returns_built { return false; }
+    // `return false` is no lookup.
+    if analysis.resolve_expr_type(id).is_some_and(|ty| ty.is_guaranteed_falsy()) { return false; }
+    if func_idx.is_external() {
+        return func_idx.ext_offset() >= ir.ext.stub_functions_end;
+    }
+    f.rets.get(ret_index).is_some_and(|&ret| !ret.is_external()
+        && ir.sym(ret).versions.iter().filter_map(|ver| ver.type_source).any(|src| {
+            let mut term = unwrap_to_inner_expr(ir, src);
+            // `return cache[id] and Copy(cache[id])`
+            while let Expr::BinaryOp { op: crate::ast::Operator::And, lhs, .. } = *analysis.expr(term) {
+                term = unwrap_to_inner_expr(ir, lhs);
+            }
+            is_dynamic_bracket_index(analysis, term)
+        }))
 }
 
 /// Call returning an element of a list it's passed (`tremove(list)`: a `V`
@@ -949,12 +1201,34 @@ fn is_symbol_from_uncertain_source(analysis: &AnalysisResult, expr_id: ExprId) -
         let Some(next) = sym.versions.get(*alias_ver).and_then(|v| v.type_source) else { break };
         src = next;
     }
+    is_uncertain_source(analysis, src)
+}
+
+/// [`is_symbol_from_uncertain_source`] for the defining expression `src`. A chain
+/// (`local header = panel and panel.Header`) may be what any of its terms is.
+fn is_uncertain_source(analysis: &AnalysisResult, src: ExprId) -> bool {
+    match *analysis.expr(unwrap_to_inner_expr(&analysis.ir, src)) {
+        Expr::BinaryOp { op: crate::ast::Operator::And, lhs, rhs } => {
+            return is_uncertain_source(analysis, rhs) || ensure_sufficient_stack(|| is_uncertain_source(analysis, lhs));
+        }
+        Expr::BinaryOp { op: crate::ast::Operator::Or, lhs, rhs } => {
+            return is_uncertain_source(analysis, rhs)
+                || (!analysis.resolve_expr_type(rhs).is_some_and(|t| t.is_guaranteed_truthy())
+                    && ensure_sufficient_stack(|| is_uncertain_source(analysis, lhs)));
+        }
+        _ => {}
+    }
     is_lateinit_field_access(analysis, src)
     || is_lateinit_local_ref(analysis, src)
     || is_uninitialized_upvalue_ref(analysis, src)
     || is_field_without_direct_annotation(analysis, src)
     || is_dynamic_bracket_index(analysis, src)
+    || is_call_of_uncertain_return(analysis, src)
+    || is_overridable_method_call(analysis, src)
     || is_unannotated_param_ref(analysis, src)
+    || is_flavor_restricted_global(analysis, src)
+    || is_global_set_by_function(analysis, src)
+    || is_global_env_read(analysis, src)
 }
 
 /// Checks whether any table in a (possibly union/intersection) type either has

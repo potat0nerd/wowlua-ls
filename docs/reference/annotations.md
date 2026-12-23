@@ -35,7 +35,9 @@ Quick reference for every annotation wowlua-ls supports. For detailed usage and 
 | `@field private name type` | Private field. | [Classes](/guide/classes) |
 | `@field protected name type` | Protected field. | [Classes](/guide/classes) |
 | `@field public name type` | Public field (the default). | [Classes](/guide/classes) |
-| `@private` / `@protected` (on a field assignment or method) | Visibility declared inline on a field assignment or a method definition, instead of in the `@class` block. | [Classes](/guide/classes#field-visibility) |
+| `@field package name type` | Field only the file declaring it may use. | [Classes](/guide/classes#field-visibility) |
+| `@operator add(T): R` | Type of an operator used on the class's values. | [Below](#operator) |
+| `@private` / `@protected` / `@package` (on a field assignment or method) | Visibility declared inline on a field assignment or a method definition, instead of in the `@class` block. | [Classes](/guide/classes#field-visibility) |
 | `@correlated f1, f2, ...` | Fields or locals that are always nil/non-nil together. | [Nil Safety](/guide/nil-safety) |
 
 ## Generic annotations
@@ -114,7 +116,26 @@ Retail only. A value that may be secret is typed `secret<T>` (see [Type syntax](
 | `@returns-enum` | A call passing only string literals returns an enum-like table: each argument becomes a member numbered by its position (`EnumUtil.MakeEnum`). |
 | `@callback-event-arg N` | Marks a callback-registry consumer method (`RegisterCallback`/`TriggerEvent`/…) whose argument `N` is an event name, enabling event-name completion and the `unknown-callback-event` diagnostic. |
 
-The LuaLS tags `@operator`, `@vararg`, `@package`, `@public`, `@async`, `@module`, `@source`, `@version`, and `@nodoc` are accepted without a diagnostic but have no effect.
+### `@operator` {#operator}
+
+Declares what an operator gives on the class's values, for a class whose metatable wowlua-ls can't see (one from a library, or described in a `@meta` file). Where the metatable is in your code, its `__add`, `__concat`, … functions are read without it.
+
+```lua
+---@class Vector
+---@operator add(Vector): Vector
+---@operator mul(number): Vector
+---@operator mul(Vector): number
+---@operator unm: Vector
+---@operator call(string): boolean
+```
+
+The type in parentheses is the other operand's. Several lines for one operator each cover a type of it, and the first that takes the operand gives the result. The operators are `add`, `sub`, `mul`, `div`, `mod`, `pow`, `concat`, `unm` (`-v`), `len` (`#v`) and `call` (`v(...)`, with one argument at most; use `@overload` for more). LuaLS's other ones are for operators WoW's Lua doesn't have, and are ignored.
+
+### Tags without an effect
+
+`@public` marks a method exported for use outside the workspace. The cross-file `unused-function` check treats it as referenced.
+
+`@vararg T` is accepted as an older spelling of `@param ... T`. The LuaLS tags `@async`, `@module`, `@source`, `@version`, and `@nodoc` are accepted without a diagnostic but have no effect.
 
 ### `@creates-global N`
 
@@ -346,7 +367,7 @@ The built-in WoW types the game resolves without regard to case are declared thi
 |---|---|
 | `string`, `number`, `boolean`, `nil`, `any` | Primitives |
 | `integer` | Integer subtype of number |
-| `table` | Any table |
+| `table` | A table with `number \| string` keys and `any` values. Values may be secret. |
 | `function` | Any function |
 | `A \| B` | Union |
 | `A & B` | Intersection |

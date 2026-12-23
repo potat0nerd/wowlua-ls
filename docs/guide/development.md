@@ -45,7 +45,7 @@ The project is a cargo workspace. Code lives in layered library crates under `cr
 crates/
 ├── wowlua_syntax/       # Lexer, parser, arena syntax tree (syntax/), typed AST (ast.rs)
 ├── wowlua_core/         # Shared vocabulary: IR types (types.rs), flavor bitmask (flavor.rs:
-│                        #   retail, classic, classic_era, forever), annotation type definitions
+│                        #   retail, classic, classic_era, forever, ptr), annotation type definitions
 ├── wowlua_analysis/     # Per-file analysis engine
 │   ├── analysis/        # Ir, analysis phases (prescan, build_ir, resolve), narrowing
 │   │   └── queries/     # LSP queries: hover, definition, completion, references, inlay hints, ...

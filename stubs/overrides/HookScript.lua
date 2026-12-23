@@ -19,6 +19,38 @@ local Frame = {}
 ---@overload fun(self: Frame, script: "OnSizeChanged", handler: fun(self: Frame, width: number, height: number), bindingType?: LE_SCRIPT_BINDING_TYPE): boolean
 ---@overload fun(self: Frame, script: "OnKeyDown", handler: fun(self: Frame, key: string), bindingType?: LE_SCRIPT_BINDING_TYPE): boolean
 ---@overload fun(self: Frame, script: "OnKeyUp", handler: fun(self: Frame, key: string), bindingType?: LE_SCRIPT_BINDING_TYPE): boolean
+---@overload fun(self: Frame, script: "OnMouseWheel", handler: fun(self: Frame, delta: number), bindingType?: LE_SCRIPT_BINDING_TYPE): boolean
+---@overload fun(self: Frame, script: "OnChar", handler: fun(self: Frame, text: string), bindingType?: LE_SCRIPT_BINDING_TYPE): boolean
+---@overload fun(self: Frame, script: "OnAttributeChanged", handler: fun(self: Frame, name: string, value: any), bindingType?: LE_SCRIPT_BINDING_TYPE): boolean
+---@overload fun(self: Frame, script: "OnEnable", handler: fun(self: Frame), bindingType?: LE_SCRIPT_BINDING_TYPE): boolean
+---@overload fun(self: Frame, script: "OnDisable", handler: fun(self: Frame), bindingType?: LE_SCRIPT_BINDING_TYPE): boolean
+---@overload fun(self: Frame, script: "OnHyperlinkClick", handler: fun(self: Frame, link: string, text: string, button: string, region: Region, left: number, bottom: number, width: number, height: number), bindingType?: LE_SCRIPT_BINDING_TYPE): boolean
+---@overload fun(self: Frame, script: "OnHyperlinkEnter", handler: fun(self: Frame, link: string, text: string, region: Region, left: number, bottom: number, width: number, height: number), bindingType?: LE_SCRIPT_BINDING_TYPE): boolean
+---@overload fun(self: Frame, script: "OnHyperlinkLeave", handler: fun(self: Frame), bindingType?: LE_SCRIPT_BINDING_TYPE): boolean
+---@overload fun(self: Frame, script: "OnGamePadButtonDown", handler: fun(self: Frame, button: string), bindingType?: LE_SCRIPT_BINDING_TYPE): boolean
+---@overload fun(self: Frame, script: "OnGamePadButtonUp", handler: fun(self: Frame, button: string), bindingType?: LE_SCRIPT_BINDING_TYPE): boolean
+---@overload fun(self: Frame, script: "OnGamePadStick", handler: fun(self: Frame, stick: string, x: number, y: number, len: number), bindingType?: LE_SCRIPT_BINDING_TYPE): boolean
+---@overload fun(self: Frame, script: "OnDoubleClick", handler: fun(self: Frame, button: string), bindingType?: LE_SCRIPT_BINDING_TYPE): boolean
+---@overload fun(self: Frame, script: "PreClick", handler: fun(self: Frame, button: string, down: boolean), bindingType?: LE_SCRIPT_BINDING_TYPE): boolean
+---@overload fun(self: Frame, script: "PostClick", handler: fun(self: Frame, button: string, down: boolean), bindingType?: LE_SCRIPT_BINDING_TYPE): boolean
+---@overload fun(self: Frame, script: "OnTextChanged", handler: fun(self: Frame, userInput: boolean), bindingType?: LE_SCRIPT_BINDING_TYPE): boolean
+---@overload fun(self: Frame, script: "OnEnterPressed", handler: fun(self: Frame), bindingType?: LE_SCRIPT_BINDING_TYPE): boolean
+---@overload fun(self: Frame, script: "OnEscapePressed", handler: fun(self: Frame), bindingType?: LE_SCRIPT_BINDING_TYPE): boolean
+---@overload fun(self: Frame, script: "OnSpacePressed", handler: fun(self: Frame), bindingType?: LE_SCRIPT_BINDING_TYPE): boolean
+---@overload fun(self: Frame, script: "OnTabPressed", handler: fun(self: Frame), bindingType?: LE_SCRIPT_BINDING_TYPE): boolean
+---@overload fun(self: Frame, script: "OnArrowPressed", handler: fun(self: Frame, key: string), bindingType?: LE_SCRIPT_BINDING_TYPE): boolean
+---@overload fun(self: Frame, script: "OnEditFocusGained", handler: fun(self: Frame), bindingType?: LE_SCRIPT_BINDING_TYPE): boolean
+---@overload fun(self: Frame, script: "OnEditFocusLost", handler: fun(self: Frame), bindingType?: LE_SCRIPT_BINDING_TYPE): boolean
+---@overload fun(self: Frame, script: "OnTextSet", handler: fun(self: Frame), bindingType?: LE_SCRIPT_BINDING_TYPE): boolean
+---@overload fun(self: Frame, script: "OnCursorChanged", handler: fun(self: Frame, x: number, y: number, width: number, height: number), bindingType?: LE_SCRIPT_BINDING_TYPE): boolean
+---@overload fun(self: Frame, script: "OnValueChanged", handler: fun(self: Frame, value: number, userInput: boolean), bindingType?: LE_SCRIPT_BINDING_TYPE): boolean
+---@overload fun(self: Frame, script: "OnMinMaxChanged", handler: fun(self: Frame, min: number, max: number), bindingType?: LE_SCRIPT_BINDING_TYPE): boolean
+---@overload fun(self: Frame, script: "OnVerticalScroll", handler: fun(self: Frame, offset: number), bindingType?: LE_SCRIPT_BINDING_TYPE): boolean
+---@overload fun(self: Frame, script: "OnHorizontalScroll", handler: fun(self: Frame, offset: number), bindingType?: LE_SCRIPT_BINDING_TYPE): boolean
+---@overload fun(self: Frame, script: "OnScrollRangeChanged", handler: fun(self: Frame, xRange: number, yRange: number), bindingType?: LE_SCRIPT_BINDING_TYPE): boolean
+---@overload fun(self: Frame, script: "OnColorSelect", handler: fun(self: Frame, r: number, g: number, b: number), bindingType?: LE_SCRIPT_BINDING_TYPE): boolean
+---@overload fun(self: Frame, script: "OnCooldownDone", handler: fun(self: Frame), bindingType?: LE_SCRIPT_BINDING_TYPE): boolean
+---@overload fun(self: Frame, script: "OnTooltipCleared", handler: fun(self: Frame), bindingType?: LE_SCRIPT_BINDING_TYPE): boolean
 ---@param scriptType ScriptFrame
 ---@param handler function
 ---@param bindingType? LE_SCRIPT_BINDING_TYPE

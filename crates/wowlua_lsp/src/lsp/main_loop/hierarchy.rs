@@ -338,6 +338,70 @@ pub(super) fn find_implementations_across_workspace(
     locations
 }
 
+/// What implements the class or method at `position`: the classes inheriting from
+/// the class, directly or not, or their own definitions of the method.
+pub(super) fn implementations_at(
+    uri: &lsp_types::Uri,
+    position: Position,
+    documents: &HashMap<String, Document>,
+    ws: &WorkspaceState,
+) -> Vec<Location> {
+    let target = with_doc_at_position(documents, uri, position, |_, tree, analysis, offset| {
+        if let Some(ReferenceTarget::Field { table_idx, field_name }) = analysis.reference_target_at(tree, offset)
+            && let Some(class) = analysis.table(table_idx).class_name.clone()
+        {
+            return Some((class, Some(field_name)));
+        }
+        Some((analysis.type_hierarchy_class_at(tree, offset)?, None))
+    });
+    let Some((class_name, method)) = target else { return Vec::new() };
+
+    let children = descendant_classes(&class_name, ws);
+    let mut resolver = LocationResolver::with_documents(documents);
+    let mut locations = Vec::new();
+    if let Some(method) = method {
+        for globals in ws.ws_file_globals.values() {
+            for global in globals {
+                let defines = matches!(&global.kind, ExternalGlobalKind::Method(_, name, _) if *name == method);
+                if defines && children.contains(global.name.as_str())
+                    && let Some(path) = &global.source_path
+                    && let Some(location) = resolver.resolve_range(path, global.def_start, global.def_end, ws.ws_file_scanned_buffers.get(path).cloned())
+                {
+                    locations.push(location);
+                }
+            }
+        }
+    } else {
+        for class in ws.ws_file_classes.values().flatten().filter(|c| children.contains(c.name.as_str())) {
+            locations.extend(scanned_declaration(&mut resolver, class, ws));
+        }
+    }
+    locations.sort_by_key(|l| (l.uri.to_string(), l.range.start.line, l.range.start.character));
+    locations.dedup();
+    locations
+}
+
+/// The workspace classes inheriting from `class_name`, directly or not.
+fn descendant_classes<'a>(class_name: &'a str, ws: &'a WorkspaceState) -> HashSet<&'a str> {
+    // A parent may be parameterized, e.g. "Base<T>".
+    let mut by_parent: HashMap<&str, Vec<&str>> = HashMap::default();
+    for class in ws.ws_file_classes.values().flatten() {
+        for parent in &class.parents {
+            by_parent.entry(parent.split('<').next().unwrap_or(parent)).or_default().push(&class.name);
+        }
+    }
+    let mut found = HashSet::default();
+    let mut pending = vec![class_name];
+    while let Some(parent) = pending.pop() {
+        for &child in by_parent.get(parent).into_iter().flatten() {
+            if child != class_name && found.insert(child) {
+                pending.push(child);
+            }
+        }
+    }
+    found
+}
+
 /// Build a `TypeHierarchyItem` for `class_name` (see [`TypeHierarchyItems`]).
 pub(super) fn build_type_hierarchy_item_for_class(
     class_name: &str,

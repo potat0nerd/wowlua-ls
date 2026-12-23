@@ -34,6 +34,10 @@ pub(in crate::stub_gen) struct StubSecrecy {
     pub(in crate::stub_gen) satisfies: Option<GuardAnnotation>,
     /// `@secret-precondition`s from the secret predicate table.
     pub(in crate::stub_gen) preconditions: Vec<SecretPrecondition>,
+    /// The documentation's `MayReturnNothing`, which Ketho's annotations drop too:
+    /// every return is nilable. Nothing about secrecy, but a fact of the same
+    /// documentation, for the same stubs.
+    pub(in crate::stub_gen) may_return_nothing: bool,
 }
 
 /// A curated guard annotation: its leading word (predicate list, `*`,
@@ -71,15 +75,20 @@ impl GuardAnnotation {
 
 impl StubSecrecy {
     fn is_empty(&self) -> bool {
+        !self.may_return_nothing && self.has_no_secrecy()
+    }
+
+    fn has_no_secrecy(&self) -> bool {
         self.when.is_empty() && self.args.is_none() && self.aspects.is_empty()
             && !self.entries.iter().any(|(_, secret)| *secret)
             && self.clears.is_none() && self.restriction_guard.is_none() && self.satisfies.is_none()
             && self.preconditions.is_empty()
     }
 
-    /// Whether a failing precondition returns nothing, which makes every return nilable.
+    /// Whether the function may return nothing (a failing precondition makes it, or
+    /// it is documented to), which makes every return nilable.
     fn nilable_returns(&self) -> bool {
-        self.preconditions.iter().any(SecretPrecondition::returns_nothing)
+        self.may_return_nothing || self.preconditions.iter().any(SecretPrecondition::returns_nothing)
     }
 
     /// `params` are the stub's own parameter names, which can differ from the
@@ -678,6 +687,7 @@ pub(in crate::stub_gen) fn build_secret_index(
         if let Some((_, policy)) = DOCUMENTED_ARGS_OVERRIDES.iter().find(|(name, _)| *name == key) {
             s.args = *policy;
         }
+        s.may_return_nothing = func.may_return_nothing;
         if !s.is_empty() {
             index.functions.insert(key, s);
         }
@@ -687,6 +697,8 @@ pub(in crate::stub_gen) fn build_secret_index(
             continue;
         };
         for func in &api.functions {
+            // A method's `MayReturnNothing` (`GetLeft` of a region never placed) is left
+            // out: whether it does is up to what the code did with its own object.
             let s = entry_secrecy(&func.secrecy, &func.arguments, &func.returns, "SecretReturns", false);
             if !s.is_empty() {
                 index.functions.insert(format!("{class}:{}", func.name), s);
@@ -699,7 +711,10 @@ pub(in crate::stub_gen) fn build_secret_index(
             index.events.insert(event.literal_name.clone(), s);
         }
     }
-    index.documented_functions = index.functions.len();
+    index.documented_functions = index.functions.values().filter(|s| !s.has_no_secrecy()).count();
+    for name in UNDOCUMENTED_MAY_RETURN_NOTHING {
+        index.functions.entry(name.to_string()).or_default().may_return_nothing = true;
+    }
     for spec in SECRET_CLEARS {
         if let Some(guard) = guard_annotation(docs, &predicates, spec, spec.0, GuardHead::Predicates) {
             index.functions.entry(spec.0.to_string()).or_default().clears = Some(guard);
@@ -803,7 +818,7 @@ pub(in crate::stub_gen) fn nilable_type(ty: &str) -> String {
 }
 
 /// Rewrite the type token of a `---@return T name` line: wrap a secret return,
-/// and make it nilable when a failing precondition returns nothing.
+/// and make it nilable when the function may return nothing.
 fn rewrite_return_line(line: &str, secrecy: &StubSecrecy, index: usize) -> String {
     let Some(rest) = line.strip_prefix("---@return ") else { return line.to_string() };
     let mut parts = rest.splitn(3, ' ');
@@ -843,6 +858,53 @@ fn function_line_signature(line: &str) -> Option<(&str, Vec<String>)> {
     Some((name, params))
 }
 
+/// Functions that return nothing for what they have no answer to, though their
+/// documentation says neither `MayReturnNothing` nor `Nilable`: a unit that isn't
+/// casting, an ID that doesn't exist. Each was called that way in the client (12.2.0).
+const UNDOCUMENTED_MAY_RETURN_NOTHING: &[&str] = &[
+    "C_PetJournal.GetNumCollectedInfo",
+    "C_PetJournal.GetPetInfoByItemID",
+    "GetActionInfo",
+    "GetInventoryItemDurability",
+    "GetInventoryItemID",
+    "GetInventoryItemQuality",
+    "GetInventoryItemTexture",
+    "GetMacroInfo",
+    "GetMacroItem",
+    "GetMacroSpell",
+    "GetSpecializationInfoByID",
+    "GetSpecializationRole",
+    "UnitCastingInfo",
+    "UnitChannelInfo",
+];
+
+/// Functions documented to maybe return nothing that do so only for a unit that
+/// doesn't exist, which the player always does. (The other unit functions return
+/// nothing for a player who isn't casting, has no power bar, ….)
+const ALWAYS_ANSWER_FOR_PLAYER: &[&str] = &["UnitClass", "UnitClassBase", "UnitPowerType", "UnitRace"];
+
+/// The `@overload` of the function annotated by `block`, for `"player"` as its first
+/// argument: its returns as they're declared, neither nilable nor secret.
+fn player_overload(block: &[String], params: &[String]) -> String {
+    let mut signature = Vec::new();
+    for (i, param) in params.iter().enumerate() {
+        if i == 0 {
+            signature.push(format!("{param}: \"player\""));
+            continue;
+        }
+        let declared = block.iter().find_map(|line| {
+            let mut words = line.strip_prefix("---@param ")?.split_whitespace();
+            let name = words.next().filter(|n| n.trim_end_matches('?') == param)?;
+            Some(format!("{name}: {}", words.next()?))
+        });
+        signature.push(declared.unwrap_or_else(|| format!("{param}?: any")));
+    }
+    let returns: Vec<&str> = block.iter()
+        .filter_map(|line| line.strip_prefix("---@return ")?.split_whitespace().next())
+        .collect();
+    format!("---@overload fun({}): {}", signature.join(", "), returns.join(", "))
+}
+
 /// Apply the index to one stub file. Returns `None` when nothing changed.
 pub(in crate::stub_gen) fn apply_secret_annotations(text: &str, index: &SecretIndex) -> Option<String> {
     let mut out: Vec<String> = Vec::new();
@@ -854,6 +916,10 @@ pub(in crate::stub_gen) fn apply_secret_annotations(text: &str, index: &SecretIn
     for line in text.lines() {
         if let Some((name, params)) = function_line_signature(line) {
             if let Some(secrecy) = index.function(name) {
+                if secrecy.may_return_nothing && ALWAYS_ANSWER_FOR_PLAYER.contains(&name) {
+                    let overload = player_overload(&out[block_start..], &params);
+                    out.insert(block_start, overload);
+                }
                 let mut return_index = 0;
                 for entry in &mut out[block_start..] {
                     if entry.starts_with("---@return ") {

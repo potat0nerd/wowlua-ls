@@ -1,4 +1,5 @@
 use crate::analysis::AnalysisResult;
+use crate::annotations::annotation_scanning::diagnostic_directive_arguments;
 use crate::annotations::find_diagnostic_directive;
 use crate::syntax::{NodeOrToken, SyntaxKind, SyntaxNode};
 use crate::syntax::tree::SyntaxTree;
@@ -26,6 +27,7 @@ impl DiagnosticPass for UnknownDiagCode {
             // the whole comment), so an identical substring earlier in the comment
             // can't capture the emitted range.
             let body_base = tok_start + text.len() - body.len();
+            let body = diagnostic_directive_arguments(body);
 
             let Some(colon_in_body) = body.find(':') else {
                 // No colon. A bare keyword (`---@diagnostic disable-next-line`)

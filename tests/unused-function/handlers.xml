@@ -1,0 +1,8 @@
+<Ui xmlns="http://www.blizzard.com/wow/ui/">
+    <Frame name="UnusedFnRowTemplate" mixin="UnusedFnRowMixin" virtual="true">
+        <Scripts>
+            <OnLoad method="CalledByHandler"/>
+            <OnShow>self:GetParent():CalledByScript()</OnShow>
+        </Scripts>
+    </Frame>
+</Ui>

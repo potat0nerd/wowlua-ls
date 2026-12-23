@@ -163,7 +163,9 @@ impl DiagnosticPass for CallArity {
                         let is_unannotated = func.param_annotations.get(i)
                             .is_none_or(|a| matches!(a, crate::annotations::AnnotationType::Simple(s) if s.is_empty()));
                         let is_ann_nullable = func.param_annotations.get(i)
-                            .is_some_and(crate::annotations::annotation_type_is_nullable);
+                            .is_some_and(crate::annotations::annotation_type_is_nullable)
+                            // An alias whose type allows `nil`.
+                            || analysis.ir.param_decl_type(func, i).is_some_and(ValueType::contains_nil);
                         if is_optional || is_unannotated || is_ann_nullable {
                             count -= 1;
                         } else {

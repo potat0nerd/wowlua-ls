@@ -5,7 +5,7 @@
 
 -- All tags after ---@ (no context: shows everything)
 ---@
---  ^ comp: param, return, type, class, field, alias, enum, event, overload, defclass, generic, cast, as, builds-field, built-name, built-extends, constructor, deprecated, nodiscard, noreturn, private, protected, accessor, meta, diagnostic, type-narrows, returns-class-name, returns-enum, flavor-narrows, narrows-arg, stores-into, creates-global, requires, secret-when, secret-args, secret-aspect, secret-guard, secret-unless, correlated, see
+--  ^ comp: param, return, type, class, field, alias, enum, event, overload, defclass, generic, cast, as, builds-field, built-name, built-extends, constructor, deprecated, nodiscard, noreturn, private, protected, package, accessor, operator, meta, diagnostic, type-narrows, returns-class-name, returns-enum, flavor-narrows, narrows-arg, stores-into, creates-global, requires, secret-when, secret-args, secret-aspect, secret-guard, secret-unless, correlated, see
 
 -- Partial prefix: "re" → return, requires, returns-class-name, returns-enum
 ---@diagnostic disable-next-line: malformed-annotation
@@ -17,10 +17,10 @@
 ---@se
 --    ^ comp: secret-when, secret-args, secret-aspect, secret-guard, secret-unless, see
 
--- Partial prefix: "p" → param, private, protected
+-- Partial prefix: "p" → param, private, protected, package
 ---@diagnostic disable-next-line: malformed-annotation
 ---@p
---   ^ comp: param, private, protected
+--   ^ comp: param, private, protected, package
 
 -- Partial prefix: "cl" → class
 ---@diagnostic disable-next-line: malformed-annotation
@@ -57,22 +57,22 @@
 -- Function context: after @param, only function-applicable tags appear
 ---@param x number
 ---@
---  ^ comp: param, return, cast, overload, defclass, generic, builds-field, built-name, built-extends, constructor, deprecated, nodiscard, noreturn, private, protected, diagnostic, type-narrows, returns-class-name, returns-enum, flavor-narrows, narrows-arg, stores-into, creates-global, requires, secret-when, secret-args, secret-aspect, secret-guard, secret-unless, see
+--  ^ comp: param, return, cast, overload, defclass, generic, builds-field, built-name, built-extends, constructor, deprecated, nodiscard, noreturn, private, protected, package, diagnostic, type-narrows, returns-class-name, returns-enum, flavor-narrows, narrows-arg, stores-into, creates-global, requires, secret-when, secret-args, secret-aspect, secret-guard, secret-unless, see
 function ctxFuncTest(x) end
 
 -- Class context: after @class, only class-applicable tags appear
 ---@class CtxClassTest
 ---@
---  ^ comp: field, accessor, correlated, overload, constructor, deprecated, nodiscard, private, protected, diagnostic, see
+--  ^ comp: field, accessor, operator, correlated, overload, constructor, deprecated, nodiscard, private, protected, package, diagnostic, see
 
 -- Function context inferred from function below (no prior tags)
 ---@
---  ^ comp: param, return, cast, overload, defclass, generic, builds-field, built-name, built-extends, constructor, deprecated, nodiscard, noreturn, private, protected, diagnostic, type-narrows, returns-class-name, returns-enum, flavor-narrows, narrows-arg, stores-into, creates-global, requires, secret-when, secret-args, secret-aspect, secret-guard, secret-unless, see
+--  ^ comp: param, return, cast, overload, defclass, generic, builds-field, built-name, built-extends, constructor, deprecated, nodiscard, noreturn, private, protected, package, diagnostic, type-narrows, returns-class-name, returns-enum, flavor-narrows, narrows-arg, stores-into, creates-global, requires, secret-when, secret-args, secret-aspect, secret-guard, secret-unless, see
 function ctxInferredFunc() end
 
 -- Function context with params: "Annotate function" appears alongside tags
 ---@
---  ^ comp: Annotate function, param, return, cast, overload, defclass, generic, builds-field, built-name, built-extends, constructor, deprecated, nodiscard, noreturn, private, protected, diagnostic, type-narrows, returns-class-name, returns-enum, flavor-narrows, narrows-arg, stores-into, creates-global, requires, secret-when, secret-args, secret-aspect, secret-guard, secret-unless, see
+--  ^ comp: Annotate function, param, return, cast, overload, defclass, generic, builds-field, built-name, built-extends, constructor, deprecated, nodiscard, noreturn, private, protected, package, diagnostic, type-narrows, returns-class-name, returns-enum, flavor-narrows, narrows-arg, stores-into, creates-global, requires, secret-when, secret-args, secret-aspect, secret-guard, secret-unless, see
 function ctxWithParams(a, b) end
 
 -- ── Param name completions ───────────────────────────────────────────────────
@@ -276,7 +276,7 @@ end
 
 -- @diagnostic enable: completes codes with prefix "un"
 ---@diagnostic enable: un
---                        ^ comp: undefined-global, undefined-field, unused-local, unreachable-code, undefined-doc-param, unknown-diag-code, unbalanced-assignments, unused-function, undefined-doc-class, undefined-doc-name, unused-vararg, unknown-param-type, unknown-return-type, unknown-local-type, unknown-field-type, unknown-callback-event, undefined-env-child, unknown-cast-variable, unknown-operator, unnecessary-assert, unused-label
+--                        ^ comp: undefined-global, undefined-field, unused-local, unreachable-code, undefined-doc-param, unknown-diag-code, unbalanced-assignments, unused-function, undefined-doc-class, undefined-doc-name, unused-vararg, unknown-param-type, unknown-return-type, unknown-local-type, unknown-field-type, unknown-callback-event, undefined-env-child, unknown-cast-variable, unknown-operator, unnecessary-assert, unused-label, unchecked-index, unknown-event, unknown-script
 
 -- @diagnostic disable-next-line: completes codes
 ---@diagnostic disable-next-line: red

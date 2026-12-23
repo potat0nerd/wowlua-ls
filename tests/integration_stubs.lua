@@ -1496,19 +1496,19 @@ local function roundTrip(item)
 end
 
 -- A pool created with a template the call can't name keeps `FramePool<T, Tp>`'s
--- `Tp` unbound: what it acquires is the frame type, never `FRAME & Tp`.
+-- `Tp` unbound: what it acquires is the frame type, never `Frame & Tp`.
 local templatedPools = CreateFramePoolCollection()
 local function acquireTemplated(templateName)
   local pool = templatedPools:GetOrCreatePool("FRAME", UIParent, templateName)
   local acquired = pool:Acquire()
   return acquired
-  --     ^ hover: (local) acquired: FRAME {
+  --     ^ hover: (local) acquired: Frame {
 end
 
 -- A generic another parameter names too isn't bound by this argument alone:
 -- `next(t, index)`'s `K` is the table's key type as much.
 local function nextKey(t, key)
-  --           ^ hover: (local) function nextKey(t: table, key)\n-> ?
+  --           ^ hover: (local) function nextKey(t: table, key)\n-> number | string | nil
   local k = next(t, key)
   return k
 end
@@ -1994,8 +1994,8 @@ local _entranceLen = _entrancePos:GetLength()
 -- diagnostic's absence; the hovers pin the recovered second return type. The plain
 -- table argument draws missing-fields exactly as it does with a single target.
 local _continentID, _worldPos = C_Map.GetWorldPosFromMapPos(84, { x = 0.5, y = 0.5 })
---    ^ hover: (local) _continentID: number
---                  ^ hover: (local) _worldPos: Vector2DMixin
+--    ^ hover: (local) _continentID: number?
+--                  ^ hover: (local) _worldPos: Vector2DMixin?
 --                                                              ^ diag: missing-fields
 
 -- ── UiMapPoint static factories return the nominal UiMapPoint (not an anon shape) ──
@@ -2380,3 +2380,66 @@ local bagExtended = bagButton:IsExtended()
 --    ^ hover: (local) bagExtended: boolean
 bagButton:SetScript("OnClick", function(_, mouseButton, down) print(mouseButton, down) end)
 --                                         ^ hover: (param) mouseButton: string
+
+-- A string an overload's literals don't include takes the base signature.
+local clockText = date("%H:%M")
+--    ^ hover: (local) clockText: string
+local clockChoice = date(clockText == "" and "%H" or "%Y")
+--    ^ hover: (local) clockChoice: string
+local clockYear = date("*t").year
+--    ^ hover: (local) clockYear: number
+-- The player always exists; another unit may not.
+local _, playerFile = UnitClass("player")
+--       ^ hover: (local) playerFile: string
+local _, targetFile = UnitClass("target")
+--       ^ hover: (local) targetFile: secret<string>?
+
+-- Script handlers' parameters are typed per script.
+local scriptBox = CreateFrame("EditBox")
+scriptBox:SetScript("OnTextChanged", function(self, userInput)
+    --                                              ^ hover: (param) userInput: boolean
+end)
+scriptBox:HookScript("OnMouseWheel", function(self, delta)
+    --                                              ^ hover: (param) delta: number
+end, LE_SCRIPT_BINDING_TYPE_INTRINSIC_PRECALL)
+scriptBox:HookScript("OnEnterPressed", function(self) end, 0)
+-- An argument Blizzard documents a default for may be left out.
+---@param duration DurationObject
+---@param formatter NumericFormatter
+local function remainingText(duration, formatter) return duration:FormatRemainingDuration(formatter) end
+remainingText(C_DurationUtil.CreateDuration(), C_StringUtil.CreateNumericRuleFormatter())
+-- Mixins a template attaches with `<Mixin key="...">` elements.
+local auraContainer = CreateFrame("AuraContainer", nil, UIParent, "CustomAuraContainerTemplate")
+auraContainer:SetUnit("player")
+auraContainer:SetFlowLayoutPadding(0, 0, 0, 0)
+auraContainer:AddAuraGroup("all", "HELPFUL", {})
+local poolTemplate = CreateFramePool("Button", UIParent, "UIPanelButtonTemplate"):GetTemplate()
+--    ^ hover: (local) poolTemplate: string?
+CreateFrame("Cooldown"):SetSwipeTexture(136235, 1, 1, 1, 1)
+
+---@param object table
+local function bareTableReads(object)
+    for k, v in pairs(object) do
+        print(k, v)
+--            ^ hover: (local) k: number | string
+--               ^ hover: (local) v: any
+    end
+    for i, item in ipairs(object) do
+        print(i, item)
+--               ^ hover: (local) item: any
+    end
+end
+
+---@param map table<string, number>
+---@param mixed table<number|string, number>
+local function mapLoops(map, mixed)
+    for _, v in ipairs(map) do print(v) end
+--                     ^ diag: map-as-list
+    for i = 1, #map do print(map[i]) end
+--             ^ diag: map-as-list
+    for i = 1, 10 do
+        print(map[i], mixed[i])
+--            ^ diag: map-as-list
+    end
+    for k in pairs(map) do print(map[k]) end
+end

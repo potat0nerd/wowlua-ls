@@ -1115,6 +1115,7 @@ pub struct AnnotationBlock {
     pub alias_continuations: Vec<AnnotationType>,
     pub overloads: Vec<String>,
     pub meta: bool,
+    pub public: bool,
     pub deprecated: bool,
     /// Optional guidance text following `@deprecated` (e.g. the replacement API).
     /// Shown in hover and appended to the `deprecated` diagnostic message.
@@ -1977,6 +1978,53 @@ pub fn field_comment_name(comment: &str) -> Option<(&str, usize)> {
     Some((name, name.as_ptr() as usize - comment.as_ptr() as usize))
 }
 
+/// The metamethod an `@operator` declares: those Lua 5.1 has whose result varies.
+fn operator_metamethod(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "add" => "__add",
+        "sub" => "__sub",
+        "mul" => "__mul",
+        "div" => "__div",
+        "mod" => "__mod",
+        "pow" => "__pow",
+        "concat" => "__concat",
+        "unm" => "__unm",
+        "len" => "__len",
+        _ => return None,
+    })
+}
+
+/// Whether a class field of this name is one `@operator` can declare: what an
+/// instance's metatable has, not the instance.
+pub fn is_operator_field(name: &str) -> bool {
+    name.strip_prefix("__").is_some_and(|name| operator_metamethod(name).is_some())
+}
+
+/// `name(operand): result` after `@operator`, as `(name, operand, result)`.
+fn parse_operator(text: &str) -> Option<(&str, Option<&str>, &str)> {
+    let text = text.trim();
+    let name_end = text.find(|c: char| !c.is_ascii_alphabetic())?;
+    let (name, mut rest) = text.split_at(name_end);
+    let mut operand = None;
+    if let Some(after) = rest.trim_start().strip_prefix('(') {
+        // A function type's own parentheses nest.
+        let mut depth = 0;
+        let close = after.find(|c| {
+            let closes = c == ')' && depth == 0;
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                _ => {}
+            }
+            closes
+        })?;
+        operand = Some(after[..close].trim()).filter(|typ| !typ.is_empty());
+        rest = &after[close + 1..];
+    }
+    let result = leading_type(rest.trim_start().strip_prefix(':')?);
+    (!result.is_empty()).then_some((name, operand, result))
+}
+
 /// Parse the header of an `@field` annotation: visibility, field name, and remaining type text.
 /// Input is the text after `@field` (e.g. `" private foo? number"`).
 /// Returns `(visibility, name_without_?, is_optional, type_text)`.
@@ -1987,6 +2035,10 @@ fn parse_field_header(after_field: &str) -> Option<(Visibility, &str, bool, &str
         else { (Visibility::Public, rest) }
     } else if let Some(r) = rest.strip_prefix("protected") {
         if r.starts_with(char::is_whitespace) { (Visibility::Protected, r.trim_start()) }
+        else { (Visibility::Public, rest) }
+    } else if let Some(r) = rest.strip_prefix("package") {
+        // `@field package table` is a field of that name.
+        if r.starts_with(char::is_whitespace) && r.trim_start().contains(char::is_whitespace) { (Visibility::Package, r.trim_start()) }
         else { (Visibility::Public, rest) }
     } else if let Some(r) = rest.strip_prefix("public") {
         if r.starts_with(char::is_whitespace) { (Visibility::Public, r.trim_start()) }
@@ -2535,6 +2587,8 @@ fn parse_annotation_lines(lines: &[String]) -> AnnotationBlock {
             }
         } else if content.starts_with("@nodiscard") {
             block.nodiscard = true;
+        } else if content.split_whitespace().next() == Some("@public") {
+            block.public = true;
         } else if content.starts_with("@noreturn") {
             block.noreturn = true;
         } else if let Some(rest) = content.strip_prefix("@constructor") {
@@ -2558,12 +2612,46 @@ fn parse_annotation_lines(lines: &[String]) -> AnnotationBlock {
             block.visibility = Visibility::Private;
         } else if content.starts_with("@protected") {
             block.visibility = Visibility::Protected;
+        } else if content.starts_with("@package") {
+            block.visibility = Visibility::Package;
+        } else if let Some(rest) = content.strip_prefix("@operator").filter(|_| block.class.is_some()) {
+            match parse_operator(rest) {
+                Some(("call", operand, result)) => {
+                    let params = operand.map(|ty| format!("arg: {ty}")).unwrap_or_default();
+                    block.overloads.push(format!("fun({params}): {result}"));
+                }
+                Some((name, operand, result)) => {
+                    let Some(metamethod) = operator_metamethod(name) else { continue };
+                    let operand = operand.map(|ty| format!(", other: {ty}")).unwrap_or_default();
+                    let typ = parse_type(&format!("fun(self: self{operand}): {result}"));
+                    match block.fields.iter_mut().find(|(field, ..)| field == metamethod) {
+                        // One for each type of the other operand.
+                        Some((_, AnnotationType::Union(forms), _)) => forms.push(typ),
+                        Some((_, existing, _)) => *existing = AnnotationType::Union(vec![existing.clone(), typ]),
+                        None => block.fields.push((metamethod.to_string(), typ, Visibility::Public)),
+                    }
+                }
+                None => {}
+            }
+        } else if let Some(rest) = content.strip_prefix("@vararg").filter(|r| r.starts_with(char::is_whitespace)) {
+            // The older spelling of `@param ... T`.
+            let rest = rest.trim();
+            let type_only = extract_type_prefix(rest);
+            if !block.params.iter().any(|p| p.name == "...") {
+                block.params.push(ParamInfo {
+                    name: "...".to_string(),
+                    typ: parse_type(type_only),
+                    optional: false,
+                    description: trailing_description(&rest[type_only.len()..]),
+                });
+            }
         } else if let Some(rest) = content.strip_prefix("@accessor") {
             let mut words = argument_words(rest);
             if let Some(name) = words.next() {
                 let vis = match words.next() {
                     Some("private") => Visibility::Private,
                     Some("protected") => Visibility::Protected,
+                    Some("package") => Visibility::Package,
                     Some("public") | None => Visibility::Public,
                     Some(_) => continue,
                 };

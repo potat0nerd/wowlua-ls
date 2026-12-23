@@ -1,3 +1,5 @@
+use std::collections::hash_map::Entry;
+
 use crate::collections::HashMap;
 
 use crate::ast::*;
@@ -10,6 +12,19 @@ use super::{AccessKind, AccessSite, Analysis};
 use super::NarrowTarget;
 use super::build_ir::trimmed_node_end;
 use super::narrowing::GuardNarrow;
+
+/// An entry a guard made in the scope maps for an `and`/`or` right-hand side
+/// (`insert_temp_field_narrow`): which of them holds it.
+enum TempFieldNarrow {
+    /// `narrowed`
+    NonNil,
+    /// `falsy_narrowed`
+    Truthy,
+    /// `type_narrowed`
+    Filtered,
+    /// `type_stripped`
+    Stripped,
+}
 
 impl<'a> Analysis<'a> {
     pub(super) fn lower_expression(&mut self, expression: &Expression<'_>, scope_idx: ScopeIndex) -> ExprId {
@@ -266,11 +281,9 @@ impl<'a> Analysis<'a> {
                     field_guards.extend(guard_call_field_guards);
                     // Temporarily insert field narrowings so RHS sees narrowed types.
                     // We track which entries we inserted so we can remove them after.
-                    let mut temp_field_narrows: Vec<(SymbolIndex, Vec<String>, GuardNarrow)> = Vec::new();
+                    let mut temp_field_narrows: Vec<(NarrowTarget, TempFieldNarrow)> = Vec::new();
                     for (sym_idx, chain, narrow_kind) in &field_guards {
-                        if self.insert_temp_field_narrow(scope_idx, *sym_idx, chain, narrow_kind) {
-                            temp_field_narrows.push((*sym_idx, chain.clone(), narrow_kind.clone()));
-                        }
+                        self.insert_temp_field_narrow(scope_idx, *sym_idx, chain, narrow_kind, &mut temp_field_narrows);
                     }
                     // Temporarily suppress scope-level type narrowing metadata for
                     // the guard symbol so the RHS name lookup uses version_for_scope
@@ -490,30 +503,20 @@ impl<'a> Analysis<'a> {
                         }
                     }
                     // Remove temporary field narrowings so code after `and` sees the un-narrowed types
-                    for (sym_idx, chain, narrow_kind) in &temp_field_narrows {
-                        let key = NarrowTarget::Field(*sym_idx, chain.clone());
-                        if !matches!(narrow_kind, GuardNarrow::StripType(_))
-                            && let Some(set) = self.narrowing.narrowed.get_mut(&scope_idx)
-                        {
-                            set.remove(&key);
-                        }
-                        match narrow_kind {
-                            GuardNarrow::StripFalsy => {
-                                if let Some(set) = self.narrowing.falsy_narrowed.get_mut(&scope_idx) {
-                                    set.remove(&key);
-                                }
+                    for (key, entry) in &temp_field_narrows {
+                        match entry {
+                            TempFieldNarrow::NonNil => {
+                                if let Some(set) = self.narrowing.narrowed.get_mut(&scope_idx) { set.remove(key); }
                             }
-                            GuardNarrow::FilterTo(_) => {
-                                if let Some(map) = self.narrowing.type_narrowed.get_mut(&scope_idx) {
-                                    map.remove(&key);
-                                }
+                            TempFieldNarrow::Truthy => {
+                                if let Some(set) = self.narrowing.falsy_narrowed.get_mut(&scope_idx) { set.remove(key); }
                             }
-                            GuardNarrow::StripType(_) => {
-                                if let Some(map) = self.narrowing.type_stripped.get_mut(&scope_idx) {
-                                    map.remove(&key);
-                                }
+                            TempFieldNarrow::Filtered => {
+                                if let Some(map) = self.narrowing.type_narrowed.get_mut(&scope_idx) { map.remove(key); }
                             }
-                            GuardNarrow::StripNil => {}
+                            TempFieldNarrow::Stripped => {
+                                if let Some(map) = self.narrowing.type_stripped.get_mut(&scope_idx) { map.remove(key); }
+                            }
                         }
                     }
                     // Remove sibling-narrowing tracking map entries (scoped to RHS)
@@ -650,6 +653,14 @@ impl<'a> Analysis<'a> {
                                 return None;
                             }
                             return Some(call);
+                        }
+                        // `return function(...) end`: the annotations are above the `return`.
+                        // As with call arguments, not when it returns several functions.
+                        if parent.kind() == SyntaxKind::ExpressionList
+                            && let Some(ret) = parent.parent().filter(|r| r.kind() == SyntaxKind::ReturnStatement)
+                        {
+                            let functions = parent.children().filter(|c| c.kind() == SyntaxKind::FunctionDefinition).count();
+                            return (functions == 1).then_some(ret);
                         }
                         if parent.kind() != SyntaxKind::BinaryExpression {
                             return None;
@@ -848,32 +859,41 @@ impl<'a> Analysis<'a> {
         }
     }
 
-    /// Temporarily record a field-chain guard for an `and`/`or` right-hand side.
-    /// Returns whether it took a new entry, so the caller removes exactly what it
-    /// added. A `StripType` guard proves nothing about nil.
-    fn insert_temp_field_narrow(&mut self, scope_idx: ScopeIndex, sym_idx: SymbolIndex, chain: &[String], narrow_kind: &GuardNarrow) -> bool {
+    /// Temporarily record a field-chain guard for an `and`/`or` right-hand side,
+    /// adding to `inserted` each entry it made, so the caller removes exactly those:
+    /// a guard can say more of a field an enclosing one already proved non-nil
+    /// (`if t.x then … type(t.x) == "string" and f(t.x)`). A `StripType` guard
+    /// proves nothing about nil.
+    fn insert_temp_field_narrow(&mut self, scope_idx: ScopeIndex, sym_idx: SymbolIndex, chain: &[String], narrow_kind: &GuardNarrow, inserted: &mut Vec<(NarrowTarget, TempFieldNarrow)>) {
         let key = NarrowTarget::Field(sym_idx, chain.to_vec());
-        if let GuardNarrow::StripType(vt) = narrow_kind {
-            let map = self.narrowing.type_stripped.entry(scope_idx).or_default();
-            if map.contains_key(&key) {
-                return false;
-            }
-            map.insert(key, vt.clone());
-            return true;
+        let narrowing = &mut self.narrowing;
+        if !matches!(narrow_kind, GuardNarrow::StripType(_))
+            && narrowing.narrowed.entry(scope_idx).or_default().insert(key.clone())
+        {
+            inserted.push((key.clone(), TempFieldNarrow::NonNil));
         }
-        let inserted = self.narrowing.narrowed.entry(scope_idx).or_default().insert(key.clone());
-        if inserted {
-            match narrow_kind {
-                GuardNarrow::StripFalsy => {
-                    self.narrowing.falsy_narrowed.entry(scope_idx).or_default().insert(key);
+        let entry = match narrow_kind {
+            GuardNarrow::StripNil => return,
+            GuardNarrow::StripFalsy => narrowing.falsy_narrowed.entry(scope_idx).or_default()
+                .insert(key.clone()).then_some(TempFieldNarrow::Truthy),
+            GuardNarrow::FilterTo(vt) => match narrowing.type_narrowed.entry(scope_idx).or_default().entry(key.clone()) {
+                Entry::Occupied(_) => None,
+                Entry::Vacant(slot) => {
+                    slot.insert(vt.clone());
+                    Some(TempFieldNarrow::Filtered)
                 }
-                GuardNarrow::FilterTo(vt) => {
-                    self.narrowing.type_narrowed.entry(scope_idx).or_default().insert(key, vt.clone());
+            },
+            GuardNarrow::StripType(vt) => match narrowing.type_stripped.entry(scope_idx).or_default().entry(key.clone()) {
+                Entry::Occupied(_) => None,
+                Entry::Vacant(slot) => {
+                    slot.insert(vt.clone());
+                    Some(TempFieldNarrow::Stripped)
                 }
-                GuardNarrow::StripNil | GuardNarrow::StripType(_) => {}
-            }
+            },
+        };
+        if let Some(entry) = entry {
+            inserted.push((key, entry));
         }
-        inserted
     }
 
     // ── Parser2 split-identifier handlers ──────────────────────────────────────
@@ -947,6 +967,12 @@ impl<'a> Analysis<'a> {
             self.symbol_version_at.insert(tok_start, version_idx);
             let sym_ref = self.ir.push_expr(Expr::SymbolRef(symbol_idx, version_idx));
             self.sym_ref_sites.entry(symbol_idx).or_default().push((sym_ref, tok_start));
+            if !symbol_idx.is_external()
+                && self.ir.sym(symbol_idx).scope_idx == ScopeIndex(0)
+                && !self.ir.local_decl_symbols.contains(&symbol_idx)
+            {
+                self.ir.own_global_reads.insert(sym_ref, scope_idx);
+            }
             let narrowed = if !self.is_narrowing_overridden(symbol_idx, scope_idx) {
                 if self.is_symbol_falsy_narrowed(symbol_idx, scope_idx) {
                     self.ir.push_expr(Expr::StripFalsy(sym_ref))
@@ -1087,6 +1113,7 @@ impl<'a> Analysis<'a> {
             self.symbol_version_at.insert(name_token_start, version_idx);
             let sym_ref = self.ir.push_expr(Expr::SymbolRef(symbol_idx, version_idx));
             self.sym_ref_sites.entry(symbol_idx).or_default().push((sym_ref, name_token_start));
+            self.ir.global_env_reads.insert(sym_ref);
             sym_ref
         } else {
             self.ir.push_expr(Expr::Unknown)
@@ -1157,13 +1184,7 @@ impl<'a> Analysis<'a> {
         let literal_key = crate::ast::extract_bracket_literal_key(node);
 
         // Determine the field name for narrowing lookup: literal key or simple variable name
-        let narrowing_field_name = literal_key.clone().or_else(|| {
-            if let Expr::SymbolRef(sym_idx, _) = self.ir.expr(key)
-                && let SymbolIdentifier::Name(name) = &self.ir.sym(*sym_idx).id {
-                    return Some(name.clone());
-                }
-            None
-        });
+        let narrowing_field_name = literal_key.clone().or_else(|| self.ir.bracket_key_segment(key));
 
         // Push BracketIndex now so we have its expr_id for and-guard suppression tracking.
         let bracket_expr = self.ir.push_expr(Expr::BracketIndex { table: base, key, literal_key });
@@ -1227,11 +1248,18 @@ impl<'a> Analysis<'a> {
 
         if let Some(method_token) = method_token {
             let r = method_token.text_range();
-            self.ir.push_expr(Expr::FieldAccess {
+            let method = self.ir.push_expr(Expr::FieldAccess {
                 table: base,
                 field: method_token.text().to_string(),
                 field_range: Some((u32::from(r.start()), u32::from(r.end()))),
-            })
+            });
+            // A guard on obj.method also applies to obj:method(...).
+            if let Some((sym, chain)) = self.ir.extract_field_chain(method)
+                && let Some(ty) = self.get_field_type_narrowing(sym, &chain, scope_idx).cloned()
+            {
+                return self.ir.push_expr(Expr::TypeFilter(method, ty));
+            }
+            method
         } else {
             base
         }
@@ -1512,9 +1540,9 @@ impl<'a> Analysis<'a> {
     }
 
     /// Record that `receiver`, lowered from `node`, is indexed or called (`secret-access`).
-    fn record_access(&mut self, receiver: ExprId, node: SyntaxNode<'_>, kind: AccessKind) {
+    pub(super) fn record_access(&mut self, receiver: ExprId, node: SyntaxNode<'_>, kind: AccessKind) {
         let start = u32::from(node.text_range().start());
-        self.ir.access_sites.push(AccessSite { receiver, start, end: trimmed_node_end(node), kind });
+        self.ir.access_sites.push(AccessSite { receiver, start, end: trimmed_node_end(node), kind, in_target: false });
     }
 }
 

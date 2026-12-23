@@ -457,7 +457,7 @@ impl<'a> Analysis<'a> {
                 // on re-resolved params) get re-evaluated in the next fixpoint iteration.
                 // Builder chain call results are preserved via `builder_call_memo` so
                 // re-resolution doesn't duplicate the built tables.
-                self.resolved_expr_cache.fill(None);
+                self.clear_expr_cache();
                 // Repopulate pending_calls and symbol-backed FunctionCalls so call-site
                 // diagnostics (type-mismatch, need-check-nil) re-emit against the refreshed
                 // param types. Without this, calls drained on their first resolution
@@ -503,6 +503,7 @@ impl<'a> Analysis<'a> {
             }
         }
 
+        self.retype_dropped_reads();
         self.finalize_any_branch_merges();
         self.dedup_synthesized_return_overloads();
         // Order matters: deferred field assignments must run first so that
@@ -541,6 +542,9 @@ impl<'a> Analysis<'a> {
             self.reresolve_calls(&calls);
             self.reresolve_unresolved_after_deferred();
         }
+        if self.type_unresolved_writes_as_declared() {
+            self.reresolve_unresolved_after_deferred();
+        }
         self.warm_unresolved_field_reads();
         self.warm_slot_write_targets();
         self.warm_class_ctor_entries();
@@ -548,6 +552,28 @@ impl<'a> Analysis<'a> {
         self.finalize_enum_kinds();
         self.populate_deferred_overlay();
         self.ir.stand_ins_settled = true;
+    }
+
+    /// Forget every expression's type, for another pass to work out again.
+    pub(super) fn clear_expr_cache(&mut self) {
+        for (i, ty) in self.resolved_expr_cache.iter_mut().enumerate() {
+            if ty.take().is_some() {
+                self.dropped_reads.insert(ExprId(i));
+            }
+        }
+    }
+
+    /// Type the expressions `clear_expr_cache` dropped that no later pass asked for:
+    /// what only an already typed symbol or return read. The diagnostics read them
+    /// as they do in a file whose fixpoint never had to start over.
+    fn retype_dropped_reads(&mut self) {
+        let mut dropped: Vec<ExprId> = std::mem::take(&mut self.dropped_reads).into_iter()
+            .filter(|id| self.resolved_expr_cache.get(id.val()).is_none_or(Option::is_none))
+            .collect();
+        dropped.sort_unstable_by_key(|id| id.val());
+        for id in dropped {
+            self.resolve_expr(id);
+        }
     }
 
     /// Give the fields read where the fixpoint resolved no read — a condition (`if
@@ -773,13 +799,27 @@ impl<'a> Analysis<'a> {
     /// doesn't make the global `nil` for the rest of it. Decided each time the
     /// source resolves, which keeps its value: one that reads `nil` only until the
     /// fixpoint settles (a merge waiting on an `any` branch) types it in the end.
+    /// An `any` assigned to a variable declared `---@type T` leaves it `T`.
     fn written_version_type(&self, si: SymbolIndex, vi: usize, resolved: ValueType) -> ValueType {
+        if matches!(resolved, ValueType::Any)
+            && let Some(declared) = self.declared_type_of_write(si, vi)
+        {
+            return declared.clone();
+        }
         if !matches!(resolved, ValueType::Nil) {
             return resolved;
         }
         self.ir.stub_global_write(si, vi)
             .and_then(|stub| self.sym(stub).versions.last()?.resolved_type.clone())
             .unwrap_or(resolved)
+    }
+
+    /// The `---@type` the variable `si` was declared with, when version `vi` is a
+    /// later assignment to it. An assigned value whose type isn't known (`any`, or
+    /// nothing resolves) says nothing the declaration doesn't, so it holds.
+    fn declared_type_of_write(&self, si: SymbolIndex, vi: usize) -> Option<&ValueType> {
+        self.ir.symbols[si.val()].versions[vi].original_type_source?;
+        self.ir.symbol_type_annotations.get(&si).filter(|_| vi > 0)
     }
 
     /// True when `expr_id` is a narrowing whose operand resolved but which left
@@ -865,6 +905,27 @@ impl<'a> Analysis<'a> {
                 break;
             }
         }
+    }
+
+    /// Give the assignments that never resolved, to variables declared `---@type
+    /// T`, that type (`declared_type_of_write`). True when there were any.
+    fn type_unresolved_writes_as_declared(&mut self) -> bool {
+        let mut declared_any = false;
+        let declared_syms: Vec<SymbolIndex> = self.ir.symbol_type_annotations.keys().copied()
+            .filter(|si| !si.is_external())
+            .collect();
+        for si in declared_syms {
+            for vi in 1..self.ir.symbols[si.val()].versions.len() {
+                let ver = &self.ir.symbols[si.val()].versions[vi];
+                if ver.type_source.is_none() || ver.resolved_type.is_some() {
+                    continue;
+                }
+                let Some(declared) = self.declared_type_of_write(si, vi).cloned() else { continue };
+                self.ir.symbols[si.val()].versions[vi].resolved_type = Some(declared);
+                declared_any = true;
+            }
+        }
+        declared_any
     }
 
     /// After the fixpoint loop, determine each local `@enum` table's value kind
@@ -1236,6 +1297,34 @@ impl<'a> Analysis<'a> {
         self.ir.bracket_key_fields.contains_key(&table_idx) || !self.call_element_writes(table_idx).is_empty()
     }
 
+    /// Whether table `table_idx` holds elements of unknown type, which writes by a
+    /// variable key leave in a table reached through a field (`local db = ns.defaults`,
+    /// `db[name] = v`): which table that is shows only once the locals resolve.
+    fn holds_unknown_elements(&mut self, table_idx: TableIndex) -> bool {
+        if self.ir.keyed_write_tables.contains(&table_idx) {
+            return true;
+        }
+        let held = self.is_written_elements(&ValueType::Table(Some(table_idx)));
+        if held {
+            self.ir.unknown_element_tables.insert(table_idx);
+            self.ir.keyed_write_tables.insert(table_idx);
+        }
+        held
+    }
+
+    /// Whether this file writes elements by a variable key through a local of type `record`.
+    fn is_written_elements(&mut self, record: &ValueType) -> bool {
+        for (table, key, value) in self.ir.deferred_element_writes.clone() {
+            if matches!(self.expr(value), Expr::Literal(ValueType::Nil)) || self.ir.string_literals.contains_key(&key) {
+                continue;
+            }
+            if self.resolve_expr(table).as_ref() == Some(record) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// The element types the writes into table `table_idx` give it before
     /// `infer_bracket_field_types` folds them into `value_type`: each bracket
     /// write's (`bracket_written_element`) and stored value's
@@ -1356,6 +1445,7 @@ impl<'a> Analysis<'a> {
             }
         }
         self.ir.unknown_element_tables.extend(field_maps.iter().copied());
+        self.ir.keyed_write_tables.extend(field_maps.iter().copied());
         field_maps
     }
 
@@ -1476,7 +1566,7 @@ impl<'a> Analysis<'a> {
         // rewritten ExprIds and walk their parent chain, but there is no
         // parent-pointer map in the IR.
         if rewrote_any {
-            self.resolved_expr_cache.fill(None);
+            self.clear_expr_cache();
         }
         self.deferred_sibling_narrowings = remaining;
     }
@@ -3064,10 +3154,8 @@ impl<'a> Analysis<'a> {
                             has_unresolvable = true;
                         }
                     }
-                    if has_unresolvable && skip_primary
-                        && !types.contains(&ValueType::Any)
-                    {
-                        types.push(ValueType::Any);
+                    if has_unresolvable {
+                        super::widen_untyped_write(&mut types, skip_primary);
                     }
                     if types.is_empty() { None } else { Some(ValueType::make_union(types)) }
                 });
@@ -3383,6 +3471,11 @@ impl<'a> Analysis<'a> {
                 .receiver_version
                 .min(self.ir.sym(sym_idx).versions.len().saturating_sub(1));
             let Some(mut table_idx) = self.deferred_write_table(sym_idx, ver_idx, &assign.field_name, assign.expr_id) else {
+                // A frame of several classes (`Frame & Template`) that has the field
+                // keeps its type: nothing else is written.
+                if !matches!(self.ir.sym(sym_idx).versions[ver_idx].resolved_type, Some(ValueType::Intersection(_))) {
+                    self.ir.unplaced_field_writes.insert(assign.field_name);
+                }
                 continue;
             };
             // A field write through a value of a workspace class this file declares
@@ -5526,8 +5619,8 @@ impl<'a> Analysis<'a> {
     /// What a read of `field` through a receiver of type `table_type` resolves to
     /// (`resolve_field_access`).
     fn resolve_field_of(&mut self, table_type: ValueType, field: &str) -> Option<ValueType> {
-        // Field access on any yields any
-        if matches!(table_type, ValueType::Any) { return Some(ValueType::Any); }
+        // Bare tables have the same value type for named and bracket reads.
+        if matches!(table_type, ValueType::Any | ValueType::Table(None)) { return Some(ValueType::Any); }
         // Unwrap opaque aliases — field access works on the inner type
         let table_type = table_type.into_strip_opaque();
         let receiver_is_intersection = matches!(table_type, ValueType::Intersection(_));
@@ -5651,14 +5744,12 @@ impl<'a> Analysis<'a> {
                             has_unresolvable = true;
                         }
                     }
-                    // If the primary was a nil placeholder (skipped) and
-                    // any reassignment couldn't be resolved, the field
-                    // could hold any type — widen to Any.
-                    if has_unresolvable && skip_primary
-                        && !field_types.contains(&ValueType::Any)
-                    {
-                        field_types.push(ValueType::Any);
-                    } else if has_unresolvable && has_extras {
+                    if has_unresolvable {
+                        let mut own = field_types.split_off(pre_len);
+                        super::widen_untyped_write(&mut own, skip_primary);
+                        field_types.extend(own);
+                    }
+                    if has_unresolvable && has_extras && !skip_primary {
                         // The primary resolved (e.g. a `function() end`
                         // placeholder) but a reassignment couldn't. Don't let a
                         // placeholder function lock the field's callable type to
@@ -5888,7 +5979,7 @@ impl<'a> Analysis<'a> {
                         for lit in &key_literals {
                             if let Some(fi) = self.get_field(*idx, lit).cloned()
                                 && let Some(vt) = fi.annotation.or_else(|| self.resolve_expr(fi.expr))
-                                && !field_types.iter().any(|existing| self.types_equivalent(existing, &vt))
+                                && !self.is_structurally_duplicate_type(&field_types, &vt)
                             {
                                 field_types.push(vt);
                             }
@@ -5918,27 +6009,27 @@ impl<'a> Analysis<'a> {
                     // every written key and value resolves (constructor elements
                     // first, which that pass types before any later write). A
                     // table of elements alone waits for the pass. Once settled,
-                    // elements nothing typed in a table that took a scanned
-                    // field's place read as through the scan's `table`.
+                    // elements nothing typed (`t[k] = fill(t[k] or {})`) hold
+                    // anything, whatever the named fields do.
                     if !self.table(*idx).fields.is_empty() && self.has_element_writes(*idx) {
                         if self.elements_settled {
-                            if self.ir.unknown_element_tables.contains(idx) {
-                                return Some(ValueType::Any);
-                            }
-                        } else {
-                            if !self.table(*idx).array_fields.is_empty() {
-                                return None;
-                            }
-                            let keys: Vec<ExprId> = self.ir.bracket_key_fields.get(idx)
-                                .map(|writes| writes.iter().map(|&(key, _)| key).collect())
-                                .unwrap_or_default();
-                            if !keys.into_iter().all(|key| self.resolve_expr(key).is_some()) {
-                                return None;
-                            }
-                            if let Some(vt) = Self::union_of(self.written_element_types(*idx, false)?) {
-                                return Some(vt);
-                            }
+                            return Some(ValueType::Any);
                         }
+                        if !self.table(*idx).array_fields.is_empty() {
+                            return None;
+                        }
+                        let keys: Vec<ExprId> = self.ir.bracket_key_fields.get(idx)
+                            .map(|writes| writes.iter().map(|&(key, _)| key).collect())
+                            .unwrap_or_default();
+                        if !keys.into_iter().all(|key| self.resolve_expr(key).is_some()) {
+                            return None;
+                        }
+                        if let Some(vt) = Self::union_of(self.written_element_types(*idx, false)?) {
+                            return Some(vt);
+                        }
+                    }
+                    if !self.table(*idx).fields.is_empty() && self.holds_unknown_elements(*idx) {
+                        return self.elements_settled.then_some(ValueType::Any);
                     }
                     let names: Vec<String> = {
                         let t = self.table(*idx);
@@ -5960,9 +6051,12 @@ impl<'a> Analysis<'a> {
                         for (expr, ann) in field_data {
                             if let Some(field_vt) = ann.or_else(|| self.resolve_expr(expr))
                                 && !field_vt.contains_type_variable()
-                                && !inferred.iter().any(|existing| self.types_equivalent(existing, &field_vt)) {
+                                && !self.is_structurally_duplicate_type(&inferred, &field_vt) {
                                     inferred.push(field_vt);
                                 }
+                        }
+                        if Self::are_unlike(&inferred) {
+                            return Some(ValueType::Any);
                         }
                         if !inferred.is_empty() {
                             inferred.push(ValueType::Nil);
@@ -6048,6 +6142,9 @@ impl<'a> Analysis<'a> {
         if !types.is_empty() {
             return Some(ValueType::make_union(types));
         }
+        if self.is_written_elements(&ValueType::TableShape(Box::new(shape.clone()))) {
+            return Some(ValueType::Any);
+        }
         for (_, vt) in &shape.fields {
             if !vt.contains_type_variable() && !types.iter().any(|existing| self.types_equivalent(existing, vt)) {
                 types.push(vt.clone());
@@ -6056,8 +6153,33 @@ impl<'a> Analysis<'a> {
         if types.is_empty() {
             return None;
         }
+        if Self::are_unlike(&types) {
+            return Some(ValueType::Any);
+        }
         types.push(ValueType::Nil);
         Some(ValueType::make_union(types))
+    }
+
+    /// Whether `types`, a record's fields, are values of different kinds (`{ size = 1,
+    /// font = "x" }`). Which one `defaults[name]` reads depends on the name, so their
+    /// union would say that a size may be a string.
+    fn are_unlike(types: &[ValueType]) -> bool {
+        fn kinds(ty: &ValueType, out: &mut Vec<&'static str>) {
+            let kind = match ty {
+                ValueType::Union(members) => return members.iter().for_each(|member| kinds(member, out)),
+                ValueType::OpaqueAlias(_, inner) | ValueType::Secret(inner) | ValueType::CaseInsensitive(inner) => return kinds(inner, out),
+                ValueType::Number | ValueType::NumberLiteral(_) => "number",
+                ValueType::String(_) => "string",
+                ValueType::Boolean(_) => "boolean",
+                ValueType::Function(_) | ValueType::FunctionSig(_) => "function",
+                ValueType::Table(_) | ValueType::TableShape(_) | ValueType::Intersection(_) => "table",
+                _ => return,
+            };
+            if !out.contains(&kind) { out.push(kind); }
+        }
+        let mut found = Vec::new();
+        types.iter().for_each(|ty| kinds(ty, &mut found));
+        found.len() > 1
     }
 
     /// What `t[key]` reads from a table carried across files inline
@@ -6286,6 +6408,8 @@ impl<'a> Analysis<'a> {
         let lhs_table = match &lhs_type { ValueType::Table(Some(idx)) => Some(*idx), _ => None };
         let rhs_table = match &rhs_type { ValueType::Table(Some(idx)) => Some(*idx), _ => None };
         let has_table_operand = lhs_table.is_some() || rhs_table.is_some();
+        // What a metamethod takes beside the table it's found on.
+        let other = if lhs_table.is_some() { rhs_type.clone() } else { lhs_type.clone() };
 
         // Try standard resolution (takes ownership — no clone needed on the hot path)
         if !has_table_operand {
@@ -6311,7 +6435,13 @@ impl<'a> Analysis<'a> {
         };
         // Check lhs metatable first, then rhs (Lua semantics)
         let table_idx = lhs_table.or(rhs_table)?;
-        self.resolve_metamethod_return(table_idx, metamethod)
+        self.resolve_metamethod_return(table_idx, metamethod, Some(&other))
+    }
+
+    /// Whether `value` is an instance of the class `expected` names, or of a subclass.
+    fn same_class_value(&self, value: &ValueType, expected: &ValueType) -> bool {
+        matches!((value, expected), (ValueType::Table(Some(value)), ValueType::Table(Some(expected)))
+            if self.ir.is_subclass_of(*value, *expected))
     }
 
     /// Resolve a unary metamethod (__unm or __len) on a table operand.
@@ -6325,12 +6455,12 @@ impl<'a> Analysis<'a> {
             ValueType::Table(Some(idx)) => *idx,
             _ => return None,
         };
-        self.resolve_metamethod_return(table_idx, metamethod)
+        self.resolve_metamethod_return(table_idx, metamethod, None)
     }
 
     /// Look up a metamethod on a table's metatable (or the table itself for @class
     /// tables that define metamethods directly) and resolve its return type.
-    fn resolve_metamethod_return(&self, table_idx: TableIndex, metamethod: &str) -> Option<ValueType> {
+    fn resolve_metamethod_return(&self, table_idx: TableIndex, metamethod: &str, other: Option<&ValueType>) -> Option<ValueType> {
         // Check: 1) the metatable set via setmetatable, 2) the table itself (for @class)
         let candidates = [
             self.table(table_idx).metatable,
@@ -6342,6 +6472,19 @@ impl<'a> Analysis<'a> {
                     && let ValueType::Function(Some(func_idx)) = ann {
                         return self.func(*func_idx).return_annotations.first().cloned();
                     }
+                // `@operator` lines for several types of the other operand.
+                if let Some(ValueType::Union(forms)) = &fi.annotation {
+                    return forms.iter().find_map(|form| {
+                        let ValueType::Function(Some(func_idx)) = form else { return None };
+                        let func = self.func(*func_idx);
+                        let takes = func.args.get(1).and_then(|&arg| self.sym(arg).versions.first()?.resolved_type.as_ref());
+                        let accepts = match (takes, other) {
+                            (Some(takes), Some(other)) => other.is_assignable_to(takes) || self.same_class_value(other, takes),
+                            _ => true,
+                        };
+                        if accepts { func.return_annotations.first().cloned() } else { None }
+                    });
+                }
                 if let Expr::FunctionDef(func_idx) = self.expr(fi.expr) {
                     return self.func(*func_idx).return_annotations.first().cloned();
                 }

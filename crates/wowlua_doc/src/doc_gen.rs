@@ -285,6 +285,7 @@ fn visibility_str(vis: Visibility) -> Option<String> {
         Visibility::Public => Some("public".to_string()),
         Visibility::Private => Some("private".to_string()),
         Visibility::Protected => Some("protected".to_string()),
+        Visibility::Package => Some("package".to_string()),
     }
 }
 

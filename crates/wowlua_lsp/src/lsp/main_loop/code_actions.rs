@@ -31,6 +31,15 @@ pub fn compute_code_actions(
     for diag in context_diagnostics {
         let code_str = match &diag.code {
             Some(NumberOrString::String(s)) => s.as_str(),
+            // Syntax errors are published without a code.
+            None if diag.source.as_deref() == Some("wowlua_ls") => {
+                if let Some((tree, _)) = tree_and_analysis
+                    && let Some(action) = rewrite::syntax_error_fix(uri, text, diag, tree)
+                {
+                    actions.push(CodeActionOrCommand::CodeAction(action));
+                }
+                continue;
+            }
             _ => continue,
         };
         if diag.source.as_deref() != Some("wowlua_ls") {
@@ -100,6 +109,17 @@ pub fn compute_code_actions(
 
     // Refactor: combine multiple `---@return` lines into a single-line tuple return.
     if let Some(action) = make_combine_returns_action(uri, text, cursor_offset, tree_and_analysis) {
+        actions.push(CodeActionOrCommand::CodeAction(action));
+    }
+
+    if let Some((tree, _)) = tree_and_analysis
+        && let Some(action) = rewrite::swap_argument_action(uri, text, cursor_offset as usize, tree)
+    {
+        actions.push(CodeActionOrCommand::CodeAction(action));
+    }
+    if range.start != range.end
+        && let Some(action) = rewrite::json_to_lua_action(uri, text, range)
+    {
         actions.push(CodeActionOrCommand::CodeAction(action));
     }
 
@@ -269,6 +289,13 @@ pub fn compute_quick_fixes(
         "not-precedence" => {
             let Some((tree, _)) = tree_and_analysis else { return vec![] };
             make_not_precedence_actions(uri, text, diag, tree)
+        }
+        "ambiguity-1" => {
+            rewrite::or_default_fix(uri, text, diag).map(CodeActionOrCommand::CodeAction).into_iter().collect()
+        }
+        "newline-call" => {
+            let Some((tree, _)) = tree_and_analysis else { return vec![] };
+            rewrite::newline_call_fix(uri, text, diag, tree).map(CodeActionOrCommand::CodeAction).into_iter().collect()
         }
         "count-down-loop" => {
             let Some((tree, _)) = tree_and_analysis else { return vec![] };
@@ -1256,7 +1283,8 @@ fn enclosing_block_statement_kind(tree: &SyntaxTree, offset: u32) -> Option<(u32
 /// under that has the API — `WOW_PROJECT_MAINLINE` (Retail), `WOW_PROJECT_CLASSIC`
 /// (Classic Era), `WOW_PROJECT_CAMELOT` (Forever), joined with `or` — so it never
 /// names a flavor the project doesn't target. Not offered when that includes the
-/// rolling Classic flavor, which spans several expansion constants.
+/// rolling Classic flavor, which spans several expansion constants, or when only
+/// one of Retail and the PTR has the API, which no constant tells apart.
 pub(super) fn make_flavor_guard_action(
     uri: &lsp_types::Uri,
     text: &str,
@@ -1270,7 +1298,7 @@ pub(super) fn make_flavor_guard_action(
 
     let utf8 = use_utf8();
     let ds = crate::lsp::lsp_position_to_offset(text, diag.range.start.line, diag.range.start.character, utf8);
-    let const_names = crate::flavor::wow_project_constants_for(available & analysis.active_flavors_at_offset(ds))?;
+    let const_names = crate::flavor::wow_project_constants_for(available, analysis.active_flavors_at_offset(ds))?;
     let (stmt_start, stmt_end) = enclosing_block_statement(tree, ds)?;
     let (stmt_start, stmt_end) = (stmt_start as usize, stmt_end as usize);
     if stmt_end > text.len() || stmt_start > stmt_end { return None; }
@@ -1344,7 +1372,9 @@ pub(super) fn make_secret_guard_action(
     {
         return None;
     }
-    let operands = crate::diagnostics::secret_values::secret_guard_operands(analysis, tree, (stmt_start, stmt_end))?;
+    // The `any` values need a guard only for a project that checks them.
+    let includes_any = matches!(&diag.code, Some(lsp_types::NumberOrString::String(code)) if code == crate::diagnostics::SECRET_ANY.code);
+    let operands = crate::diagnostics::secret_values::secret_guard_operands(analysis, tree, (stmt_start, stmt_end), includes_any)?;
     let (stmt_start, stmt_end) = (stmt_start as usize, stmt_end as usize);
     if stmt_end > text.len() || stmt_start > stmt_end {
         return None;

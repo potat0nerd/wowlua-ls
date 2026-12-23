@@ -23,6 +23,9 @@ Many diagnostics offer **quick fixes** (code actions — the lightbulb / <kbd>Ct
 | `redundant-return` | Remove the redundant `return` |
 | `redundant-value` / `redundant-return-value` | Remove the surplus value(s) |
 | `not-precedence` | Add parentheses (around the comparison, or around `not`) |
+| `ambiguity-1` | Add parentheses around the `or` |
+| `newline-call` | End the line above with `;` |
+| `syntax` | Replace another language's spelling (`!=`, `&&`, `\|\|`, `!`, `+=`, `++`, `//` and `/* */` comments, `=` in a condition), or add a missing `then`, `do` or `,` |
 | `count-down-loop` | Add an explicit `-1` step |
 | `wrong-flavor-api` | Wrap in a `WOW_PROJECT_ID` flavor guard |
 | `invalid-op` | Provide an `or 0` / `or ""` fallback for a possibly-nil operand |
@@ -33,6 +36,8 @@ Many diagnostics offer **quick fixes** (code actions — the lightbulb / <kbd>Ct
 | `trailing-space` | Remove the trailing whitespace |
 
 The config-editing fixes (`undefined-global`, `create-global`) only appear when a `.wowluarc.json` governs the file. The `wrong-flavor-api` guard checks `WOW_PROJECT_ID` against each flavor that runs the code and has the API: `WOW_PROJECT_MAINLINE` (Retail), `WOW_PROJECT_CLASSIC` (Classic Era), `WOW_PROJECT_CAMELOT` (Forever). It isn't offered when Classic is among them, since Classic spans several expansion constants. The `secret-*` guard is offered only when each flagged value is a name or field chain and the statement is a call, assignment, `if`, `while`, or `repeat` (not a `local` declaration or `return`).
+
+Two rewrites are offered without a diagnostic: with the cursor on an argument or parameter, swapping it with its neighbor (callers of a function whose parameters you swap aren't changed), and with JSON selected, converting it to a Lua table.
 
 ## Suppressing diagnostics
 
@@ -55,6 +60,13 @@ When the diagnostic lands on an annotation line itself (for example `class-shado
 
 ```lua
 ---@diagnostic disable-next-line: unused-local
+local unused = computeSomething()
+```
+
+A reason may follow the directive, after `#` or `--`:
+
+```lua
+---@diagnostic disable-next-line: unused-local # read by the debugger
 local unused = computeSomething()
 ```
 
@@ -81,7 +93,7 @@ In `.wowluarc.json`:
 
 ### LuaLS compatibility aliases
 
-LuaLS's `invisible`, `param-type-mismatch` and `return-type-mismatch` codes work in suppressions too: see [LuaLS compatibility aliases](/reference/diagnostics#luals-compatibility-aliases).
+Some LuaLS codes, such as `invisible`, `param-type-mismatch` and `lowercase-global`, work in suppressions too: see [LuaLS compatibility aliases](/reference/diagnostics#luals-compatibility-aliases).
 
 ## Type safety diagnostics
 
@@ -517,6 +529,19 @@ local parent = frame:GetParent()
 ---@cast parnet Frame -- unknown-cast-variable (typo: should be 'parent')
 ```
 
+### `cast-type-mismatch` <Badge type="warning" text="Warning" />
+
+`@cast` gives a variable a type that no value of its declared type has:
+
+```lua
+---@param name string
+local function greet(name)
+    ---@cast name number -- cast-type-mismatch
+end
+```
+
+Only a variable with a `@type` or `@param` is checked, and a cast to a wider or narrower type is fine. To force one anyway, cast to `any` first.
+
 ### `undefined-doc-param` <Badge type="warning" text="Warning" />
 
 `@param` name doesn't match any function parameter:
@@ -835,9 +860,35 @@ As with `redundant-or`, the condition is either dead code or a sign the annotati
 
 Enable in `.wowluarc.json`: `"diagnostics": { "enable": ["redundant-condition"] }`
 
+### `non-boolean-condition` <Badge type="warning" text="Warning" /> <Badge type="info" text="Off by default" />
+
+An `if`, `elseif`, `while`, or `repeat … until` condition that isn't a `boolean`, so it depends on which values Lua takes as true:
+
+```lua
+---@param name string?
+---@param shown boolean
+local function describe(name, shown)
+    if name then -- non-boolean-condition: use `name ~= nil`
+        print(name)
+    end
+    if not name or shown then -- non-boolean-condition: use `name == nil`
+        print("unnamed")
+    end
+    if name ~= nil and shown then -- fine
+        print(name)
+    end
+end
+
+describe("Thrall", true)
+```
+
+A `boolean?` is flagged too, as `nil` and `false` are different values: write `x == true`. Boolean conversions such as `not not x` and `x and true or false` are checked in assignments and returns too. Ordinary fallbacks like `name or "unnamed"`, aren't reported. See the [reference](/reference/diagnostics#non-boolean-condition) for the details.
+
+Enable in `.wowluarc.json`: `"diagnostics": { "enable": ["non-boolean-condition"] }`
+
 ### `unreachable-code` / `code-after-break` <Badge type="tip" text="Hint" />
 
-Code after `return` or `break`.
+Code after `return` or `break`. In the same block that is also a syntax error, since the game won't load the file: write `do return end` to leave a function early while debugging.
 
 ### `deprecated` <Badge type="warning" text="Warning" />
 
@@ -850,6 +901,19 @@ Ignoring the return value of a `@nodiscard` function.
 ### `not-precedence` <Badge type="tip" text="Hint" />
 
 `not x < y` parses as `(not x) < y`, which is almost certainly not what you meant.
+
+### `ambiguity-1` <Badge type="warning" text="Warning" />
+
+Arithmetic and `..` bind tighter than `or`, so the default after them is never used:
+
+```lua
+local total = count + bonus or 0   -- ambiguity-1: (count + bonus) or 0
+local total = count + (bonus or 0) -- what was meant
+```
+
+### `unnecessary-assert` <Badge type="warning" text="Warning" /> <Badge type="info" text="Off by default" />
+
+`assert` of a value whose type is always truthy, so it never fails.
 
 ### `count-down-loop` <Badge type="warning" text="Warning" />
 
@@ -885,9 +949,53 @@ API call not available in all declared project flavors. See [Flavor Filtering](/
 
 Retail 12.x only. Flags operations that error when a value is secret: arithmetic, comparisons (including numeric `for` bounds), testing a secret boolean, using it as a table key, passing it to an API that rejects secrets from addon code (most of the API, `math.*` included), and indexing it (`name:upper()` included), calling it, or taking its length. Guard with `canaccessvalue` or `issecretvalue`. See [Secret Values](/guide/secrets).
 
-### `access-private` / `access-protected` <Badge type="warning" text="Warning" />
+### `call-any` <Badge type="warning" text="Warning" /> <Badge type="info" text="Off by default" />
 
-Accessing a private or protected field from outside its visibility scope.
+Warns when the function or method being called has type `any`. A nil check still allows numbers, strings and other values that cannot be called. Declare a function type or check the value before calling it.
+
+```lua
+---@param object table
+local function register(object)
+    object:RegisterEvent("PLAYER_LOGIN") -- call-any
+
+    if type(object.RegisterEvent) == "function" then
+        object:RegisterEvent("PLAYER_LOGIN") -- OK
+    end
+end
+```
+
+Enable `call-any` in `diagnostics.enable`. The separate `index-any` diagnostic checks whether the receiver can be indexed.
+
+### `index-any` <Badge type="warning" text="Warning" /> <Badge type="info" text="Off by default" />
+
+Indexing, writing a field of, or calling a method on a value typed `any`, or a parameter without an annotation. If it turns out to be a number, boolean, function or `nil`, that errors.
+
+```lua
+---@param v any
+local function name(v)
+    if v then return v.name end                    -- index-any: `v` could be a number
+    if type(v) == "table" then return v.name end   -- fine
+end
+```
+
+Check `type(v) == "table"` first, or give the value a type. `canaccessvalue` and `issecretvalue` don't clear it: they say whether a value is secret, not what it is. Of a chain such as `v.a.b`, the first unproven value is reported.
+
+### `secret-any` <Badge type="warning" text="Warning" /> <Badge type="info" text="Off by default" />
+
+Retail only. Holds values typed `any`, and parameters without an annotation, to the same rules: either accepts a secret, and nothing in the type says so afterwards.
+
+```lua
+---@param v any
+local function isFive(v)
+    return v == 5 -- secret-any
+end
+```
+
+Guard with `canaccessvalue(v)`, or give the value a type. See [Values typed `any`](/guide/secrets#values-typed-any).
+
+### `access-private` / `access-protected` / `access-package` <Badge type="warning" text="Warning" />
+
+Accessing a private, protected or package field from outside its visibility scope.
 
 ### `unknown-callback-event` <Badge type="warning" text="Warning" /> <Badge type="info" text="Off by default" />
 
@@ -935,7 +1043,7 @@ These are off by default. They mark every value whose type is unknown (no type a
 |---|---|
 | `unknown-param-type` | A parameter, including `_` and `self`, or a reassignment of one |
 | `unknown-return-type` | A returned value, even in a function with an `@return` annotation, or a file's annotated return value |
-| `unknown-local-type` | A `local`, `for`, or global variable, or a reassignment of one |
+| `unknown-local-type` | A `local`, `for`, or global variable, or a reassignment of one. One declared `---@type T` keeps that type, whatever is assigned to it |
 | `unknown-field-type` | A class field's assigned value, or its `---@field` type |
 
 An explicit `any` annotation (`---@param x any`, `---@return any`, `---@type any` on a declaration, `---@field name any`) is reported as "is annotated `any`".

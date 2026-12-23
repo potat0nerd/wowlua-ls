@@ -23,6 +23,14 @@ impl DiagnosticPass for MissingReturn {
             .collect();
         for (_func_idx, func) in analysis.local_functions() {
             if func.return_annotations.is_empty() { continue; }
+            // A callback passed for a `fun(...): boolean` parameter (which gives it the
+            // parameter's return type, without a raw one): the nil it falls through to
+            // is as good as false to its caller (`table.sort`'s comparator).
+            if func.return_annotations_raw.is_empty()
+                && func.return_annotations.iter().all(|t| matches!(t, ValueType::Boolean(_)))
+            {
+                continue;
+            }
             // All-optional returns: falling off the end returns nil, which matches
             // Type?, and nothing at all for a variadic `...T` tail.
             let fixed = func.return_annotations.len() - usize::from(func.has_vararg_return);

@@ -205,6 +205,8 @@ fn run_annotation_tests_against(config: &TestConfig, globals: Globals) {
             for_variable_types: project_configs.hint_for_variable_types_for(&file_path),
             parameter_types: project_configs.hint_parameter_types_for(&file_path),
             chained_return_types: project_configs.hint_chained_return_types_for(&file_path),
+            array_indexes: project_configs.hint_array_indexes_for(&file_path),
+            semicolons: project_configs.hint_semicolons_for(&file_path),
         };
         result.inlay_hints(&tree, (0, contents.len() as u32), hint_config)
     } else {
@@ -1533,6 +1535,15 @@ fn signature_help() {
 }
 
 #[test]
+fn libgetframe_types() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/libgetframe-types.lua",
+        with_stubs: true,
+        scan_dir: None,
+    });
+}
+
+#[test]
 fn libsharedmedia_types() {
     run_annotation_tests(&TestConfig {
         lua_file: "tests/libsharedmedia-types.lua",
@@ -1683,6 +1694,104 @@ fn redundant_condition() {
         with_stubs: false,
         scan_dir: None,
     });
+}
+
+#[test]
+fn function_call_in_assignment_target_counts_as_read() {
+    let (tree, result) = analyze_source(r#"
+        local function layer(parent) return parent end
+        local owner, key = {}, "enabled"
+        layer(owner)[key] = true
+    "#);
+    for d in wowlua_ls::diagnostics::run_all(&result, &tree) {
+        assert!(!matches!(d.code, "unused-function" | "unused-local"), "{}", d.message);
+    }
+}
+
+#[test]
+fn implicit_method_receiver_does_not_shadow_outer_self() {
+    let (tree, result) = analyze_source(r#"
+        local M = {}
+        function M:Outer()
+            function M:Inner() return self end
+            return function(self) return self end
+        end
+    "#);
+    let diagnostics = wowlua_ls::diagnostics::run_all(&result, &tree);
+    let count = |code: &str| diagnostics.iter().filter(|d| d.code == code).count();
+    assert_eq!(count("shadowed-local"), 1);
+}
+
+#[test]
+fn call_result_field_does_not_narrow_local() {
+    for condition in [
+        "settings().autoOpen == true",
+        "true == settings().autoOpen",
+        "settings().nested.autoOpen == 'yes'",
+        "settings().autoOpen == nil",
+        "nil == settings().autoOpen",
+        "type(settings().autoOpen) == 'number'",
+        "'number' == type(settings().autoOpen)",
+        "settings().type(autoOpen) == 'number'",
+    ] {
+        let src = format!("local function autoOpen() end\nlocal function settings() return {{}} end\nif {condition} then autoOpen() end");
+        let (tree, result) = analyze_source(&src);
+        let diags = wowlua_ls::diagnostics::run_all(&result, &tree);
+        assert!(!diags.iter().any(|d| d.code == "cannot-call"), "{condition}");
+    }
+}
+
+#[test]
+fn non_boolean_condition() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/non-boolean-condition/test.lua",
+        with_stubs: false,
+        scan_dir: None,
+    });
+}
+
+/// The reported operand and the advice, which the annotation format can't assert.
+#[test]
+fn non_boolean_condition_ranges_and_advice() {
+    let reports = |params: &str, condition: &str| {
+        let src = format!("{params}\nlocal function f(x, y)\n    if {condition} then print(x, y) end\nend\nf()\n");
+        let (tree, result) = analyze_source(&src);
+        wowlua_ls::diagnostics::run_all(&result, &tree).into_iter()
+            .filter(|d| d.code == "non-boolean-condition")
+            .map(|d| (src[d.start..d.end].to_string(), d.message.split_once("; ").unwrap().1.to_string()))
+            .collect::<Vec<_>>()
+    };
+    let one = |text: &str, advice: &str| vec![(text.to_string(), advice.to_string())];
+
+    let string = "---@param x string?\n---@param y boolean";
+    assert_eq!(reports(string, "x"), one("x", "use `x ~= nil`"));
+    assert_eq!(reports(string, "not x"), one("x", "use `x == nil`"));
+    assert_eq!(reports(string, "not not x"), one("x", "use `x ~= nil`"));
+    assert_eq!(reports(string, "( not ( x ) )"), one("x", "use `x == nil`"));
+    assert_eq!(reports(string, "x and y"), one("x", "use `x ~= nil`"));
+    assert_eq!(reports(string, "y or --[[c]] x"), one("x", "use `x ~= nil`"));
+    assert_eq!(reports(string, "not (y and x)"), one("x", "use `x ~= nil`"));
+    assert_eq!(reports(string, "not (not x or y)"), one("x", "use `x == nil`"));
+    assert_eq!(reports(string, "x ~= nil and y"), vec![]);
+
+    let flag = "---@param x boolean?\n---@param y string|false";
+    assert_eq!(reports(flag, "x"), one("x", "use `x == true`"));
+    assert_eq!(reports(flag, "not x"), one("x", "use `x ~= true`"));
+    assert_eq!(reports(flag, "y"), one("y", "use `y ~= false`"));
+    assert_eq!(reports(flag, "not y"), one("y", "use `y == false`"));
+
+    // A lookup can miss, whatever the table's declared value type.
+    let list = "---@param x number[]\n---@param y integer";
+    assert_eq!(reports(list, "x[y]"), one("x[y]", "use `x[y] ~= nil`"));
+    assert_eq!(reports(list, "not x[y]"), one("x[y]", "use `x[y] == nil`"));
+
+    // Half-typed code has its syntax error; an undefined global is reported.
+    assert_eq!(reports(string, "y and"), vec![]);
+    assert_eq!(reports(string, "Undefined").len(), 1);
+
+    let rest = "---@param x number\n---@param y any";
+    assert_eq!(reports(rest, "x"), one("x", "it is always true"));
+    assert_eq!(reports(rest, "y"), one("y", "use `y ~= nil` for a nil check (false is non-nil)"));
 }
 
 #[test]
@@ -3875,6 +3984,15 @@ fn flavor_filter_multi_flavor() {
 }
 
 #[test]
+fn flavor_filter_ptr_config() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/flavor-filter/ptr-config/test.lua",
+        with_stubs: true,
+        scan_dir: None,
+    });
+}
+
+#[test]
 fn flavor_filter_wow_project_guard() {
     run_annotation_tests(&TestConfig {
         lua_file: "tests/flavor-filter/wow-project-guard/test.lua",
@@ -5944,18 +6062,19 @@ fn build_per_addon_tables_from_globals(
 #[test]
 fn repeated_analysis_infers_the_same_type() {
     // Regression: analysing the same source twice used to produce different
-    // types, because a dynamic `t[key]` unions the field types of `t` by walking
+    // types, because a dynamic `t[key]` unions the field types of `t` (values of
+    // one kind: a mixed record reads `any`) by walking
     // a hash map whose iteration order was reseeded per map. That flipped the
     // union's member order — and, when it changed which expression the fixpoint
     // resolved first, whether the type resolved at all — so the same binary
     // reported a diagnostic on one run and not the next.
     let src = "\
 local registry = {
-    alpha = 1,
-    bravo = \"two\",
-    charlie = true,
-    delta = {},
-    echo = 5.5,
+    alpha = { 1 },
+    bravo = { \"two\" },
+    charlie = { true },
+    delta = { {} },
+    echo = { print },
 }
 local function pick(key)
     return registry[key]
@@ -7816,7 +7935,7 @@ fn quick_fix_wrong_flavor_api_wraps_in_guard() {
 #[test]
 fn quick_fix_wrong_flavor_api_guard_follows_active_flavors() {
     use lsp_types::{DiagnosticSeverity, NumberOrString, Position, Range, Uri};
-    use wowlua_ls::flavor::{FLAVOR_CLASSIC, FLAVOR_CLASSIC_ERA, FLAVOR_FOREVER, FLAVOR_RETAIL};
+    use wowlua_ls::flavor::{FLAVOR_CLASSIC, FLAVOR_CLASSIC_ERA, FLAVOR_FOREVER, FLAVOR_PTR, FLAVOR_RETAIL};
     // The guard keeps each flavor the call runs under that has the API, one
     // `WOW_PROJECT_*` constant per flavor, so it never names a flavor the
     // project doesn't target.
@@ -7863,6 +7982,11 @@ fn quick_fix_wrong_flavor_api_guard_follows_active_flavors() {
     let guarded = "if WOW_PROJECT_ID ~= WOW_PROJECT_CLASSIC then\n    C_Foo.Bar()\nend\n";
     assert_eq!(guard_for(guarded, not_classic, "Forever", "Retail, Classic Era").as_deref(),
         Some("if WOW_PROJECT_ID ~= WOW_PROJECT_CLASSIC then\n    if WOW_PROJECT_ID == WOW_PROJECT_MAINLINE then\n        C_Foo.Bar()\n    end\nend\n"));
+    // Retail and the PTR both report `WOW_PROJECT_MAINLINE`: it guards an API both
+    // have, and no guard is offered for one only the PTR does.
+    assert_eq!(guard_for(call, FLAVOR_RETAIL | FLAVOR_PTR | FLAVOR_CLASSIC, "Classic", "Retail, PTR"),
+        wrapped("WOW_PROJECT_ID == WOW_PROJECT_MAINLINE"));
+    assert_eq!(guard_for(call, FLAVOR_RETAIL | FLAVOR_PTR, "Retail", "PTR"), None);
     // No one constant covers the rolling Classic flavor.
     assert_eq!(guard_for(call, FLAVOR_RETAIL | FLAVOR_CLASSIC, "Retail", "Classic, Classic Era"), None);
 }
@@ -7960,6 +8084,34 @@ fn quick_fix_secret_wraps_statement_in_guard() {
     let edit = find_action_edit(&actions, "Guard with `canaccessvalue(hp)`").expect("expected a secret guard fix");
     assert_eq!(apply_text_edit(src, edit),
         "---@type secret<number>\nlocal hp\nif canaccessvalue(hp) then\n    if hp > 0 then\n        doStuff()\n    end\nend\n");
+}
+
+#[test]
+fn quick_fix_secret_any_names_the_any_operand() {
+    // Beside a value typed secret, the `any` one is named only where `any` is checked.
+    let src = "---@type any\nlocal id\n---@type secret<number>\nlocal hp\nf(id == 5, hp > 0)\n";
+    let (tree, analysis) = build_analysis_for_quickfix(src);
+    let uri: lsp_types::Uri = "file:///test.lua".parse().unwrap();
+    let fixed = |code: &str| {
+        let diag = find_lsp_diagnostic(src, &tree, &analysis, code).expect(code);
+        let actions = lsp::compute_quick_fixes(&uri, src, &diag, Some((&tree, &analysis)), None);
+        apply_text_edit(src, find_action_edit(&actions, "Guard with").expect("expected a secret guard fix"))
+    };
+    let secret_only = fixed("secret-comparison");
+    assert!(secret_only.contains("if canaccessvalue(hp) then"), "{secret_only}");
+    let both = fixed("secret-any");
+    assert!(both.contains("if canaccessallvalues(") && both.contains("id") && both.contains("hp"), "{both}");
+}
+
+#[test]
+fn quick_fix_secret_any_names_an_element() {
+    let src = "---@type any[]\nlocal list\nif list[1] == true then f() end\n";
+    let (tree, analysis) = build_analysis_for_quickfix(src);
+    let uri: lsp_types::Uri = "file:///test.lua".parse().unwrap();
+    let diag = find_lsp_diagnostic(src, &tree, &analysis, "secret-any").expect("expected a secret-any diagnostic");
+    let actions = lsp::compute_quick_fixes(&uri, src, &diag, Some((&tree, &analysis)), None);
+    let edit = find_action_edit(&actions, "Guard with `canaccessvalue(list[1])`").expect("expected a secret guard fix");
+    assert!(apply_text_edit(src, edit).contains("if canaccessvalue(list[1]) then"));
 }
 
 #[test]
@@ -9556,6 +9708,7 @@ fn test_unused_function_cross_file() {
         &pre_globals,
         &file_refs,
         &|p| project_configs.is_library(p),
+        &|name| project_configs.is_used_by_xml(name),
     );
     let unused_names: HashSet<&str> = unused.iter().map(|u| u.name.as_str()).collect();
 
@@ -9568,6 +9721,22 @@ fn test_unused_function_cross_file() {
         unused_names.contains("UnusedAssignFunc"),
         "UnusedAssignFunc should be flagged as unused, got: {:?}", unused_names,
     );
+
+    // Used by XML scripts, on a frame built by another function, on a value of
+    // unknown type, and locals defined with `function name()`.
+    for used in [
+        "UnusedFnRowMixin:CalledByHandler", "UnusedFnRowMixin:CalledByScript",
+        "UnusedFnRowMixin:CalledOnBuiltRow", "UnusedFnRowMixin:CalledOnUnknown",
+        "forwardOne", "forwardTwo", "UnusedFnHandlers.PLAYER_LOGIN", "UnusedFnFromMacro",
+    ] {
+        assert!(!unused_names.contains(used), "{used} should not be flagged, got: {unused_names:?}");
+    }
+    for exported in ["UnusedFnRowMixin:ExternalApi", "SlashCmdList.WOWLUALSTEST"] {
+        assert!(!unused_names.contains(exported), "{exported} is externally dispatched");
+    }
+    for unused in ["UnusedFnRowMixin:CalledByNothing", "UnusedFnHandlers.NOT_AN_EVENT"] {
+        assert!(unused_names.contains(unused), "{unused} should be flagged, got: {unused_names:?}");
+    }
 
     // UsedGlobal and UsedAssignFunc should NOT be flagged (referenced from user.lua).
     assert!(
@@ -9911,6 +10080,34 @@ fn secrets_guards_no_config() {
 }
 
 #[test]
+fn secrets_any() {
+    // `secret-any`: `any` values are held to the rules for secrets until guarded.
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/secrets/any/test.lua",
+        with_stubs: true,
+        scan_dir: None,
+    });
+}
+
+#[test]
+fn call_any() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/call-any/test.lua",
+        with_stubs: true,
+        scan_dir: None,
+    });
+}
+
+#[test]
+fn index_any() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/index-any/test.lua",
+        with_stubs: true,
+        scan_dir: None,
+    });
+}
+
+#[test]
 fn secrets_guards_context() {
     // `@secret-clears` / `@secret-restriction-guard` guards (`C_Secrets`,
     // `C_RestrictedActions`, `InCombatLockdown`) clear the predicates they cover.
@@ -10026,5 +10223,39 @@ fn alias_redeclaration_extends_workspace_aliases_without_stubs() {
         lua_file: "tests/alias-extend/literals.lua",
         with_stubs: false,
         scan_dir: Some("tests/alias-extend"),
+    });
+}
+
+/// Annotations, diagnostics, hovers and hints wowlua_ls shares with LuaLS.
+#[test]
+fn luals_features() {
+    run_annotation_tests(&TestConfig { lua_file: "tests/luals-features/test.lua", with_stubs: true, scan_dir: None });
+    run_annotation_tests(&TestConfig { lua_file: "tests/luals-features/hints.lua", with_stubs: true, scan_dir: None });
+}
+
+/// A `@package` member is only its file's, whatever the code's class.
+#[test]
+fn package_visibility_crossfile() {
+    for lua_file in ["tests/luals-features/declares.lua", "tests/luals-features/uses.lua"] {
+        run_annotation_tests(&TestConfig { lua_file, with_stubs: true, scan_dir: Some("tests/luals-features") });
+    }
+}
+
+/// Addon code without annotations, whose patterns the checks must not report.
+#[test]
+fn untyped_addon() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/untyped-addon/test.lua",
+        with_stubs: true,
+        scan_dir: Some("tests/untyped-addon"),
+    });
+}
+
+#[test]
+fn embedded_library() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/embedded-library/test.lua",
+        with_stubs: true,
+        scan_dir: Some("tests/embedded-library"),
     });
 }

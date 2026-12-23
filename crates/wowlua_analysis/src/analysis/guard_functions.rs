@@ -8,7 +8,7 @@
 use crate::ast::*;
 use crate::syntax::{NodeOrToken, SyntaxKind, SyntaxNode};
 use crate::types::*;
-use super::narrowing::{cached_chain_operands, push_guard, FieldGuards, GuardNarrow, SymbolGuards};
+use super::narrowing::{boolean_comparison, cached_chain_operands, push_guard, FieldGuards, GuardNarrow, SymbolGuards};
 use super::Analysis;
 use crate::syntax::stack::ensure_sufficient_stack;
 
@@ -31,6 +31,9 @@ pub fn infer_guard(func: &FunctionDefinition<'_>, is_colon: bool) -> Option<Box<
 
 /// What `expr` evaluating truthy (`truthy`) or falsy proves about `params`.
 fn collect_facts(expr: &Expression<'_>, truthy: bool, params: &[String], out: &mut Vec<GuardFact>) {
+    if let Some((inner, same)) = boolean_comparison(expr) {
+        return ensure_sufficient_stack(|| collect_facts(&inner, truthy == same, params, out));
+    }
     match expr {
         Expression::GroupedExpression(g) => {
             if let Some(inner) = g.get_expression() {
@@ -68,6 +71,18 @@ fn collect_facts(expr: &Expression<'_>, truthy: bool, params: &[String], out: &m
                     if let Some((subject, kind)) = equality_fact(lhs, rhs) {
                         let kind = if truthy == (op == Operator::Equals) { kind } else { kind.negated() };
                         push_fact(subject, kind, params, out);
+                    } else if truthy == (op == Operator::NotEquals) {
+                        // After x ~= nil, excluding false as well proves Lua truthiness.
+                        // A false comparison alone must still allow nil.
+                        let is_false = |e: &Expression<'_>| matches!(e, Expression::Literal(lit) if lit.get_bool() == Some(false));
+                        let subject = if is_false(rhs) { lhs } else if is_false(lhs) { rhs } else { return };
+                        let Some(names) = dotted_names(subject.syntax()) else { return };
+                        if let Some(fact) = out.iter_mut().find(|fact| {
+                            matches!(fact.kind, GuardFactKind::NonNil)
+                                && fact.param == names[0] && fact.chain == names[1..]
+                        }) {
+                            fact.kind = GuardFactKind::Truthy;
+                        }
                     }
                 }
                 _ => {}
@@ -335,6 +350,9 @@ impl<'a> Analysis<'a> {
 /// The call `expr` is, possibly negated or parenthesized, with the truthiness
 /// of its result when `expr` is `truthy`.
 fn negated_call<'t>(expr: &Expression<'t>, truthy: bool) -> Option<(FunctionCall<'t>, bool)> {
+    if let Some((inner, same)) = boolean_comparison(expr) {
+        return ensure_sufficient_stack(|| negated_call(&inner, truthy == same));
+    }
     match expr {
         Expression::FunctionCall(call) => Some((*call, truthy)),
         Expression::GroupedExpression(g) => ensure_sufficient_stack(|| negated_call(&g.get_expression()?, truthy)),

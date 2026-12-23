@@ -29,6 +29,7 @@ struct CheckStats {
     resolved_symbols: usize,
     errors: usize,
     warnings: usize,
+    infos: usize,
     hints: usize,
     library_files: usize,
 }
@@ -45,6 +46,7 @@ impl CheckStats {
         self.resolved_symbols += o.resolved_symbols;
         self.errors += o.errors;
         self.warnings += o.warnings;
+        self.infos += o.infos;
         self.hints += o.hints;
         self.library_files += o.library_files;
     }
@@ -139,6 +141,9 @@ fn analyze_one_file(
                 "error"
             } else if is_hint {
                 "hint"
+            } else if effective_severity == lsp_types::DiagnosticSeverity::INFORMATION {
+                stats.infos += 1;
+                "info"
             } else {
                 stats.warnings += 1;
                 "warning"
@@ -339,6 +344,7 @@ pub fn run(dir: PathBuf, severity: Severity) -> CliResult {
             &pre_globals,
             &file_refs,
             &|p| project_configs.is_library(p),
+            &|name| project_configs.is_used_by_xml(name),
         );
         let diag_map = wowlua_ls::diagnostics::unused_function::emit_unused_workspace_diagnostics(&unused);
         for (fpath, diags) in &diag_map {
@@ -369,6 +375,9 @@ pub fn run(dir: PathBuf, severity: Severity) -> CliResult {
                     "error"
                 } else if is_hint {
                     "hint"
+                } else if effective_severity == lsp_types::DiagnosticSeverity::INFORMATION {
+                    stats.infos += 1;
+                    "info"
                 } else {
                     stats.warnings += 1;
                     "warning"
@@ -399,7 +408,7 @@ pub fn run(dir: PathBuf, severity: Severity) -> CliResult {
         eprintln!("  Type coverage: {:.1}% of symbols resolved", pct);
     }
     eprintln!();
-    let has_issues = stats.errors > 0 || stats.warnings > 0 || (include_hints && stats.hints > 0);
+    let has_issues = stats.errors > 0 || stats.warnings > 0 || stats.infos > 0 || (include_hints && stats.hints > 0);
     if has_issues || stats.hints > 0 {
         let mut parts = Vec::new();
         if stats.errors > 0 {
@@ -407,6 +416,9 @@ pub fn run(dir: PathBuf, severity: Severity) -> CliResult {
         }
         if stats.warnings > 0 {
             parts.push(format!("{} {}", stats.warnings, if stats.warnings == 1 { "warning" } else { "warnings" }));
+        }
+        if stats.infos > 0 {
+            parts.push(format!("{} info", stats.infos));
         }
         let main = if parts.is_empty() { "No errors or warnings".to_string() } else { parts.join(", ") };
         if !include_hints && stats.hints > 0 {

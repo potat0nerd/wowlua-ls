@@ -86,11 +86,13 @@ impl DefNode {
     }
 }
 
-/// Convert 0-based line and character to a byte offset within `text`.
+/// Convert 0-based line and character to a byte offset within `text`. A character
+/// past the line's end is the line's end, before its `\r\n` as before its `\n`.
 pub fn position_to_offset(text: &str, line: u32, character: u32) -> u32 {
     let mut offset = 0u32;
     for (i, line_text) in text.split('\n').enumerate() {
         if i == line as usize {
+            let line_text = line_text.strip_suffix('\r').unwrap_or(line_text);
             return offset + character.min(line_text.len() as u32);
         }
         offset += line_text.len() as u32 + 1;
@@ -130,6 +132,7 @@ pub struct SignatureHelpResult {
 pub enum InlayHintKindTag {
     Parameter,
     Type,
+    Other,
 }
 
 #[derive(Debug)]
@@ -148,6 +151,10 @@ pub struct InlayHintConfig {
     pub for_variable_types: bool,
     pub parameter_types: bool,
     pub chained_return_types: bool,
+    /// `[4]` before the positional fields of a table long or mixed enough to need counting.
+    pub array_indexes: bool,
+    /// `;` between statements sharing a line.
+    pub semicolons: bool,
 }
 
 pub struct CodeLensConfig {
@@ -535,6 +542,21 @@ impl ValueType {
             // (`"TopLeft"` where `canonical` has `"TOPLEFT"`).
             ValueType::CaseInsensitive(inner) => ValueType::CaseInsensitive(Box::new(inner.fold_case_to(canonical))),
             other => other.clone(),
+        }
+    }
+
+    /// How a case-insensitive enum this type is, or has as a union member
+    /// (`` `T` | FrameType ``), spells the member `s` names: `"Frame"` for `"FRAME"`.
+    pub fn case_insensitive_spelling(&self, s: &str) -> Option<String> {
+        match self {
+            ValueType::CaseInsensitive(inner) => {
+                match ValueType::String(Some(s.to_string())).fold_case_to(inner) {
+                    ValueType::String(Some(folded)) if folded != s => Some(folded),
+                    _ => None,
+                }
+            }
+            ValueType::Union(members) => members.iter().find_map(|m| m.case_insensitive_spelling(s)),
+            _ => None,
         }
     }
 
@@ -1089,7 +1111,7 @@ impl ValueType {
         matches!(self, ValueType::Secret(inner) if **inner == ValueType::Any)
     }
 
-    fn contains_secret_guard(&self) -> bool {
+    pub fn contains_secret_guard(&self) -> bool {
         self.is_secret_guard()
             || matches!(self, ValueType::Union(parts) if parts.iter().any(ValueType::is_secret_guard))
     }
@@ -2193,6 +2215,15 @@ pub struct DeferredSiblingNarrowing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_position_past_the_line_is_its_end_before_either_line_ending() {
+        for text in ["ab\ncd", "ab\r\ncd"] {
+            assert_eq!(position_to_offset(text, 0, 2), 2);
+            assert_eq!(position_to_offset(text, 0, 9), 2, "{text:?}");
+            assert_eq!(position_to_offset(text, 1, 1) as usize, text.len() - 1);
+        }
+    }
 
     /// The pairwise dedup `dedup_union_members` keeps for short lists.
     fn dedup_pairwise(flat: Vec<ValueType>) -> Vec<ValueType> {

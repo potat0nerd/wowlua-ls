@@ -350,6 +350,8 @@ pub fn scan_built_name_calls_with_context(root: SyntaxNode<'_>, ctx: &BuiltNameC
         let Some(call) = rhs_call else { continue };
 
         if let Some((name, matched_path, name_range)) = find_built_name_in_chain(&call, &ctx.built_name_funcs)
+            // As in `scan_defclass_calls`: `New("")` names no class.
+            && !name.is_empty()
             && seen.insert(name.clone()) {
                 // Look up parent from @return built : Parent on the schema class
                 let schema_class = ctx.func_path_to_schema.get(&matched_path);

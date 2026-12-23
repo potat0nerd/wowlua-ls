@@ -838,7 +838,7 @@
           "patterns": [
             {
               "comment": "Index signature: @field [type] Type [description]",
-              "begin": "(?:\\b(private|protected|public)\\s+)?(\\[)([a-zA-Z_][a-zA-Z0-9_\\.\\-]*)(\\])(\\??)",
+              "begin": "(?:\\b(private|protected|package|public)\\s+)?(\\[)([a-zA-Z_][a-zA-Z0-9_\\.\\-]*)(\\])(\\??)",
               "beginCaptures": {
                 "1": {
                   "name": "storage.modifier.lua"
@@ -865,7 +865,7 @@
             },
             {
               "comment": "Named field: @field name Type [description]",
-              "begin": "(?:\\b(private|protected|public)\\s+)?(\\b[a-zA-Z_][a-zA-Z0-9_]*\\b)(\\??)",
+              "begin": "(?:\\b(private|protected|package|public)\\s+)?(\\b[a-zA-Z_][a-zA-Z0-9_]*\\b)(\\??)",
               "beginCaptures": {
                 "1": {
                   "name": "storage.modifier.lua"
@@ -1033,7 +1033,7 @@
           "end": "(?=[\\n@#])",
           "patterns": [
             {
-              "match": "\\b(private|protected|public)\\b",
+              "match": "\\b(private|protected|package|public)\\b",
               "name": "storage.modifier.lua"
             },
             {
@@ -1094,7 +1094,7 @@
           "end": "(?=[\\n@#])"
         },
         {
-          "match": "(?<=---)[ \\t]*@(nodiscard|noreturn)\\b",
+          "match": "(?<=---)[ \\t]*@(nodiscard|noreturn|package)\\b",
           "name": "storage.type.annotation.lua"
         },
         {

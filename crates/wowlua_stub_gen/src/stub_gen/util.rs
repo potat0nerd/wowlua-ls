@@ -288,12 +288,14 @@ pub(in crate::stub_gen) fn find_generation_dir<'a>(blob: &[u8], dirs: &[&'a Path
 /// Make a path relative to the known stubs root directories, or `None` when it
 /// is under none of them.
 pub(in crate::stub_gen) fn make_relative_path(abs: &Path, clone_dir: &Path, overrides_dir: &Path, gen_dir: &Path) -> Option<String> {
+    // Keys use `/` whichever platform generates them.
+    let slashes = |rel: &Path| rel.display().to_string().replace(std::path::MAIN_SEPARATOR, "/");
     if let Ok(rel) = abs.strip_prefix(clone_dir) {
-        Some(format!("vendor/{}", rel.display()))
+        Some(format!("vendor/{}", slashes(rel)))
     } else if let Ok(rel) = abs.strip_prefix(overrides_dir) {
-        Some(format!("overrides/{}", rel.display()))
+        Some(format!("overrides/{}", slashes(rel)))
     } else if let Ok(rel) = abs.strip_prefix(gen_dir) {
-        Some(format!("generated/{}", rel.display()))
+        Some(format!("generated/{}", slashes(rel)))
     } else {
         None
     }

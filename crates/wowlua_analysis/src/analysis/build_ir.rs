@@ -7,7 +7,7 @@ use crate::syntax::{SyntaxNode, NodeOrToken};
 use crate::types::*;
 use super::Analysis;
 use super::{NarrowMap, NarrowTarget};
-use super::{ConditionKind, ExitElse};
+use super::{AccessKind, ConditionKind, ExitElse};
 use crate::syntax::stack::ensure_sufficient_stack;
 
 // ── IR Building (Phase 1) ──────────────────────────────────────────────────────
@@ -58,6 +58,9 @@ struct PendingBranchMerge {
     /// E.g., `if not x then ... end` → x is non-nil after the if.
     /// The bool indicates whether to strip falsy (true) or just nil (false).
     implicit_else_strip_nil: Vec<(SymbolIndex, bool)>,
+    /// Types the first condition's `type()` checks give where it is false
+    /// (`if type(x) ~= "table" then x = {} end`): what the implicit else keeps.
+    implicit_else_types: Vec<(SymbolIndex, ValueType)>,
     /// End offset of the if-chain: where the merged values take effect.
     chain_end: u32,
     /// The chain's branch scopes whose block always exits: they never reach the
@@ -92,10 +95,31 @@ struct PendingExitNarrowing<'a> {
     if_chain: IfChain<'a>,
     parent_scope: ScopeIndex,
     exiting_prefix_len: usize,
+    /// The one branch that reaches the code after the chain, every other one and
+    /// the `else` exiting (`if x then f(x) else return end`): its condition held.
+    surviving: Option<usize>,
     ensure_initialized: bool,
+    /// The first branch's lowered condition.
+    first_condition: Option<ExprId>,
     /// `next_creation_order` when the chain was reached. Versions created from
     /// here until the narrowing runs belong to the branch bodies.
     creation_order: u32,
+}
+
+/// Whether a branch's body assigns to a name its condition reads, or a field of
+/// one, so the condition may not hold any more after the body.
+fn branch_rewrites_condition(branch: &IfBranch<'_>) -> bool {
+    let (Some(cond), Some(block)) = (branch.expression(), branch.block()) else { return false };
+    let mut read: Vec<String> = Vec::new();
+    for node in cond.syntax().descendants() {
+        if let Some(name) = Identifier::cast(node).and_then(|ident| ident.names().into_iter().next()) {
+            read.push(name);
+        }
+    }
+    block.syntax().descendants().filter_map(Assign::cast).any(|assign| {
+        assign.variable_list().is_some_and(|vars| vars.identifiers().iter()
+            .any(|ident| ident.names().first().is_some_and(|name| read.contains(name))))
+    })
 }
 
 /// Tracks a while loop whose exit condition should narrow symbols after the loop.
@@ -714,11 +738,13 @@ impl<'a> Analysis<'a> {
         if let Some(sym) = self.nil_defaulted_symbol(if_chain, scope_idx) {
             self.nil_defaulted_symbols.insert(sym);
         }
+        let mut first_condition = None;
         for (i, branch) in branches.iter().enumerate() {
             if i == 0 {
                 // First branch: lower condition in parent scope
                 if let Some(cond) = branch.expression() {
                     let expr_id = self.lower_expression(&cond, scope_idx);
+                    first_condition = Some(expr_id);
                     self.ir.record_condition_site(expr_id, cond.syntax().text_range(), ConditionKind::Branch, exit_else);
                 }
             }
@@ -792,12 +818,20 @@ impl<'a> Analysis<'a> {
             .take_while(|b| b.block().is_some_and(|blk| self.block_always_exits(&blk, scope_idx)))
             .count();
         let first_branch_exits = exiting_prefix_len > 0;
+        let surviving = (exit_else == ExitElse::from_has_exit(true)
+            && exiting_prefix_len < branches.len()
+            && branches[exiting_prefix_len + 1..].iter()
+                .all(|b| b.block().is_some_and(|blk| self.block_always_exits(&blk, scope_idx))))
+            .then_some(exiting_prefix_len)
+            .filter(|&i| !branch_rewrites_condition(&branches[i]));
         let ensure_initialized = branches.len() == 1 && !has_else;
-        let exit_narrowing = (exiting_prefix_len > 0 || ensure_initialized).then_some(PendingExitNarrowing {
+        let exit_narrowing = (exiting_prefix_len > 0 || surviving.is_some() || ensure_initialized).then_some(PendingExitNarrowing {
             if_chain: *if_chain,
             parent_scope: scope_idx,
             exiting_prefix_len,
+            surviving,
             ensure_initialized,
+            first_condition,
             creation_order: self.ir.next_creation_order,
         });
         // Record for post-branch merge: when all branches assign/narrow
@@ -837,6 +871,7 @@ impl<'a> Analysis<'a> {
                         branch_scopes: non_exiting,
                         has_implicit_else: false,
                         implicit_else_strip_nil: Vec::new(),
+                        implicit_else_types: Vec::new(),
                         chain_end,
                         exiting_scopes: Vec::new(),
                         implicit_else_non_nil_fields: Vec::new(),
@@ -850,6 +885,7 @@ impl<'a> Analysis<'a> {
                     branch_scopes,
                     has_implicit_else: false,
                     implicit_else_strip_nil: Vec::new(),
+                    implicit_else_types: Vec::new(),
                     chain_end,
                     exiting_scopes: Vec::new(),
                     implicit_else_non_nil_fields: Vec::new(),
@@ -863,7 +899,9 @@ impl<'a> Analysis<'a> {
             // The then-block must ensure the variable is assigned or all
             // non-assigning paths exit, guaranteeing the nil is eliminated.
             let mut implicit_else_strip_nil = Vec::new();
+            let mut implicit_else_types = Vec::new();
             if let Some(cond) = branches[0].expression() {
+                self.types_where_false(&cond, scope_idx, &mut implicit_else_types);
                 let mut guard_candidates = Vec::new();
                 Self::extract_nil_guard_symbols(&cond, &mut guard_candidates, &self.ir, scope_idx);
                 if let Some(inner_block) = branches[0].block() {
@@ -879,6 +917,7 @@ impl<'a> Analysis<'a> {
                 branch_scopes,
                 has_implicit_else: true,
                 implicit_else_strip_nil,
+                implicit_else_types,
                 chain_end,
                 exiting_scopes,
                 implicit_else_non_nil_fields: self.negated_nil_guard_fields(&branches, scope_idx),
@@ -897,6 +936,7 @@ impl<'a> Analysis<'a> {
                 branch_scopes: non_exiting,
                 has_implicit_else: true,
                 implicit_else_strip_nil: Vec::new(),
+                implicit_else_types: Vec::new(),
                 chain_end,
                 exiting_scopes,
                 implicit_else_non_nil_fields: self.negated_nil_guard_fields(&branches, scope_idx),
@@ -935,6 +975,12 @@ impl<'a> Analysis<'a> {
                     }
                 }
             }
+            if let Some(cond) = exit.surviving.and_then(|i| branches[i].expression()) {
+                self.narrow_held_after_exit(&cond, scope_idx);
+                if let Some((_, block_end)) = self.block_range_containing(scope_idx, if_start) {
+                    self.record_secret_guard(&cond, scope_idx, scope_idx, true, (if_end, block_end));
+                }
+            }
             self.flavor_exit_from = None;
             // Detect complementary early-exit guard pairs:
             // `if a and not b then return` + `if not a and b then return`
@@ -954,6 +1000,9 @@ impl<'a> Analysis<'a> {
                 && let Some(cond) = branches[0].expression()
             {
                 self.analyze_ensure_initialized(&cond, &inner_block, scope_idx);
+                if let Some(cond_expr) = exit.first_condition {
+                    self.analyze_defaulted_key(&cond, cond_expr, &inner_block, scope_idx);
+                }
             }
             // Readers that run after analysis see every fact at once; scope them to
             // the code after the chain.
@@ -1630,6 +1679,18 @@ impl<'a> Analysis<'a> {
                 // Recursively walk the entire Identifier subtree to find
                 // Expression nodes (bracket keys) at any nesting depth.
                 {
+                    // What a write goes through is indexed by it: `t` in `t.x = v`, and
+                    // both `t` and `t.x` in `t.x[k] = v`.
+                    if let Some(base) = self.written_through(ident.syntax(), scope_idx)
+                        && let Some(value) = Expression::cast(base)
+                    {
+                        let first = self.ir.access_sites.len();
+                        let base_ref = self.lower_expression(&value, scope_idx);
+                        self.record_access(base_ref, base, AccessKind::Index);
+                        for site in &mut self.ir.access_sites[first..] {
+                            site.in_target = true;
+                        }
+                    }
                     let mut id_stack: Vec<SyntaxNode<'_>> = vec![ident.syntax()];
                     while let Some(node) = id_stack.pop() {
                         // For BracketAccess nodes, find the key
@@ -1787,6 +1848,35 @@ impl<'a> Analysis<'a> {
     /// `self._data[k] = v`, `ns.sub.field = expr`): records nil-check sites,
     /// dispatches by RHS kind (method def / value / multi-return), and applies
     /// post-assignment field narrowing.
+    /// The value the assignment target `target` writes into: `t.x` for `t.x[k] = v`.
+    /// Calls in the base are evaluated here because the field-write handler
+    /// skips call targets. Complex bracket keys are lowered separately.
+    fn written_through<'t>(&self, target: SyntaxNode<'t>, scope_idx: ScopeIndex) -> Option<SyntaxNode<'t>> {
+        let is_access = |node: SyntaxNode<'_>| matches!(node.kind(), SyntaxKind::DotAccess | SyntaxKind::BracketAccess);
+        if !is_access(target) {
+            return None;
+        }
+        let base = target.children().next()?;
+        let mut root = base;
+        while is_access(root) {
+            let parts: Vec<SyntaxNode<'t>> = root.children().collect();
+            let (&inner, mut keys) = parts.split_first().map(|(inner, keys)| (inner, keys.iter()))?;
+            root = inner;
+            if !keys.all(|key| matches!(key.kind(), SyntaxKind::NameRef | SyntaxKind::Literal)) {
+                return None;
+            }
+        }
+        if matches!(root.kind(), SyntaxKind::FunctionCall | SyntaxKind::MethodCall) {
+            return Some(base);
+        }
+        if root.kind() != SyntaxKind::NameRef {
+            return None;
+        }
+        let name = root.children_with_tokens().find_map(|c| c.into_token().filter(|t| t.kind() == SyntaxKind::Name))?;
+        self.get_symbol(&SymbolIdentifier::Name(name.text().to_string()), scope_idx)?;
+        Some(base)
+    }
+
     fn build_assign_field_write(
         &mut self,
         ctx: AssignCtx<'a, '_>,
@@ -2282,6 +2372,7 @@ impl<'a> Analysis<'a> {
         let inline_annotation_text = if inline_annotation.is_some() { inline_annotation_text } else { None };
         let declared = inline_annotation.clone().or(declared_class);
         self.record_sub_field_write(ident, names, expr_id, scope_idx);
+        self.fill_defaulted_constructor(ident, names, expr_id, scope_idx);
         if let Some(table_idx) = self.ir.find_write_receiver_table(root_name, scope_idx) {
           if names.len() > 2 {
             // Deep chain (e.g. ns.sub.field = expr): try to
@@ -2691,6 +2782,9 @@ impl<'a> Analysis<'a> {
         if let Some(Expression::FunctionCall(_)) = expressions.last() {
             let ret_index = index - (expressions.len() - 1);
             slot = cached_multi_ret_call.and_then(|id| self.call_return_slot(id, ret_index));
+            if let Some(expr_id) = slot {
+                self.fill_defaulted_constructor(ident, names, expr_id, scope_idx);
+            }
             if let Some(expr_id) = slot
                 && let Some(table_idx) = self.ir.find_table_for_symbol(root_name, scope_idx)
                     && names.len() <= 2 {
@@ -2733,6 +2827,47 @@ impl<'a> Analysis<'a> {
         }
         // What the write's narrowing reads: the slot, else a nil or a vararg's value.
         *narrow_rhs_expr_id = Some(slot.unwrap_or_else(|| self.ir.push_expr(Expr::Unknown)));
+    }
+
+    /// Note a field write through a local holding `value or { ... }` on the
+    /// constructor too: `local c = self.color or {}` then `c.r = 1` fills in the new
+    /// table as much as the saved one, so `self.color = c` stores one with an `r`.
+    fn fill_defaulted_constructor(&mut self, ident: Identifier<'a>, names: &[String], expr_id: ExprId, scope_idx: ScopeIndex) {
+        let [root_name, field_name] = names else { return };
+        if ident.is_indexed_expression() {
+            return;
+        }
+        let Some(sym_idx) = self.get_symbol(&SymbolIdentifier::Name(root_name.clone()), scope_idx)
+            .filter(|sym| self.ir.local_decl_symbols.contains(sym))
+        else {
+            return;
+        };
+        let ver_idx = self.ir.version_for_scope(sym_idx, scope_idx);
+        let Some(source) = self.ir.sym(sym_idx).versions[ver_idx].type_source else { return };
+        if !matches!(self.ir.expr(source), Expr::BinaryOp { op: Operator::Or, .. }) {
+            return;
+        }
+        let Some(ctor) = self.constructor_operand(source) else { return };
+        let Expr::TableConstructor(table_idx) = *self.ir.expr(ctor) else { return };
+        let range = ident.syntax().text_range();
+        match self.ir.tables[table_idx.val()].fields.get_mut(field_name) {
+            Some(field) => field.extra_exprs.push(expr_id),
+            None => {
+                self.ir.tables[table_idx.val()].fields.insert(field_name.clone(), FieldInfo {
+                    expr: expr_id,
+                    extra_exprs: Vec::new(),
+                    visibility: Visibility::Public,
+                    annotation: None,
+                    annotation_text: None,
+                    annotation_type_raw: None,
+                    lateinit: false,
+                    def_range: Some((u32::from(range.start()), u32::from(range.end()))),
+                    flavor_guard: 0,
+                    description: None,
+                    from_scan: false,
+                });
+            }
+        }
     }
 
     /// Give a field its write's `---@type` when it declares none yet.
@@ -2866,7 +3001,7 @@ impl<'a> Analysis<'a> {
             // Reassignment breaks any correlated-local group for this symbol.
             self.invalidate_correlated_locals(symbol_idx);
             self.invalidate_guard_implications(symbol_idx);
-            self.forget_root_field_values(symbol_idx, scope_idx);
+            self.forget_variable_field_values(symbol_idx, scope_idx);
             let new_scope_idx = self.insert_function_definition(func, scope_idx, false);
             let func_idx = FunctionIndex(self.ir.functions.len() - 1);
             self.apply_annotations(func_idx, scope_idx, assign.syntax());
@@ -2947,7 +3082,7 @@ impl<'a> Analysis<'a> {
             // Reassignment breaks any correlated-local group for this symbol.
             self.invalidate_correlated_locals(symbol_idx);
             self.invalidate_guard_implications(symbol_idx);
-            self.forget_root_field_values(symbol_idx, scope_idx);
+            self.forget_variable_field_values(symbol_idx, scope_idx);
             if let Some(expr_id) = type_source {
                 self.ir.set_type_source(symbol_idx, expr_id);
                 self.record_target_value(ident, expr_id, Self::write_is_annotated(&ctx, &target), None);
@@ -3029,6 +3164,14 @@ impl<'a> Analysis<'a> {
                     if !has_type_ann {
                         self.ir.class_def_symbols.insert(symbol_idx, class_table_idx);
                     }
+            }
+
+            // A `---@type` on the write types the value it assigns, as on a field's.
+            // The variable isn't declared by it: later writes keep their own types.
+            if assign_annotations.class.is_none()
+                && let Some(at) = Self::plain_write_type(&ctx, &target)
+            {
+                self.apply_write_type(symbol_idx, &at);
             }
 
             // `Derived = CreateFromMixins(Base, …)` for a global that is
@@ -3505,6 +3648,9 @@ impl<'a> Analysis<'a> {
                                 self.ir.push_expr(Expr::StripNil(pre_ref))
                             };
                         }
+                        for (_, ty) in merge.implicit_else_types.iter().filter(|(guarded, _)| guarded == sym_idx) {
+                            pre_ref = self.ir.push_expr(Expr::TypeFilter(pre_ref, ty.clone()));
+                        }
                         merge_exprs.push(pre_ref);
                     }
 
@@ -3882,6 +4028,9 @@ impl<'a> Analysis<'a> {
             self.function_owner_class.insert(func_idx, name.to_string());
         }
         let annotations = extract_annotations(node);
+        if annotations.public {
+            self.ir.public_functions.insert(func_idx);
+        }
         let generics = &annotations.generics;
 
         // Inherit class-level type params for colon methods.
@@ -4514,6 +4663,12 @@ impl<'a> Analysis<'a> {
             let Some(cast_vt) = self.resolve_declared_annotation_gen(&ann_type, &[]) else { continue };
             match mode {
                 CastMode::Replace => {
+                    let prev_ver = self.ir.version_for_scope(sym_idx, scope_idx);
+                    let value = self.ir.push_expr(Expr::SymbolRef(sym_idx, prev_ver));
+                    let start = line_start + (type_str.as_ptr() as usize - line.as_ptr() as usize) as u32;
+                    self.ir.replacing_casts.push(super::ReplacingCast {
+                        symbol: sym_idx, value, target: cast_vt.clone(), start, end: start + type_str.len() as u32,
+                    });
                     self.push_type_narrowed_version(sym_idx, cast_vt, scope_idx);
                 }
                 CastMode::Add => {
@@ -4800,9 +4955,33 @@ impl<'a> Analysis<'a> {
         names.len() == 1 && names[0] == "CreateFromMixins"
     }
 
+    /// The `---@type` written for a plain-name target (`x = expr`), by the rules
+    /// `build_field_value` reads a field's: the target's position in a trailing list,
+    /// one after the value or heading its constructor, else its position in a
+    /// preceding one.
+    fn plain_write_type(ctx: &AssignCtx<'a, '_>, target: &AssignTarget<'a, '_>) -> Option<AnnotationType> {
+        let trailing = match target.expression {
+            _ if !ctx.trailing_types.is_empty() => ctx.trailing_types.get(target.index).cloned(),
+            Some(expr) => Self::extract_inline_type(expr.syntax()).or_else(|| match expr {
+                Expression::TableConstructor(tc) => Self::extract_table_constructor_type(tc.syntax()),
+                _ => None,
+            }),
+            None => None,
+        };
+        trailing.or_else(|| ctx.annotations.var_type_at(target.index).cloned())
+    }
+
     /// Apply a preceding `---@type` annotation to a `local` name.
     fn apply_local_var_type(&mut self, symbol_idx: SymbolIndex, at: &AnnotationType) {
-        let Some(vt) = self.resolve_declared_annotation_gen(at, &[]) else { return };
+        if let Some(vt) = self.apply_write_type(symbol_idx, at) {
+            self.record_symbol_annotation(symbol_idx, at, vt);
+        }
+    }
+
+    /// Type the latest version of a symbol by the annotation on its write, and
+    /// return the type. `None` when the annotation doesn't resolve.
+    fn apply_write_type(&mut self, symbol_idx: SymbolIndex, at: &AnnotationType) -> Option<ValueType> {
+        let vt = self.resolve_declared_annotation_gen(at, &[])?;
         let expr_id = self.ir.push_expr(Expr::Literal(vt.clone()));
         self.ir.set_type_source(symbol_idx, expr_id);
         // Store resolved type args for parameterized class annotations
@@ -4817,7 +4996,7 @@ impl<'a> Analysis<'a> {
                 ver.type_args = type_args;
             }
         }
-        self.record_symbol_annotation(symbol_idx, at, vt);
+        Some(vt)
     }
 
     /// Record a `---@type` annotation against a local symbol: store the resolved

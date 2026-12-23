@@ -1,4 +1,6 @@
 use crate::analysis::AnalysisResult;
+use crate::ast::{AstNode, FunctionDefinition};
+use crate::syntax::SyntaxNode;
 use crate::syntax::tree::SyntaxTree;
 use crate::types::SymbolIdentifier;
 use super::{DiagnosticPass, WowDiagnostic};
@@ -53,6 +55,15 @@ impl DiagnosticPass for ShadowedLocal {
 
             // Emit on the first version's definition site
             let Some(first) = sym.versions.first() else { continue; };
+            // The receiver of a colon method has no parameter token. Searching
+            // the entire body would underline an unrelated read of self.
+            if name == "self"
+                && let Some(id) = first.def_node.node_id
+                && let Some(func) = FunctionDefinition::cast(SyntaxNode { tree, id })
+                && func.identifier().is_some_and(|id| id.is_call_to_self())
+            {
+                continue;
+            }
             let Some(range) = analysis.def_name_token_range(tree, first.def_node.start, first.def_node.end, name) else { continue };
             super::SHADOWED_LOCAL.emit(
                 diags,

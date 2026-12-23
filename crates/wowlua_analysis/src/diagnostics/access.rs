@@ -66,7 +66,7 @@ impl DiagnosticPass for AccessCheck {
                     let enclosing_class = analysis.find_enclosing_class(&ident_node);
                     // If the root variable is a defclass-created instance in this file,
                     // allow protected access at file scope. Private still requires colon-method context.
-                    let visible = analysis.visible_from(vis, table_idx, &[enclosing_class, root_own_class])
+                    let visible = analysis.visible_from(&field_name, vis, table_idx, &[enclosing_class, root_own_class])
                         || (vis == Visibility::Protected
                             && analysis.defclass_vars.get(root_token.text())
                                 .is_some_and(|&dc_table| analysis.is_subclass_of(dc_table, table_idx)));
@@ -88,6 +88,15 @@ impl DiagnosticPass for AccessCheck {
                             super::ACCESS_PROTECTED.emit_with_related(
                                 diags,
                                 format!("'{}' is protected and cannot be accessed here", field_name),
+                                start, end,
+                                related,
+                            );
+                        }
+                        Visibility::Package if !visible => {
+                            let related = visibility_declared_here(table_idx, analysis, &field_name);
+                            super::ACCESS_PACKAGE.emit_with_related(
+                                diags,
+                                format!("'{}' is package-private and can only be accessed in the file that declares it", field_name),
                                 start, end,
                                 related,
                             );

@@ -1,6 +1,8 @@
 mod main_loop;
 mod folding_range;
 mod on_type;
+mod formatting;
+mod document_color;
 mod selection_range;
 mod offset_map;
 pub mod diagnostics;

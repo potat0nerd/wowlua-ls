@@ -72,6 +72,10 @@ pub struct FileReferences {
     own_globals: HashSet<String>,
     /// Workspace functions the file calls or reads as a value.
     functions: HashSet<FunctionKey>,
+    /// Members the file reads without knowing which function they are, most often on a
+    /// receiver of unknown type (`local M = GetModule("M")` + `M:Refresh()`). Such
+    /// a read may be of any method with that name.
+    unresolved_members: HashSet<String>,
     /// A `@meta` file: the functions it declares are declaration stubs (the
     /// workspace analogue of the built-in WoW API stubs), never reported.
     is_meta: bool,
@@ -118,6 +122,16 @@ fn visit_function_members(vt: &ValueType, visitor: &mut impl FnMut(FunctionIndex
             }
         }
         _ => {}
+    }
+}
+
+/// Whether a type is a function's without saying which function it is: the signature
+/// a table returned across a file or function boundary carries its methods by.
+fn is_unidentified_function(vt: &ValueType) -> bool {
+    match vt {
+        ValueType::Function(None) | ValueType::FunctionSig(_) => true,
+        ValueType::Union(types) | ValueType::Intersection(types) => types.iter().any(is_unidentified_function),
+        _ => false,
     }
 }
 
@@ -181,6 +195,11 @@ pub fn collect_file_references(analysis: &AnalysisResult, own_functions: &OwnFun
         refs: FileReferences { is_meta: analysis.is_meta(), ..FileReferences::default() },
     };
 
+    // External consumers of explicitly exported methods are outside the scan.
+    for &idx in &analysis.ir.public_functions {
+        collector.record_function(idx);
+    }
+
     // Workspace globals, by name: the index's scope-0 symbols the file reads.
     let ext = &analysis.ir.ext;
     for &idx in &analysis.referenced_symbols {
@@ -205,7 +224,7 @@ pub fn collect_file_references(analysis: &AnalysisResult, own_functions: &OwnFun
     // stored in a table constructor (e.g. `{ handler = NS.Method }`), no call_resolution
     // entry is produced. Scanning FieldAccess IR nodes catches these.
     //
-    // Two paths:
+    // Three paths:
     // 1. Cache hit  — resolved_expr_cache already holds Function(Some(func_idx));
     //    covers complex bases (e.g. a call return value) that were evaluated during
     //    the fixpoint, including direct arguments and local-variable assignments.
@@ -239,6 +258,15 @@ pub fn collect_file_references(analysis: &AnalysisResult, own_functions: &OwnFun
         // same method (the field on the external table points to it).
         if let Some(func_idx) = resolve_field_func(&analysis.ir, *base_expr, field) {
             collector.record_function(func_idx);
+        } else if !collector.refs.unresolved_members.contains(field) {
+            // Path 3: a read the fixpoint left alone, as the receiver got its fields
+            // too late (a frame another function of the file builds and returns).
+            match analysis.resolve_expr_type(eid) {
+                Some(ty) if !super::is_type_permissive(&ty) && !is_unidentified_function(&ty) => {
+                    visit_function_members(&ty, &mut |func_idx| collector.record_function(func_idx));
+                }
+                _ => { collector.refs.unresolved_members.insert(field.clone()); }
+            }
         }
     }
 
@@ -301,6 +329,17 @@ pub fn collect_file_references(analysis: &AnalysisResult, own_functions: &OwnFun
         }
     }
 
+    // Macro text runs global functions: `macro = "/run MyAddon_Invite()"`.
+    for text in analysis.ir.string_literals.values() {
+        for line in text.split("\\n").flat_map(str::lines) {
+            let Some(code) = ["/run ", "/script "].iter().find_map(|command| line.trim_start().strip_prefix(command)) else { continue };
+            for word in code.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|word| !word.is_empty()) {
+                collector.refs.globals.insert(word.to_string());
+                collector.refs.own_globals.insert(word.to_string());
+            }
+        }
+    }
+
     // Identify scope-0 symbols that are locally referenced within this file.
     let scope0 = analysis.scope(ScopeIndex::from(0));
     for (id, &sym_idx) in &scope0.symbols {
@@ -326,6 +365,8 @@ pub struct WorkspaceReferences {
     /// The number of files referencing each function, its defining file
     /// included: a recursive call keeps a method alive.
     function_files: HashMap<FunctionKey, u32>,
+    /// The number of files whose `unresolved_members` hold each name.
+    member_files: HashMap<String, u32>,
 }
 
 impl WorkspaceReferences {
@@ -372,6 +413,9 @@ impl WorkspaceReferences {
         for key in &refs.functions {
             bump(&mut self.function_files, key, add);
         }
+        for name in &refs.unresolved_members {
+            bump(&mut self.member_files, name, add);
+        }
     }
 
     fn is_meta(&self, path: &Path) -> bool {
@@ -393,6 +437,11 @@ impl WorkspaceReferences {
     /// Whether any file calls the function or reads it as a value.
     fn function_referenced(&self, key: &FunctionKey) -> bool {
         self.function_files.contains_key(key)
+    }
+
+    /// Whether any file reads a member `name` it doesn't know the type of.
+    fn member_read_unresolved(&self, name: &str) -> bool {
+        self.member_files.contains_key(name)
     }
 }
 
@@ -481,6 +530,7 @@ fn find_unused_methods(
     pre_globals: &PreResolvedGlobals,
     refs: &WorkspaceReferences,
     is_library: &dyn Fn(&Path) -> bool,
+    used_by_xml: &dyn Fn(&str) -> bool,
 ) -> Vec<UnusedWorkspaceFunction> {
     let mut unused = Vec::new();
 
@@ -512,7 +562,8 @@ fn find_unused_methods(
         };
 
         let method_name = display_name.rsplit(['.', ':']).next().unwrap_or(display_name);
-        if method_name.starts_with('_') {
+        // WoW dispatches registered slash commands by their string key.
+        if display_name.starts_with("SlashCmdList.") || method_name.starts_with('_') {
             continue;
         }
 
@@ -530,7 +581,12 @@ fn find_unused_methods(
         // Referenced by any file, its own included: called directly
         // (call_resolutions) or read as a value (FieldAccess nodes in
         // resolved_expr_cache).
-        if refs.function_referenced(&FunctionKey(display_name.clone())) {
+        if refs.function_referenced(&FunctionKey(display_name.clone()))
+            || refs.member_read_unresolved(method_name)
+            || used_by_xml(method_name)
+            // `frame:SetScript("OnEvent", function(_, event, ...) M[event](M, ...) end)`
+            || pre_globals.event_types.values().any(|events| events.contains_key(method_name))
+        {
             continue;
         }
 
@@ -584,12 +640,14 @@ fn name_range_or_fallback(name_start: u32, name_end: u32, start: u32, end: u32) 
 ///
 /// `ws_globals` is the flat list of workspace-scanned globals. `pre_globals`
 /// provides the external `SymbolIndex` mapping. `refs` holds every file's
-/// references. `is_library` tests whether a path is a library.
+/// references. `is_library` tests whether a path is a library, `used_by_xml` whether
+/// an XML script uses a name.
 pub fn find_unused_workspace_functions(
     ws_globals: &[ExternalGlobal],
     pre_globals: &PreResolvedGlobals,
     refs: &WorkspaceReferences,
     is_library: &dyn Fn(&Path) -> bool,
+    used_by_xml: &dyn Fn(&str) -> bool,
 ) -> Vec<UnusedWorkspaceFunction> {
     let mut unused = Vec::new();
 
@@ -614,7 +672,7 @@ pub fn find_unused_workspace_functions(
             continue;
         }
 
-        if is_used_or_excluded(&g.name, source_path, refs, is_library) {
+        if used_by_xml(&g.name) || is_used_or_excluded(&g.name, source_path, refs, is_library) {
             continue;
         }
 
@@ -628,7 +686,7 @@ pub fn find_unused_workspace_functions(
     }
 
     // Pass 2: method functions (shared helper).
-    unused.extend(find_unused_methods(pre_globals, refs, is_library));
+    unused.extend(find_unused_methods(pre_globals, refs, is_library, used_by_xml));
 
     unused
 }
@@ -642,6 +700,7 @@ pub fn find_unused_from_pre_globals(
     pre_globals: &PreResolvedGlobals,
     refs: &WorkspaceReferences,
     is_library: &dyn Fn(&Path) -> bool,
+    used_by_xml: &dyn Fn(&str) -> bool,
 ) -> Vec<UnusedWorkspaceFunction> {
     let mut unused = Vec::new();
 
@@ -674,7 +733,7 @@ pub fn find_unused_from_pre_globals(
             None => continue,
         };
 
-        if is_used_or_excluded(name, &loc.path, refs, is_library) {
+        if used_by_xml(name) || is_used_or_excluded(name, &loc.path, refs, is_library) {
             continue;
         }
 
@@ -689,7 +748,7 @@ pub fn find_unused_from_pre_globals(
     }
 
     // Pass 2: method functions (shared helper).
-    unused.extend(find_unused_methods(pre_globals, refs, is_library));
+    unused.extend(find_unused_methods(pre_globals, refs, is_library, used_by_xml));
 
     unused
 }

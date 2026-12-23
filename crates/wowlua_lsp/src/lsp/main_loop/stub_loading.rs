@@ -469,6 +469,12 @@ pub(super) fn is_stub_path(uri: &lsp_types::Uri) -> bool {
                     }
                 })
             })
+            // As a document's path is spelled, too: Windows canonicalizes to a
+            // `\\?\C:\…` path, which no path read from a URI starts with.
+            .flat_map(|d| {
+                let as_document = abs_path_to_uri(&d).and_then(|uri| uri_to_abs_path(&uri));
+                [Some(d), as_document].into_iter().flatten()
+            })
             .collect()
     });
     let result = uri_to_abs_path(uri).is_some_and(|p| {

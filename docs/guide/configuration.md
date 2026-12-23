@@ -24,7 +24,7 @@ MyAddon/
 How settings combine depends on whether they affect diagnostics:
 
 - **Anything that affects diagnostics is *isolated***: `ignore`, `diagnostics.*`, `globals.*`, `framexml`, `flavors`, `inference.*` and `plugins` come only from a file's nearest config. Keys that config doesn't set fall back to their **default**, *not* to a parent's value, so a check run from a subdirectory gives the same results as one run from the project root.
-- **Editor-experience settings are *inherited***: `hint.*`, `codeLens.*`, `editor.*` and `completion.*` use the deepest config that sets the key, falling back to ancestors and then the default.
+- **Editor-experience settings are *inherited***: `hint.*`, `codeLens.*`, `editor.*`, `format.*` and `completion.*` use the deepest config that sets the key, falling back to ancestors and then the default.
 - **`library` is *inherited downward***: once any ancestor marks a subtree as a library, every file beneath it has diagnostics suppressed, and a nested config inside that subtree can't opt back in.
 
 The [Configuration reference](/reference/configuration#hierarchy-behavior) has the policy for each setting.
@@ -35,7 +35,7 @@ A child config that only sets `diagnostics.enable` loses a parent's `flavors` an
 
 ## Settings
 
-An example using the most common settings. For every key with its type and default, including `codeLens`, `editor`, and `completion`, see the [Configuration reference](/reference/configuration).
+An example using the most common settings. For every key with its type and default, including `codeLens`, `editor`, `format`, and `completion`, see the [Configuration reference](/reference/configuration).
 
 ```json
 {
@@ -54,7 +54,9 @@ An example using the most common settings. For every key with its type and defau
     "functionReturnTypes": false,
     "forVariableTypes": true,
     "parameterTypes": false,
-    "chainedReturnTypes": false
+    "chainedReturnTypes": false,
+    "arrayIndexes": false,
+    "semicolons": false
   },
   "inference": {
     "backwardParamTypes": true,
@@ -185,6 +187,8 @@ Configure inlay hints, inline annotations the editor shows next to your code. Hi
 | `forVariableTypes` | `true` | Inferred types on `for ... in` loop variables |
 | `parameterTypes` | `false` | Inferred types on function parameters |
 | `chainedReturnTypes` | `false` | Intermediate return types in method chains |
+| `arrayIndexes` | `false` | Positions of a table's unkeyed entries, when there are more than three or keyed ones among them |
+| `semicolons` | `false` | `;` between statements on one line |
 
 To enable everything:
 
@@ -193,7 +197,9 @@ To enable everything:
   "hint": {
     "functionReturnTypes": true,
     "parameterTypes": true,
-    "chainedReturnTypes": true
+    "chainedReturnTypes": true,
+    "arrayIndexes": true,
+    "semicolons": true
   }
 }
 ```
@@ -233,7 +239,7 @@ Fine-grained control over which diagnostics fire and at what severity:
 
 These diagnostics are off unless you explicitly enable them:
 
-`need-check-nil`, `nil-index`, `implicit-nil-return`, `invalid-op`, `unused-vararg`, `unused-function`, `incomplete-signature-doc`, `missing-param-annotation`, `missing-return-annotation`, `redundant-or`, `redundant-and`, `redundant-condition`, `unknown-callback-event`, `unknown-param-type`, `unknown-return-type`, `unknown-local-type`, `unknown-field-type`
+`need-check-nil`, `nil-index`, `implicit-nil-return`, `invalid-op`, `unused-vararg`, `unused-function`, `incomplete-signature-doc`, `missing-param-annotation`, `missing-return-annotation`, `redundant-or`, `redundant-and`, `redundant-condition`, `non-boolean-condition`, `unnecessary-assert`, `unknown-callback-event`, `unknown-param-type`, `unknown-return-type`, `unknown-local-type`, `unknown-field-type`, `secret-any`, `index-any`, `call-any`
 
 ### `addonRoot`
 

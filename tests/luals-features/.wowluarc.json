@@ -1,0 +1,13 @@
+{
+  "diagnostics": {
+    "enable": ["unnecessary-assert", "method-without-self"]
+  },
+  "hint": {
+    "parameterNames": false,
+    "variableTypes": false,
+    "functionReturnTypes": false,
+    "forVariableTypes": false,
+    "arrayIndexes": true,
+    "semicolons": true
+  }
+}

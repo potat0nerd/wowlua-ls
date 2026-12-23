@@ -433,3 +433,33 @@ showOptions({ text = "x" })
 local feed = { type = "launcher", icon = "x" }
 --           ^ diag: assign-type-mismatch ~(expected 'FeedDisplay | FeedLauncher'); missing field: 'OnClick'
 _consume(feed)
+
+-- ── Nested tables: the message names the field that's wrong, not the outermost one ──
+
+---@class PanelToggle
+---@field key string
+---@field opts {reload: boolean}
+
+---@class PanelRow
+---@field title string
+---@field toggles PanelToggle[]
+
+---@class PanelPage
+---@field name string
+---@field rows PanelRow[]
+
+---@param page PanelPage
+local function addPage(page) return page end
+
+addPage({ name = "a", rows = { { title = "x", toggles = { { key = "k", opts = { reload = true } } } } } })
+addPage({ name = "a", rows = { { title = "x", toggles = { { key = "k", opts = { reload = true } }, { key = "k" } } } } })
+--      ^ diag: type-mismatch ~missing field: 'rows[1].toggles[2].opts'
+addPage({ name = "a", rows = { { title = "x", toggles = {} }, { title = 5, toggles = {} } } })
+--      ^ diag: type-mismatch ~wrong type for field: 'rows[2].title' (expected `string`, got `number`)
+addPage({ name = "a", rows = { { title = "x", toggles = { { key = "k", opts = { reload = 1 } } } } } })
+--      ^ diag: type-mismatch ~wrong type for field: 'rows[1].toggles[1].opts.reload' (expected `boolean`, got `number`)
+
+---@param rows PanelRow[]
+local function addRows(rows) return rows end
+addRows({ { title = "x", toggles = {} }, { title = "y" } })
+--      ^ diag: type-mismatch ~missing field: '[2].toggles'

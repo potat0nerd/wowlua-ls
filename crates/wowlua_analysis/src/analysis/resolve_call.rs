@@ -767,7 +767,7 @@ impl<'a> Analysis<'a> {
                             } else {
                             // For backtick params (`T` or unions containing `T`), resolve the string literal to a type
                             let inferred = if param_annotations.get(i + self_offset).is_some_and(crate::annotations::annotation_contains_backtick) {
-                                self.resolve_backtick_arg(arg_expr_id, &arg_type)
+                                self.resolve_backtick_arg(arg_expr_id, &arg_type, param_type.as_ref())
                             } else if matches!(&arg_type, ValueType::String(None))
                                 && let Some(literal) = self.ir.string_literals.get(arg_expr_id)
                                 && self.func(func_idx).generic_constraints_raw.iter().any(|(n, c)| n == name && c.as_ref().is_some_and(|s| crate::annotations::parse_keyof_constraint(s).is_some()))
@@ -828,7 +828,7 @@ impl<'a> Analysis<'a> {
                                     let inferred = if param_annotations.get(i + self_offset)
                                         .is_some_and(crate::annotations::annotation_contains_backtick)
                                     {
-                                        self.resolve_backtick_arg(arg_expr_id, &stripped)
+                                        self.resolve_backtick_arg(arg_expr_id, &stripped, param_type.as_ref())
                                     } else {
                                         stripped
                                     };
@@ -1821,6 +1821,20 @@ impl<'a> Analysis<'a> {
         Some(ValueType::Table(Some(idx)))
     }
 
+    /// The returns (and whether the last repeats) of the overload that the call
+    /// spread into `func_idx`'s `...: returns<F>` takes, F being its callee `f_idx`:
+    /// `select(2, UnitClass("player"))` gives what the inner call does.
+    fn spread_call_overload_returns(&mut self, func_idx: FunctionIndex, f_idx: FunctionIndex, args: &[ExprId]) -> Option<(Vec<ValueType>, bool)> {
+        if !matches!(self.func(func_idx).vararg_projection, Some(crate::types::ProjectionKind::Return(..))) { return None; }
+        let Expr::FunctionCall { func: callee, args: inner_args, is_method_call, .. } = self.expr(*args.last()?).clone() else { return None };
+        let inner = self.func(f_idx);
+        if !inner.generics.is_empty() || inner.overloads.iter().all(|o| o.is_return_only) { return None; }
+        let overloads = inner.overloads.clone();
+        if !matches!(self.resolve_expr(callee), Some(ValueType::Function(Some(idx))) if idx == f_idx) { return None; }
+        let (overload, _, _) = self.select_matching_overload(&overloads, &inner_args, 0, (f_idx, usize::from(is_method_call)));
+        overload.map(|o| (o.returns.clone(), o.has_vararg_tail))
+    }
+
     /// `returns<F>` projection: when this return slot carries a `returns<F>`
     /// projection and F is bound to a concrete function, the resolved type is
     /// F's return at this slot (with expansion / static-annotation unioning).
@@ -1859,8 +1873,8 @@ impl<'a> Analysis<'a> {
             && let crate::types::ProjectionKind::Return(ref name, ref offset_param) = proj
                 && let Some(bound) = generic_subs.get(name).cloned()
                     && let ValueType::Function(Some(f_idx)) = bound {
-                        let f_returns = self.func(f_idx).return_annotations.clone();
-                        let f_has_vararg = self.func(f_idx).has_vararg_return;
+                        let (f_returns, f_has_vararg) = self.spread_call_overload_returns(func_idx, f_idx, args)
+                            .unwrap_or_else(|| (self.func(f_idx).return_annotations.clone(), self.func(f_idx).has_vararg_return));
 
                         // Evaluate offset from the named parameter's literal integer value.
                         // `returns<F, index>` where index=8 means start from F's 8th return (1-indexed).
@@ -2234,6 +2248,16 @@ impl<'a> Analysis<'a> {
             // body-scope-only lookup loses both pure-branched returns
             // (no body-scope return at all) and the branched contributions
             // to mixed body+branched returns.
+            // A `return` the fixpoint hasn't typed yet (`if f then return f end`,
+            // where a later statement of the body sets `f`) would type the call
+            // with an `any` its readers keep: the call waits for it, until nothing
+            // else resolves.
+            if !func_idx.is_external()
+                && !self.elements_settled
+                && super::queries::return_slot_partly_typed(&self.ir, &self.func(func_idx).rets, ret_index)
+            {
+                return None;
+            }
             let slot_type = super::queries::return_type_at_slot(
                 &self.ir,
                 &self.func(func_idx).rets,
@@ -2504,6 +2528,23 @@ impl<'a> Analysis<'a> {
         (projected_f_idx, class_type_param_subs)
     }
 
+    /// The signature a function literal passed for a parameter annotated `ann` has to
+    /// have, and whether that is all the parameter takes (`nil` aside) rather than the
+    /// one function of a union (`string|fun(...)`).
+    fn expected_callback_sig(&self, ann: &crate::annotations::AnnotationType) -> Option<(crate::annotations::OverloadSig, bool)> {
+        use crate::annotations::{AnnotationType, extract_fun_sig};
+        let sig = |ann: &AnnotationType| extract_fun_sig(ann, &self.ir.alias_fun_types, &self.ir.ext.alias_fun_types);
+        if let Some(sig) = sig(ann) {
+            return Some((sig, true));
+        }
+        let AnnotationType::Union(members) = ann else { return None };
+        if members.iter().any(|m| matches!(m, AnnotationType::Simple(s) if s == "function")) {
+            return None;
+        }
+        let mut sigs = members.iter().filter_map(sig);
+        sigs.next().filter(|_| sigs.next().is_none()).map(|sig| (sig, false))
+    }
+
     /// Propagate the callee's `fun()` parameter annotation types into inline
     /// function-literal arguments, enabling contextual typing of callbacks.
     fn propagate_inline_callback_params(
@@ -2523,11 +2564,14 @@ impl<'a> Analysis<'a> {
             if inline_func_idx.is_external() { continue; }
             // Get the callee's param annotation for this position
             let Some(ann) = param_annotations.get(i + self_offset) else { continue };
-            if let Some(sig) = crate::annotations::extract_fun_sig(
-                ann, &self.ir.alias_fun_types, &self.ir.ext.alias_fun_types,
-            ) {
-                // Annotation is directly a fun() type or alias — propagate params
-                for (j, param_info) in sig.params.iter().enumerate() {
+            if let Some((sig, only_function)) = self.expected_callback_sig(ann) {
+                // Annotation is a fun() type or alias — propagate params, a typed
+                // `...` (`fun(...: string)`) to every one from there on.
+                let vararg = sig.params.last().filter(|p| p.name == "..."
+                    && !matches!(&p.typ, crate::annotations::AnnotationType::Simple(s) if s.is_empty() || s == "any"));
+                let named = self.func(inline_func_idx).args.len();
+                let rest = vararg.map(|p| std::iter::repeat_n(p, named.saturating_sub(sig.params.len())));
+                for (j, param_info) in sig.params.iter().chain(rest.into_iter().flatten()).enumerate() {
                     if !self.param_untyped(inline_func_idx, j) { continue; }
                     if let Some(vt) = self.resolve_annotation_with_class_generics(
                         &param_info.typ, class_gen_context, class_type_param_subs,
@@ -2545,8 +2589,11 @@ impl<'a> Analysis<'a> {
                 // Propagate return types from fun() signature into inline function
                 if self.ir.functions[inline_func_idx.val()].return_annotations.is_empty() {
                     if sig.returns.is_empty() {
-                        // fun() with no return type — mark as explicitly void
-                        self.ir.functions[inline_func_idx.val()].explicit_void_return = true;
+                        // fun() with no return type — mark as explicitly void. One of
+                        // several types accepted (`string|fun()`) only types the params.
+                        if only_function {
+                            self.ir.functions[inline_func_idx.val()].explicit_void_return = true;
+                        }
                     } else {
                         let mut return_vts = Vec::new();
                         // Whether the last slot kept is a `...T` tail (`fun(...): ...any`),
@@ -2646,9 +2693,7 @@ impl<'a> Analysis<'a> {
             };
             if inline_func_idx.is_external() { continue; }
             let Some(ann) = param_annotations.get(i + self_offset) else { continue };
-            let Some(sig) = crate::annotations::extract_fun_sig(
-                ann, &self.ir.alias_fun_types, &self.ir.ext.alias_fun_types,
-            ) else { continue };
+            let Some((sig, _)) = self.expected_callback_sig(ann) else { continue };
             for (j, param_info) in sig.params.iter().enumerate() {
                 if param_info.name == "..." { continue; }
                 if !self.param_untyped(inline_func_idx, j) { continue; }
@@ -2951,6 +2996,18 @@ impl<'a> Analysis<'a> {
                 matches!(super::source_literal_type(&self.ir, arg, t), Some(lit @ ValueType::NumberLiteral(_))
                     if !lit.is_assignable_to(t) && !self.is_table_subtype(&lit, t))
             };
+            // A string literal argument a union of literals doesn't name
+            // (`fun(format: "*t"|"!*t")` called with `"%H:%M"`), where the base
+            // signature takes any string.
+            let string_ruled_out = |p: &ResolvedOverloadParam, i: usize, arg: ExprId| {
+                let (Some(t @ ValueType::Union(_)), Some(actual)) = (&p.typ, self.ir.string_literals.get(&arg)) else {
+                    return false;
+                };
+                param_names_literal(t, Some(actual), None) == Some(false)
+                    && !ValueType::String(Some(actual.clone())).is_assignable_to(t)
+                    && self.ir.param_decl_type(self.func(primary.0), i + primary.1)
+                        .is_some_and(|base| ValueType::String(None).is_assignable_to(&base.strip_nil()))
+            };
             let number_literal = |mut arg: ExprId| {
                 while let Expr::Grouped(inner) = self.ir.expr(arg) { arg = *inner; }
                 self.ir.number_literals.get(&arg)
@@ -2975,10 +3032,11 @@ impl<'a> Analysis<'a> {
                     // its return instead of the union of every overload's.
                     range_matched.into_iter().filter(|o| {
                         let off = ovl_self_off(o);
-                        !o.params.iter().skip(off).zip(args).any(|(p, &id)| {
+                        !o.params.iter().skip(off).zip(args).enumerate().any(|(i, (p, &id))| {
                             matches!((&p.typ, self.ir.string_literals.get(&id)),
                                 (Some(ValueType::String(Some(expected))), Some(actual)) if actual != expected)
                                 || number_ruled_out(p, id)
+                                || string_ruled_out(p, i, id)
                         })
                     }).collect()
                 } else {
@@ -2999,7 +3057,8 @@ impl<'a> Analysis<'a> {
             // receive user-defined strings not present in the union. The
             // multi-overload string filter above already handles unions with a
             // fallback when no overload matches; replicating that rejection here
-            // without the fallback would break valid calls.
+            // without the fallback would break valid calls. A union is ruled out
+            // only where the base signature takes the string (`string_ruled_out`).
             //
             // Number literals are ruled out against unions too (`number_ruled_out`),
             // since the argument check rejects a number outside the param's
@@ -3012,6 +3071,7 @@ impl<'a> Analysis<'a> {
                     matches!(&p.typ, Some(ValueType::String(Some(expected)))
                         if self.ir.string_literals.get(arg_id).is_none_or(|actual| actual != expected))
                         || number_ruled_out(p, *arg_id)
+                        || string_ruled_out(p, i, *arg_id)
                 })
             };
             let candidates: &[&ResolvedOverload] = match string_filtered[..] {
@@ -3025,6 +3085,21 @@ impl<'a> Analysis<'a> {
                 let arg_types: Vec<Option<ValueType>> = args.iter()
                     .map(|id| self.resolve_expr(*id))
                     .collect();
+                // A `string` that may be anything (`date(short and "%H" or "%Y")`) isn't
+                // one of an overload's literals when the base signature takes any string.
+                let open_string = |o: &ResolvedOverload| {
+                    args.iter().zip(&arg_types).enumerate().any(|(i, (arg, arg_type))| {
+                        matches!(arg_type, Some(ValueType::String(None)))
+                            && o.params.get(i + ovl_self_off(&o)).and_then(|p| p.typ.as_ref())
+                                .is_some_and(|t| param_names_literal(t, None, None) == Some(false) && !ValueType::String(None).is_assignable_to(&non_literal_members(t)))
+                            && !self.ir.string_literals.contains_key(arg)
+                            && self.resolve_string_literal_through_expr(arg).is_none()
+                            && self.ir.param_decl_type(self.func(primary.0), i + primary.1)
+                                .is_some_and(|base| ValueType::String(None).is_assignable_to(&non_literal_members(base)))
+                    })
+                };
+                let candidates: Vec<&ResolvedOverload> = candidates.iter().copied().filter(|o| !open_string(o)).collect();
+                if candidates.is_empty() { return (None, 0, None); }
                 let scored: Vec<(&ResolvedOverload, SignatureFit)> = candidates.iter()
                     .map(|&o| (o, self.overload_fit(o, ovl_self_off(&o), &arg_types)))
                     .collect();
@@ -4714,12 +4789,13 @@ impl<'a> Analysis<'a> {
                 if current.as_ref() == Some(&inferred) { continue; }
                 if let Some(ver) = self.ir.symbols[sym_idx.val()].versions.first_mut() {
                     ver.resolved_type = Some(inferred);
+                    self.ir.body_typed_params.insert(sym_idx);
                     iter_progress = true;
                     overall_progress = true;
                 }
             }
             if !iter_progress { break; }
-            self.resolved_expr_cache.fill(None);
+            self.clear_expr_cache();
         }
         overall_progress
     }
@@ -5816,11 +5892,18 @@ impl<'a> Analysis<'a> {
     /// 1. Direct string literal lookup on the expression
     /// 2. Trace through SymbolRef to find the variable's string literal value
     /// 3. Fall back to `resolve_string_type_as_class`, or `Any` for bare strings
-    fn resolve_backtick_arg(&self, arg_expr_id: &ExprId, arg_type: &ValueType) -> ValueType {
+    ///
+    /// `param_type` is the parameter's type: where it also lists the names as a
+    /// case-insensitive enum (`` `T` | FrameType ``), a literal names the member it
+    /// matches, so `CreateFramePool("FRAME")` pools `Frame`s.
+    fn resolve_backtick_arg(&self, arg_expr_id: &ExprId, arg_type: &ValueType, param_type: Option<&ValueType>) -> ValueType {
+        let canonical = |name: &str| {
+            param_type.and_then(|t| t.case_insensitive_spelling(name)).unwrap_or_else(|| name.to_string())
+        };
         if let Some(class_name) = self.ir.string_literals.get(arg_expr_id) {
-            self.resolve_backtick_class_name(class_name)
+            self.resolve_backtick_class_name(&canonical(class_name))
         } else if let Some(class_name) = self.resolve_string_literal_through_expr(arg_expr_id) {
-            self.resolve_backtick_class_name(&class_name)
+            self.resolve_backtick_class_name(&canonical(&class_name))
         } else if let Some(constraint) = self.backtick_type_var_constraint(arg_expr_id, arg_type) {
             // The argument is a class name bound to a constrained type variable
             // `T: C` (`@param x \`T\`` + `@generic T: C` on the enclosing function),
@@ -6234,6 +6317,18 @@ fn param_names_literal(t: &ValueType, actual: Option<&str>, number: Option<&str>
             Some(named.any(|b| b))
         }
         _ => None,
+    }
+}
+
+/// `t` without its string literals, which a `string` is assignable to without
+/// being one of them.
+fn non_literal_members(t: &ValueType) -> ValueType {
+    match t {
+        ValueType::Union(types) => {
+            ValueType::Union(types.iter().map(non_literal_members).filter(|t| !matches!(t, ValueType::Nil)).collect())
+        }
+        ValueType::String(Some(_)) | ValueType::CaseInsensitive(_) => ValueType::Nil,
+        _ => t.clone(),
     }
 }
 

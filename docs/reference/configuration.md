@@ -40,7 +40,9 @@ A JSON Schema is provided for autocompletion and validation. The VS Code extensi
     "functionReturnTypes": false,
     "forVariableTypes": true,
     "parameterTypes": false,
-    "chainedReturnTypes": false
+    "chainedReturnTypes": false,
+    "arrayIndexes": false,
+    "semicolons": false
   },
   "codeLens": {
     "enable": true,
@@ -50,6 +52,9 @@ A JSON Schema is provided for autocompletion and validation. The VS Code extensi
   },
   "editor": {
     "autoInsertEnd": true
+  },
+  "format": {
+    "enable": true
   },
   "completion": {
     "snippets": true,
@@ -141,7 +146,7 @@ Whether FrameXML API globals are available. Set to `false` to treat FrameXML-spe
 
 - **Type:** `string[]`
 - **Default:** `[]`
-- **Values:** `"retail"` (alias `"mainline"`), `"classic"`, `"classic_era"`, `"forever"`
+- **Values:** `"retail"` (alias `"mainline"`), `"classic"`, `"classic_era"`, `"forever"`, `"ptr"`
 
 WoW flavor names the project targets. Enables the `wrong-flavor-api` diagnostic when non-empty. Without it, files listed in a flavor-specific `.toc` (e.g. `MyAddon_Vanilla.toc`) are still checked against that `.toc`'s flavors.
 
@@ -267,6 +272,20 @@ Show inferred type hints on function parameters that have no `@param` annotation
 
 Show intermediate return type hints in method chains. When a method call's return value is immediately used as the receiver of another method/field access, the return type is shown after the closing `)`. Suppressed when the return type is `any`, `nil`, or `?`.
 
+### `hint.arrayIndexes`
+
+- **Type:** `boolean`
+- **Default:** `false`
+
+Show the position of each entry without a key in a table constructor, as `[4]`. Only tables with more than three entries, or with keyed entries among them, get these.
+
+### `hint.semicolons`
+
+- **Type:** `boolean`
+- **Default:** `false`
+
+Show a `;` between statements that share a line.
+
 ### `codeLens.enable`
 
 - **Type:** `boolean`
@@ -306,12 +325,23 @@ Automatically insert `end` or `until` when Enter is pressed after a block-openin
 { "editor": { "autoInsertEnd": false } }
 ```
 
+### `format.enable`
+
+- **Type:** `boolean`
+- **Default:** `true`
+
+Format Lua files on your editor's Format Document, Format Selection and format-on-save. The formatter sets indentation and the spacing within lines, with the tab size and tabs-or-spaces choice your editor sends. It never breaks or joins lines, and doesn't touch a file with a syntax error. Set to `false` to leave formatting to another tool.
+
+```json
+{ "format": { "enable": false } }
+```
+
 ### `completion.snippets`
 
 - **Type:** `boolean`
 - **Default:** `true`
 
-Offer snippet completions: both function-call parameter auto-fill and annotation-tag bodies (e.g. `@param`). Set to `false` to disable all snippet completions; items then insert plain text only. Requires snippet support from the editor.
+Offer snippet completions: function-call parameter auto-fill, annotation-tag bodies (e.g. `@param`), keywords (`for`, `if`, `function`, …), and postfix snippets: `@` after an expression lists what it can become, e.g. `frames@ipairs` a loop over `frames`, `Load()@pcall` a `pcall(Load)`, and `count@++` a `count = count + 1`. Set to `false` to disable all snippet completions; items then insert plain text only. Requires snippet support from the editor.
 
 ### `completion.callSnippets`
 
@@ -369,6 +399,7 @@ When `.wowluarc.json` files are nested, settings combine according to one of the
 | `library` | **Inherited downward**; absolute library directories are scanned workspace-wide |
 | `plugins` | **Isolated**: only the nearest config's plugins run against a file |
 | `hint.*` | Inherited |
+| `format.*` | Inherited |
 | `codeLens.*` | Inherited |
 | `editor.*` | Inherited |
 | `completion.*` | Inherited |
