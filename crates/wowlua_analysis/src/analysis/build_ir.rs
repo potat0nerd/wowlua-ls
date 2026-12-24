@@ -720,6 +720,15 @@ impl<'a> Analysis<'a> {
         }
     }
 
+    /// Record `condition`, `branch`'s, as one that must be false where the branch ends
+    /// in a `@noreturn` call (`if not row then error() end`).
+    fn record_failing_condition(&mut self, branch: &IfBranch<'a>, condition: ExprId, scope_idx: ScopeIndex) {
+        let statements = branch.block().map(|block| block.statements()).unwrap_or_default();
+        if let Some(Statement::FunctionCall(call)) = statements.last() && self.call_never_returns(call, scope_idx) {
+            self.required_conditions.push((condition, false));
+        }
+    }
+
     /// Returns the chain's exit narrowing for the caller to apply once the branch
     /// bodies pushed onto `stack` have been lowered.
     fn build_stmt_if(&mut self, if_chain: &IfChain<'a>, scope_idx: ScopeIndex, func_id: Option<FunctionIndex>, constructor_of: Option<TableIndex>, stack: &mut Vec<Frame<'a>>, pending_branch_merges: &mut Vec<PendingBranchMerge>) -> Option<PendingExitNarrowing<'a>> {
@@ -746,6 +755,7 @@ impl<'a> Analysis<'a> {
                     let expr_id = self.lower_expression(&cond, scope_idx);
                     first_condition = Some(expr_id);
                     self.ir.record_condition_site(expr_id, cond.syntax().text_range(), ConditionKind::Branch, exit_else);
+                    self.record_failing_condition(branch, expr_id, scope_idx);
                 }
             }
             if let Some(inner_block) = branch.block() {
@@ -769,6 +779,7 @@ impl<'a> Analysis<'a> {
                     if let Some(cond) = branch.expression() {
                         let expr_id = self.lower_expression(&cond, new_scope_idx);
                         self.ir.record_condition_site(expr_id, cond.syntax().text_range(), ConditionKind::Branch, exit_else);
+                        self.record_failing_condition(branch, expr_id, scope_idx);
                     }
                 }
                 if let Some(cond) = branch.expression() {
@@ -1317,7 +1328,8 @@ impl<'a> Analysis<'a> {
                 } else {
                     None
                 };
-                self.apply_annotations_with_owner(func_idx, scope_idx, func.syntax(), owner_class_owned.as_deref());
+                let method = self.method_class(&names, scope_idx).map(|class| (class, field_name.as_str()));
+                self.apply_annotations_with_owner(func_idx, scope_idx, func.syntax(), owner_class_owned.as_deref(), method);
                 let func_def_expr = self.ir.push_expr(Expr::FunctionDef(func_idx));
                 // The definition is a write of the field, as the workspace sees it
                 // where the scan doesn't type the function (a slot its file's harvest
@@ -2047,22 +2059,30 @@ impl<'a> Analysis<'a> {
         if node.kind() != SyntaxKind::BracketAccess {
             return;
         }
-        // The key was lowered with the rest of the target's keys.
-        let Some(key_node) = node.children().nth(1) else { return };
-        let r = key_node.text_range();
-        let (start, end) = (u32::from(r.start()), u32::from(r.end()));
-        let Some(&(key, _, _)) = self.ir.bracket_index_sites.iter().rev().find(|&&(_, s, e)| (s, e) == (start, end)) else {
-            return;
-        };
+        let Some(key) = self.target_key(node) else { return };
         let Some(table) = node.children().next().and_then(|base| self.field_chain_expr(base, scope_idx)) else {
             return;
         };
         self.ir.deferred_element_writes.push((table, key, value));
     }
 
-    /// The read of a plain `a.b.c` chain, built without recording a field access
-    /// site.
+    /// The key of the bracket access `node` in a write's target, which was lowered with
+    /// the rest of the target's keys.
+    fn target_key(&self, node: SyntaxNode<'a>) -> Option<ExprId> {
+        let r = node.children().nth(1)?.text_range();
+        let range = (u32::from(r.start()), u32::from(r.end()));
+        self.ir.bracket_index_sites.iter().rev().find(|&&(_, s, e)| (s, e) == range).map(|&(key, _, _)| key)
+    }
+
+    /// The read of a write target's `a.b.c` or `a.b[k]` chain, built without recording a
+    /// field access site.
     fn field_chain_expr(&mut self, node: SyntaxNode<'a>, scope_idx: ScopeIndex) -> Option<ExprId> {
+        if node.kind() == SyntaxKind::BracketAccess {
+            let key = self.target_key(node)?;
+            let table = ensure_sufficient_stack(|| self.field_chain_expr(node.children().next()?, scope_idx))?;
+            let literal_key = crate::ast::extract_bracket_literal_key(node);
+            return Some(self.ir.push_expr(Expr::BracketIndex { table, key, literal_key }));
+        }
         let name = node.children_with_tokens()
             .filter_map(|c| c.into_token())
             .filter(|t| t.kind() == SyntaxKind::Name)
@@ -2186,7 +2206,9 @@ impl<'a> Analysis<'a> {
         let field_name = &names[names.len() - 1];
         let new_scope_idx = self.insert_function_definition(func, scope_idx, false);
         let func_idx = FunctionIndex(self.ir.functions.len() - 1);
-        self.apply_annotations(func_idx, scope_idx, assign.syntax());
+        let method = (!ident.is_indexed_expression()).then(|| self.method_class(names, scope_idx)).flatten()
+            .map(|class| (class, field_name.as_str()));
+        self.apply_annotations_with_owner(func_idx, scope_idx, assign.syntax(), None, method);
         let func_def_expr = self.ir.push_expr(Expr::FunctionDef(func_idx));
         *narrow_rhs_expr_id = Some(func_def_expr);
         self.record_sub_field_write(ident, names, func_def_expr, scope_idx);
@@ -2968,10 +2990,36 @@ impl<'a> Analysis<'a> {
                             }
                         }
                     }
+                // An element of an element (`name[a][b] = value`).
+                if !base_is_root_name {
+                    self.record_field_element_write(ident, scope_idx, expr_id);
+                }
             }
         }
     }
 
+
+    /// Give the call `value` is (the last operand of an `or`/`and` chain, `X = X or
+    /// F()`), assigned to the global `name`, the table of what files write on that
+    /// global (`Ir::created_global_instances`).
+    fn record_assigned_global_instance(&mut self, name: &str, value: ExprId) {
+        let ext = &self.ir.ext;
+        let Some(&instance) = ext.scope0_symbols.get(&SymbolIdentifier::Name(name.to_string()))
+            .and_then(|sym| ext.call_global_instances.get(sym))
+        else { return };
+        let mut value = value;
+        loop {
+            match self.ir.expr(value) {
+                Expr::Grouped(inner) => value = *inner,
+                Expr::BinaryOp { op: Operator::Or | Operator::And, rhs, .. } => value = *rhs,
+                Expr::FunctionCall { ret_index: 0, .. } => {
+                    self.ir.created_global_instances.insert(value, instance);
+                    return;
+                }
+                _ => return,
+            }
+        }
+    }
 
     /// Handle a simple single-name assignment (`x = expr`): creates/versions the
     /// symbol, applies @class / CreateFromMixins re-anchoring, and tracks
@@ -3125,6 +3173,11 @@ impl<'a> Analysis<'a> {
                         // (`if type(DB) ~= "table" then DB = {} end`).
                         self.ir.exported_tables.entry(local).or_insert(scan_table);
                     }
+                }
+                // A call assigned to a global other files define members on
+                // (`MyFrame = CreateFrame("Frame")`) is that global's object.
+                if !self.ir.local_decl_symbols.contains(&symbol_idx) {
+                    self.record_assigned_global_instance(root_name, expr_id);
                 }
                 if self.ir.symbol_type_annotations.contains_key(&symbol_idx) {
                     // Reassignment path for @type-annotated variables:
@@ -3435,6 +3488,11 @@ impl<'a> Analysis<'a> {
             let names = ident.names();
             if names.len() == 1 && names[0] == "assert"
                 && let Some(args) = call.arguments() {
+                    if let Expr::FunctionCall { args: lowered, .. } = self.expr(call_expr_id)
+                        && let Some(&condition) = lowered.first()
+                    {
+                        self.required_conditions.push((condition, true));
+                    }
                     let exprs = args.expressions();
                     if let Some(first_arg) = exprs.first() {
                         let (call_start, call_end) = node_range(call.syntax());
@@ -3994,9 +4052,11 @@ impl<'a> Analysis<'a> {
             event_params: None,
             narrows_arg: None,
             stores_into: None,
+            element_returns: Vec::new(),
             requires_constraints: Vec::new(),
             returns_self_type_args: None,
             inferred_guard: super::guard_functions::infer_guard(func, inject_self),
+            filled_params: super::element_writes::infer_filled_params(func, inject_self),
         };
         if inject_self {
             function.args.push(self.ir.insert_symbol(SymbolIdentifier::Name("self".to_string()), new_scope_idx, node));
@@ -4020,14 +4080,20 @@ impl<'a> Analysis<'a> {
     }
 
     pub(super) fn apply_annotations(&mut self, func_idx: FunctionIndex, _scope_idx: ScopeIndex, node: SyntaxNode<'_>) {
-        self.apply_annotations_with_owner(func_idx, _scope_idx, node, None);
+        self.apply_annotations_with_owner(func_idx, _scope_idx, node, None, None);
     }
 
-    pub(super) fn apply_annotations_with_owner(&mut self, func_idx: FunctionIndex, _scope_idx: ScopeIndex, node: SyntaxNode<'_>, owner_class_name: Option<&str>) {
+    /// Give the function `func_idx` the annotations written on it. `method` is the
+    /// class it is a method of and its name there, whose parents' method it overrides
+    /// (`inherit_param_annotations`).
+    pub(super) fn apply_annotations_with_owner(&mut self, func_idx: FunctionIndex, _scope_idx: ScopeIndex, node: SyntaxNode<'_>, owner_class_name: Option<&str>, method: Option<(TableIndex, &str)>) {
         if let Some(name) = owner_class_name {
             self.function_owner_class.insert(func_idx, name.to_string());
         }
-        let annotations = extract_annotations(node);
+        let mut annotations = extract_annotations(node);
+        if let Some((class, name)) = method {
+            self.inherit_param_annotations(func_idx, class, name, &mut annotations);
+        }
         if annotations.public {
             self.ir.public_functions.insert(func_idx);
         }
@@ -4082,18 +4148,13 @@ impl<'a> Analysis<'a> {
             if p.name == "..." {
                 // Detect `params<F>` / `returns<F>` projection on the vararg slot.
                 if let Some(proj) = crate::annotations::match_projection(&p.typ, &generic_names) {
-                    // Also set event_params when the generic's constraint is an event type,
-                    // so event narrowing works with `@generic T: EventType` + `params<T>`.
-                    if let Some(ep) = crate::annotations::detect_event_params_from_generic(&proj, generics, &annotations.params, &self.ir.ext.event_types) {
-                        self.ir.functions[func_idx.val()].event_params = Some(ep);
-                    }
                     self.ir.functions[func_idx.val()].vararg_projection = Some(proj);
-                } else if let Some(ep) = crate::annotations::detect_event_params(&p.typ, &annotations.params, &generic_names) {
-                    self.ir.functions[func_idx.val()].event_params = Some(ep);
                 }
                 self.ir.functions[func_idx.val()].vararg_annotation = Some(p.typ.clone());
                 self.ir.functions[func_idx.val()].vararg_description = p.description.clone();
-                self.vararg_user_annotated_fns.insert(func_idx);
+                if !self.ir.param_is_inherited(func_idx, func_args.len()) {
+                    self.vararg_user_annotated_fns.insert(func_idx);
+                }
                 continue;
             }
             // Positional `@param x params<F>` is rejected — `params<F>` only
@@ -4127,6 +4188,17 @@ impl<'a> Analysis<'a> {
                     break;
                 }
             }
+        }
+        // `params<EventType>`, or `params<T>` with `@generic T: EventType`, on the vararg.
+        // Read once every argument has its annotation, whatever order they're written in.
+        let function = &self.ir.functions[func_idx.val()];
+        let event_params = match (&function.vararg_projection, &function.vararg_annotation) {
+            (Some(proj), _) => crate::annotations::detect_event_params_from_generic(proj, generics, &param_annotations, &self.ir.ext.event_types),
+            (None, Some(typ)) => crate::annotations::detect_event_params(typ, &param_annotations, &generic_names),
+            (None, None) => None,
+        };
+        if event_params.is_some() {
+            self.ir.functions[func_idx.val()].event_params = event_params;
         }
         // Synthesize `@param self Class<T, ...>` for colon methods on generic classes
         // when no explicit @param self was written. This lets the receiver-binding

@@ -138,6 +138,13 @@ pub(crate) fn render_array_or_map(
     }
 }
 
+/// The elements of a table that has named fields too, as a member of its shape:
+/// `[string]: number`.
+fn render_elements(key: &ValueType, val: &ValueType, mut fmt: impl FnMut(&ValueType) -> String) -> String {
+    let key = fmt(key);
+    format!("[{key}]: {}", fmt(val))
+}
+
 /// Whether an array's element type is parenthesized before `[]`: a union or
 /// intersection, and a signature, so `(fun(): string)[]` doesn't read as a
 /// function returning `string[]`.
@@ -375,130 +382,8 @@ fn resolve_expr_type_uncleared(
             if let Some(bound) = ir.bound_field_reads.get(&expr_id) {
                 return Some(bound.clone());
             }
-            let table = *table;
-            let field = field.clone();
-            let table_type = resolve_expr_type_impl(ir, resolved_expr_cache, table, visited, depth + 1)?;
-            // Fields of `any` and bare tables are `any`, as in the fixpoint's `resolve_field_access`
-            // (which never caches `any`).
-            if matches!(table_type, ValueType::Any | ValueType::Table(None)) {
-                return Some(ValueType::Any);
-            }
-            let table_type = table_type.into_strip_opaque();
-            // Inline `TableShape` members (cross-file carriers) declare fields by
-            // value, as in the fixpoint's `resolve_field_access`.
-            let mut field_types: Vec<ValueType> = Vec::new();
-            table_type.collect_shape_field_types(&field, &mut field_types);
-            // The object's own field, as in `resolve_field_of`.
-            let own_member = ir.own_instance_member(&table_type, &field);
-            let table_indices: Vec<TableIndex> = match &table_type {
-                _ if own_member.is_some() => own_member.into_iter().collect(),
-                ValueType::Table(Some(idx)) => vec![*idx],
-                ValueType::Intersection(types) => types.iter().filter_map(|t| match t {
-                    ValueType::Table(Some(idx)) => Some(*idx),
-                    _ => None,
-                }).collect(),
-                ValueType::Union(types) => types.iter().flat_map(|t| match t {
-                    ValueType::Table(Some(idx)) => vec![*idx],
-                    ValueType::Intersection(itypes) => itypes.iter().filter_map(|it| match it {
-                        ValueType::Table(Some(idx)) => Some(*idx),
-                        _ => None,
-                    }).collect(),
-                    _ => vec![],
-                }).collect(),
-                _ if !field_types.is_empty() => Vec::new(),
-                _ => return None,
-            };
-            let table_indices = ir.without_shadowed_instances(table_indices, &field, false);
-            // Try each table in the union for the field, including parent classes
-            for &idx in &table_indices {
-                if let Some(fi) = ir.get_field(idx, &field) {
-                    let primary = fi.expr;
-                    let extras: Vec<ExprId> = fi.extra_exprs.clone();
-                    let annotation = fi.annotation.clone();
-                    let pre_len = field_types.len();
-                    if matches!(annotation, Some(ValueType::Any)) {
-                        // An `Any` field annotation is a placeholder (scan-injected
-                        // existence-only self-field, or an `Any` inherited from a
-                        // parent class) — resolve the field's own assignment exprs
-                        // instead, so completion/hover match the diagnostics engine.
-                        // Shares refine_any_field_exprs (live visited/depth here) with
-                        // refine_any_field_type; see there for the exact keep-`Any` rule.
-                        refine_any_field_exprs(ir, resolved_expr_cache, fi, &mut field_types, visited, depth);
-                    } else if let Some(ann) = annotation {
-                        let chosen = enrich_class_field_from_local(
-                            ir, resolved_expr_cache, fi, &ann, visited, depth,
-                        ).unwrap_or(ann);
-                        if !field_types.contains(&chosen) {
-                            field_types.push(chosen);
-                        }
-                    } else {
-                        // Skip a primary only initializing the field (`nil`, `{}`) when
-                        // there are reassignments (`Analysis::initializer_primary`).
-                        let nil_primary = !extras.is_empty() && {
-                            let primary_ty = resolve_expr_type_impl(ir, resolved_expr_cache, primary, visited, depth + 1);
-                            matches!(primary_ty, Some(ValueType::Nil))
-                                || (ir.empty_table_initializer(primary, primary_ty.as_ref())
-                                    && extras.iter().any(|&e| resolve_expr_type_impl(ir, resolved_expr_cache, e, &mut visited.clone(), depth + 1).is_some_and(|ty| ir.is_typed_table_type(&ty))))
-                        };
-                        // Its own `visited`: what choosing the writes resolves, the loop
-                        // below resolves again.
-                        let (all_exprs, skip_primary) = ir.slot_union_exprs(primary, &extras, nil_primary, |e| resolve_expr_type_impl(ir, resolved_expr_cache, e, &mut visited.clone(), depth + 1));
-                        let mut has_unresolvable = false;
-                        for eid in all_exprs {
-                            if let Some(vt) = resolve_expr_type_impl(ir, resolved_expr_cache, eid, visited, depth + 1) {
-                                if !field_types.contains(&vt) {
-                                    field_types.push(vt);
-                                }
-                            } else {
-                                has_unresolvable = true;
-                            }
-                        }
-                        if has_unresolvable {
-                            let mut own = field_types.split_off(pre_len);
-                            super::super::widen_untyped_write(&mut own, skip_primary);
-                            field_types.extend(own);
-                        }
-                    }
-                    // If own field resolved only to Table(None) placeholders and the
-                    // table is a class, fall through to parent class check for a better type.
-                    // (Mirrors the same guard in resolve.rs FieldAccess and
-                    // queries.rs resolve_field_or_g_env.)
-                    if !field_types.is_empty()
-                        && (!field_types.iter().all(|vt| matches!(vt, ValueType::Table(None)))
-                            || ir.table(idx).class_name.is_none())
-                    {
-                        continue;
-                    }
-                }
-                // Check parent classes
-                for &parent_idx in &ir.table(idx).parent_classes {
-                    if let Some(fi) = ir.get_field(parent_idx, &field) {
-                        if let Some(ref ann) = fi.annotation {
-                            if !matches!(ann, ValueType::Any | ValueType::Table(None))
-                                && !field_types.contains(ann) {
-                                field_types.push(ann.clone());
-                            }
-                        } else {
-                            let expr = fi.expr;
-                            if let Some(vt) = resolve_expr_type_impl(ir, resolved_expr_cache, expr, visited, depth + 1)
-                                && !matches!(vt, ValueType::Any | ValueType::Table(None))
-                                && !field_types.contains(&vt) {
-                                    field_types.push(vt);
-                                }
-                        }
-                        break;
-                    }
-                }
-            }
-            if field_types.is_empty() {
-                return ir.explicit_map_value_type(&table_indices);
-            }
-            // An intersection narrows across members, as in `resolve_field_access`.
-            if matches!(table_type, ValueType::Intersection(_)) {
-                ir.narrow_intersection_field_types(&mut field_types);
-                ir.narrow_intersection_field_classes(&mut field_types);
-            }
-            Some(ValueType::make_union(field_types))
+            let table_type = resolve_expr_type_impl(ir, resolved_expr_cache, *table, visited, depth + 1)?;
+            resolve_field_type_of(ir, resolved_expr_cache, table_type, field, visited, depth)
         }
         Expr::FunctionCall { func, ret_index, .. } => {
             let func = *func;
@@ -530,14 +415,21 @@ fn resolve_expr_type_uncleared(
                     }
             query_return_type_at_slot(ir, &func_info.rets, ret_index)
         }
-        Expr::BracketIndex { table, .. } => {
-            let table = *table;
+        Expr::BracketIndex { table, key, .. } => {
+            let (table, key) = (*table, *key);
             let table_type = resolve_expr_type_impl(ir, resolved_expr_cache, table, visited, depth + 1)?;
             let table_type = table_type.into_strip_opaque();
+            let mut element = |idx: TableIndex| {
+                let kinds = match ir.table(idx).elements_by_key {
+                    Some(_) => ir.read_key_kinds(key, resolve_expr_type_impl(ir, resolved_expr_cache, key, visited, depth + 1).as_ref()),
+                    None => KeyKinds::ANY,
+                };
+                ir.element_under(idx, kinds)
+            };
             match &table_type {
                 // As `Analysis::resolve_bracket_index`: an element of `any` is `any`.
                 ValueType::Any => Some(ValueType::Any),
-                ValueType::Table(Some(idx)) => ir.table(*idx).value_type.clone(),
+                ValueType::Table(Some(idx)) => element(*idx),
                 ValueType::Union(types) => {
                     if types.iter().any(|t| matches!(t, ValueType::Any | ValueType::Table(None))) {
                         return Some(ValueType::Any);
@@ -545,8 +437,8 @@ fn resolve_expr_type_uncleared(
                     let mut vts: Vec<ValueType> = Vec::new();
                     for t in types {
                         if let ValueType::Table(Some(idx)) = t
-                            && let Some(vt) = &ir.table(*idx).value_type
-                                && !vts.contains(vt) { vts.push(vt.clone()); }
+                            && let Some(vt) = element(*idx)
+                                && !vts.contains(&vt) { vts.push(vt); }
                     }
                     if vts.is_empty() { None } else { Some(ValueType::make_union(vts)) }
                 }
@@ -624,6 +516,139 @@ fn resolve_expr_type_uncleared(
     }
 }
 
+/// The type a read of `field` of a value of type `table_type` has
+/// (`Analysis::resolve_field_of`).
+fn resolve_field_type_of(
+    ir: &Ir,
+    resolved_expr_cache: &[Option<ValueType>],
+    table_type: ValueType,
+    field: &str,
+    visited: &mut HashSet<ExprId>,
+    depth: usize,
+) -> Option<ValueType> {
+    // Fields of `any` and bare tables are `any`, as in the fixpoint's `resolve_field_access`
+    // (which never caches `any`).
+    if matches!(table_type, ValueType::Any | ValueType::Table(None)) {
+        return Some(ValueType::Any);
+    }
+    let table_type = table_type.into_strip_opaque();
+    // Inline `TableShape` members (cross-file carriers) declare fields by
+    // value, as in the fixpoint's `resolve_field_access`.
+    let mut field_types: Vec<ValueType> = Vec::new();
+    table_type.collect_shape_field_types(field, &mut field_types);
+    // The object's own field, as in `resolve_field_of`.
+    let own_member = ir.own_instance_member(&table_type, field);
+    let table_indices: Vec<TableIndex> = match &table_type {
+        _ if own_member.is_some() => own_member.into_iter().collect(),
+        ValueType::Table(Some(idx)) => vec![*idx],
+        ValueType::Intersection(types) => types.iter().filter_map(|t| match t {
+            ValueType::Table(Some(idx)) => Some(*idx),
+            _ => None,
+        }).collect(),
+        ValueType::Union(types) => types.iter().flat_map(|t| match t {
+            ValueType::Table(Some(idx)) => vec![*idx],
+            ValueType::Intersection(itypes) => itypes.iter().filter_map(|it| match it {
+                ValueType::Table(Some(idx)) => Some(*idx),
+                _ => None,
+            }).collect(),
+            _ => vec![],
+        }).collect(),
+        _ if !field_types.is_empty() => Vec::new(),
+        _ => return None,
+    };
+    let table_indices = ir.without_shadowed_instances(table_indices, field, false);
+    // Try each table in the union for the field, including parent classes
+    for &idx in &table_indices {
+        if let Some(fi) = ir.get_field(idx, field) {
+            let primary = fi.expr;
+            let extras: Vec<ExprId> = fi.extra_exprs.clone();
+            let annotation = fi.annotation.clone();
+            let pre_len = field_types.len();
+            if matches!(annotation, Some(ValueType::Any)) {
+                // An `Any` field annotation is a placeholder (scan-injected
+                // existence-only self-field, or an `Any` inherited from a
+                // parent class) — resolve the field's own assignment exprs
+                // instead, so completion/hover match the diagnostics engine.
+                // Shares refine_any_field_exprs (live visited/depth here) with
+                // refine_any_field_type; see there for the exact keep-`Any` rule.
+                refine_any_field_exprs(ir, resolved_expr_cache, fi, &mut field_types, visited, depth);
+            } else if let Some(ann) = annotation {
+                let chosen = enrich_class_field_from_local(
+                    ir, resolved_expr_cache, fi, &ann, visited, depth,
+                ).unwrap_or(ann);
+                if !field_types.contains(&chosen) {
+                    field_types.push(chosen);
+                }
+            } else {
+                // Skip a primary only initializing the field (`nil`, `{}`) when
+                // there are reassignments (`Analysis::initializer_primary`).
+                let nil_primary = !extras.is_empty() && {
+                    let primary_ty = resolve_expr_type_impl(ir, resolved_expr_cache, primary, visited, depth + 1);
+                    matches!(primary_ty, Some(ValueType::Nil))
+                        || (ir.empty_table_initializer(primary, primary_ty.as_ref())
+                            && extras.iter().any(|&e| resolve_expr_type_impl(ir, resolved_expr_cache, e, &mut visited.clone(), depth + 1).is_some_and(|ty| ir.is_typed_table_type(&ty))))
+                };
+                // Its own `visited`: what choosing the writes resolves, the loop
+                // below resolves again.
+                let (all_exprs, skip_primary) = ir.slot_union_exprs(primary, &extras, nil_primary, |e| resolve_expr_type_impl(ir, resolved_expr_cache, e, &mut visited.clone(), depth + 1));
+                let mut has_unresolvable = false;
+                for eid in all_exprs {
+                    if let Some(vt) = resolve_expr_type_impl(ir, resolved_expr_cache, eid, visited, depth + 1) {
+                        if !field_types.contains(&vt) {
+                            field_types.push(vt);
+                        }
+                    } else {
+                        has_unresolvable = true;
+                    }
+                }
+                if has_unresolvable {
+                    let mut own = field_types.split_off(pre_len);
+                    super::super::widen_untyped_write(&mut own, skip_primary);
+                    field_types.extend(own);
+                }
+            }
+            // If own field resolved only to Table(None) placeholders and the
+            // table is a class, fall through to parent class check for a better type.
+            // (Mirrors the same guard in resolve.rs FieldAccess and
+            // queries.rs resolve_field_or_g_env.)
+            if !field_types.is_empty()
+                && (!field_types.iter().all(|vt| matches!(vt, ValueType::Table(None)))
+                    || ir.table(idx).class_name.is_none())
+            {
+                continue;
+            }
+        }
+        // Check parent classes
+        for &parent_idx in &ir.table(idx).parent_classes {
+            if let Some(fi) = ir.get_field(parent_idx, field) {
+                if let Some(ref ann) = fi.annotation {
+                    if !matches!(ann, ValueType::Any | ValueType::Table(None))
+                        && !field_types.contains(ann) {
+                        field_types.push(ann.clone());
+                    }
+                } else {
+                    let expr = fi.expr;
+                    if let Some(vt) = resolve_expr_type_impl(ir, resolved_expr_cache, expr, visited, depth + 1)
+                        && !matches!(vt, ValueType::Any | ValueType::Table(None))
+                        && !field_types.contains(&vt) {
+                            field_types.push(vt);
+                        }
+                }
+                break;
+            }
+        }
+    }
+    if field_types.is_empty() {
+        return ir.explicit_map_value_type(&table_indices);
+    }
+    // An intersection narrows across members, as in `resolve_field_access`.
+    if matches!(table_type, ValueType::Intersection(_)) {
+        ir.narrow_intersection_field_types(&mut field_types);
+        ir.narrow_intersection_field_classes(&mut field_types);
+    }
+    Some(ValueType::make_union(field_types))
+}
+
 /// Format a single return annotation, prefixing `...` if it's the last entry and vararg.
 pub fn format_vararg_return(formatted: String, index: usize, func: &Function) -> String {
     if index == func.return_annotations.len() - 1 && func.has_vararg_return {
@@ -667,6 +692,29 @@ pub fn join_returns(rets: &[String]) -> String {
         })
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// Join the members of a union, parenthesizing a function that returns something with
+/// another member after it: `fun(): number | string` returns either.
+fn join_union(members: &[String]) -> String {
+    let last = members.len().saturating_sub(1);
+    members.iter()
+        .enumerate()
+        .map(|(i, m)| if i < last && top_level_separators(m).1 { format!("({m})") } else { m.clone() })
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+/// Join the members of an intersection, showing members that read the same once: two
+/// unnamed tables are `table`, not `table & table`.
+fn join_intersection(members: impl IntoIterator<Item = String>) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for member in members {
+        if !parts.contains(&member) {
+            parts.push(member);
+        }
+    }
+    parts.join(" & ")
 }
 
 /// Whether `s` contains, outside any bracket pair (`()`, `<>`, `[]`, `{}`) or
@@ -893,7 +941,7 @@ impl AnalysisResult {
         sym.versions.last().and_then(|v| v.resolved_type.clone())
     }
 
-    pub(super) fn doc_for_type(&self, st: &ValueType) -> Option<String> {
+    pub(super) fn doc_for_type(&self, st: &ValueType) -> Option<HoverDoc> {
         match st {
             ValueType::Function(Some(func_idx)) => {
                 self.format_function_doc(*func_idx)
@@ -906,9 +954,10 @@ impl AnalysisResult {
     /// A class table's hover doc: the doc comment above its `@class` line, then
     /// its `@see` targets. A class this file declares without a doc comment takes
     /// the one its declarations in other files give it.
-    pub(super) fn format_class_doc(&self, table_idx: TableIndex) -> Option<String> {
+    pub(super) fn format_class_doc(&self, table_idx: TableIndex) -> Option<HoverDoc> {
         let table = self.table(table_idx);
-        let doc = table.doc.as_ref().or_else(|| {
+        let own_doc = table.doc.as_ref().map(|doc| (doc, self.class_see_site(table_idx)));
+        let doc = own_doc.or_else(|| {
             let name = table.class_name.as_ref().filter(|_| !table_idx.is_external())?;
             // Only another file's: the workspace's copy of this file's declarations
             // alone keeps a doc from before an edit that removed it.
@@ -917,25 +966,15 @@ impl AnalysisResult {
                 None => true,
             };
             let &ext_idx = self.ir.ext.classes.get(name).filter(|_| declared_elsewhere)?;
-            self.table(ext_idx).doc.as_ref()
+            self.table(ext_idx).doc.as_ref().map(|doc| (doc, self.class_see_site(ext_idx)))
         });
-        let parts: Vec<String> = doc.cloned().into_iter()
-            .chain(self.format_see_doc(&table.see))
-            .collect();
-        (!parts.is_empty()).then(|| parts.join("\n\n"))
-    }
-
-    /// Render `@see` targets as hover doc lines (one per entry).
-    pub fn format_see_doc(&self, see: &[String]) -> Option<String> {
-        if see.is_empty() {
-            None
-        } else {
-            Some(see.iter().map(|t| format!("@*see* {}", t)).collect::<Vec<_>>().join("\n\n"))
-        }
+        let sections = doc.map(|(doc, site)| self.link_doc(doc, || site)).into_iter()
+            .chain(self.format_see_doc(&table.see, || self.class_see_site(table_idx)));
+        HoverDoc::join(sections, "\n\n")
     }
 
     /// Build a rich doc string for a function, including its doc comment and @param descriptions.
-    pub(super) fn format_function_doc(&self, func_idx: FunctionIndex) -> Option<String> {
+    pub(super) fn format_function_doc(&self, func_idx: FunctionIndex) -> Option<HoverDoc> {
         let func = self.func(func_idx);
         let has_descriptions = func.param_descriptions.iter().any(|d| d.is_some());
         let has_return_descriptions = func.return_descriptions.iter().any(|d| d.is_some());
@@ -952,16 +991,17 @@ impl AnalysisResult {
         {
             return None;
         }
-        let mut parts = Vec::new();
+        let site = || self.function_see_site(func_idx);
+        let mut parts: Vec<HoverDoc> = Vec::new();
         // Prominent deprecation notice first, with the optional guidance message.
         if show_deprecated {
             parts.push(match &func.deprecated_message {
-                Some(msg) => format!("**Deprecated.** {}", msg),
-                None => "**Deprecated.**".to_string(),
+                Some(msg) => self.link_doc(&format!("**Deprecated.** {}", msg), site),
+                None => "**Deprecated.**".to_string().into(),
             });
         }
         if let Some(ref doc) = func.doc {
-            parts.push(doc.clone());
+            parts.push(self.link_doc(doc, site));
         }
         if has_descriptions {
             let mut param_lines = Vec::new();
@@ -975,41 +1015,32 @@ impl AnalysisResult {
                     let ann_has_nil = func.param_annotations.get(i)
                         .is_some_and(crate::annotations::annotation_type_is_nullable);
                     let suffix = if optional && !ann_has_nil { "?" } else { "" };
-                    param_lines.push(format!("@*param* `{}{}` — {}", name, suffix, desc));
+                    param_lines.push(self.link_doc(&format!("@*param* `{}{}` — {}", name, suffix, desc), site));
                 }
             }
-            if !param_lines.is_empty() {
-                parts.push(param_lines.join("\n\n"));
-            }
+            parts.extend(HoverDoc::join(param_lines, "\n\n"));
         }
         if has_return_descriptions {
             // Each described return by its name, else its position.
-            let return_lines: Vec<String> = func.return_descriptions.iter().enumerate()
+            let return_lines: Vec<HoverDoc> = func.return_descriptions.iter().enumerate()
                 .filter_map(|(i, desc)| {
                     let desc = desc.as_ref()?;
-                    Some(match func.return_labels.get(i).cloned().flatten() {
+                    let line = match func.return_labels.get(i).cloned().flatten() {
                         Some(label) => format!("@*return* `{label}` — {desc}"),
                         None => format!("@*return* — {desc}"),
-                    })
+                    };
+                    Some(self.link_doc(&line, site))
                 })
                 .collect();
-            parts.push(return_lines.join("\n\n"));
+            parts.extend(HoverDoc::join(return_lines, "\n\n"));
         }
-        if let Some(see_block) = self.format_see_doc(&func.see) {
-            parts.push(see_block);
-        }
-        if let Some(secrecy) = secrecy {
-            parts.push(secrecy);
-        }
+        parts.extend(self.format_see_doc(&func.see, site));
+        parts.extend(secrecy.map(HoverDoc::from));
         // Low-key flavor info for APIs with known availability data.
         if flavors_mask != 0 {
-            parts.push(format!("Flavors: {}", crate::flavor::format_flavor_list(flavors_mask)));
+            parts.push(format!("Flavors: {}", crate::flavor::format_flavor_list(flavors_mask)).into());
         }
-        if parts.is_empty() {
-            None
-        } else {
-            Some(parts.join("\n\n"))
-        }
+        HoverDoc::join(parts, "\n\n")
     }
 
     /// The hover "Secrecy" section of a function: the `@secret-when` predicates
@@ -1138,6 +1169,11 @@ impl AnalysisResult {
     pub fn resolve_expr_type(&self, expr_id: ExprId) -> Option<ValueType> {
         let mut visited = HashSet::default();
         resolve_expr_type_impl(&self.ir, &self.resolved_expr_cache, expr_id, &mut visited, 0)
+    }
+
+    /// The type a read of `field` of a value of type `table_type` has.
+    pub(in crate::analysis) fn field_type_of(&self, table_type: ValueType, field: &str) -> Option<ValueType> {
+        resolve_field_type_of(&self.ir, &self.resolved_expr_cache, table_type, field, &mut HashSet::default(), 0)
     }
 
     /// A field whose declared type is the bare `Any` placeholder — e.g. a
@@ -1451,21 +1487,36 @@ impl AnalysisResult {
         fields.into_iter().enumerate().map(|(i, (line, desc))| {
             let comma = if i < last { "," } else { "" };
             match desc {
-                Some(desc) => format!("{line}{comma} -- {desc}"),
+                Some(desc) => format!("{line}{comma} -- {}", crate::annotations::plain_doc_text(desc)),
                 None => format!("{line}{comma}"),
             }
         }).collect()
     }
 
-    /// The `@field` description of `table_idx`'s field `name`: the one this
+    /// The `@field` description of `table_idx`'s field `name`; see
+    /// [`Self::described_field`].
+    pub(super) fn field_description(&self, table_idx: TableIndex, name: &str) -> Option<&str> {
+        self.described_field(table_idx, name).and_then(|fi| fi.description.as_deref())
+    }
+
+    /// `table_idx`'s own field `name` as its `@field` describes it: the one this
     /// file's overlay declares, else the table's own. The overlay entry of a field
     /// re-typed here carries no description of its own, so fall back to the
     /// table's.
-    pub(super) fn field_description(&self, table_idx: TableIndex, name: &str) -> Option<&str> {
+    fn described_field(&self, table_idx: TableIndex, name: &str) -> Option<&FieldInfo> {
         self.ir.overlay_fields.get(&table_idx)
             .and_then(|o| o.get(name))
-            .and_then(|fi| fi.description.as_deref())
-            .or_else(|| self.table(table_idx).fields.get(name).and_then(|fi| fi.description.as_deref()))
+            .filter(|fi| fi.description.is_some())
+            .or_else(|| self.table(table_idx).fields.get(name).filter(|fi| fi.description.is_some()))
+    }
+
+    /// The hover doc `@field` gives the field `name` of `table_idx`, inherited
+    /// ones included.
+    pub(super) fn field_doc(&self, table_idx: TableIndex, name: &str) -> Option<HoverDoc> {
+        let fi = self.get_field(table_idx, name)
+            .filter(|fi| fi.description.is_some())
+            .or_else(|| self.described_field(table_idx, name))?;
+        Some(self.link_doc(fi.description.as_ref()?, || self.field_see_site(table_idx, name, fi)))
     }
 
     /// Format a type for hover display, filtering out the private/protected fields
@@ -1520,7 +1571,7 @@ impl AnalysisResult {
                     })
                     .map(|t| self.format_value_type_depth(t, 1))
                     .collect();
-                let header = header_parts.join(" & ");
+                let header = join_intersection(header_parts);
 
                 // If all members were filtered from the header, fall back to compact format.
                 if header.is_empty() {
@@ -1612,7 +1663,7 @@ impl AnalysisResult {
                 let other = collapsed.iter().find(|s| s.as_str() != "nil").unwrap();
                 return format!("{}?", other);
             }
-            return collapsed.join(" | ");
+            return join_union(&collapsed);
         }
         self.format_type_depth(vt, 1)
     }
@@ -1799,18 +1850,13 @@ impl AnalysisResult {
     }
 
     /// Append `__call` signature to `type_str` and merge `__call` doc with existing doc.
-    pub(super) fn append_call_hover(&self, table_idx: TableIndex, type_str: &mut String, base_doc: Option<String>) -> Option<String> {
+    pub(super) fn append_call_hover(&self, table_idx: TableIndex, type_str: &mut String, base_doc: Option<HoverDoc>) -> Option<HoverDoc> {
         if let Some(call_sig) = self.format_call_signature(table_idx) {
             *type_str = format!("{}\n\n{}", type_str, call_sig);
         }
         let table = self.table(table_idx);
         if let Some(func_idx) = table.call_func.filter(|_| table.call_func_is_metamethod) {
-            let call_doc = self.format_function_doc(func_idx);
-            match (base_doc, call_doc) {
-                (Some(td), Some(cd)) => Some(format!("{}\n\n{}", td, cd)),
-                (Some(d), None) | (None, Some(d)) => Some(d),
-                (None, None) => None,
-            }
+            HoverDoc::join(base_doc.into_iter().chain(self.format_function_doc(func_idx)), "\n\n")
         } else {
             base_doc
         }
@@ -1884,7 +1930,10 @@ impl AnalysisResult {
                     return class_name.clone();
                 }
                 // Array/map types: table has value_type and no class_name
+                let elements = self.ir.holds_fields_and_elements(*table_idx)
+                    .then_some(table.key_type.as_ref().zip(table.value_type.as_ref())).flatten();
                 if table.class_name.is_none()
+                    && elements.is_none()
                     && let Some(ref val_vt) = table.value_type {
                         // Tighter limit than the outer depth > 8 guard: recursive
                         // functions (e.g. deep-copy) commonly produce tables whose
@@ -1932,6 +1981,7 @@ impl AnalysisResult {
                         format!("{}: {}", name, type_str)
                     }).collect();
                     fields.sort();
+                    fields.extend(elements.map(|(k, v)| render_elements(k, v, |t| self.format_value_type_depth(t, depth + 1))));
                     format!("{{{}}}", fields.join(", "))
                 } else {
                     let indent = "  ".repeat(depth + 1);
@@ -1953,6 +2003,7 @@ impl AnalysisResult {
                         }
                     }
                     fields.sort();
+                    fields.extend(elements.map(|(k, v)| format!("{indent}{}", render_elements(k, v, |t| self.format_value_type_depth(t, depth + 1)))));
                     format!("{{\n{}\n}}", fields.join(",\n"))
                 }
             }
@@ -1996,26 +2047,27 @@ impl AnalysisResult {
                     if remaining > 0 {
                         parts.push(format!("({} more)", remaining));
                     }
-                    parts.join(" | ")
+                    join_union(&parts)
                 } else {
                     let mut parts: Vec<String> = Vec::new();
                     for t in types {
                         let s = self.format_value_type_depth(t, depth + 1);
                         if !parts.contains(&s) { parts.push(s); }
                     }
-                    parts.join(" | ")
+                    join_union(&parts)
                 }
             }
             ValueType::Intersection(types) => {
                 // The table holding what files define or write through a call's
                 // object (`keep_call_field_methods`), or on a global a call creates
-                // (`deferred::with_instance_table`), shows as the object.
+                // (`deferred::with_instance_table`), shows as the object, unless the
+                // global's own definitions name it.
                 let call_object = |t: &&ValueType| matches!(t, ValueType::Table(Some(idx))
-                    if self.ir.is_call_object_members(*idx) || self.ir.ext.is_call_global_instance(*idx));
+                    if self.ir.is_call_object_members(*idx)
+                        || (self.ir.ext.is_call_global_instance(*idx) && !self.ir.is_named_call_global_instance(*idx)));
                 let shown: Vec<&ValueType> = types.iter().filter(|t| !call_object(t)).collect();
                 let shown = if shown.is_empty() { types.iter().collect() } else { shown };
-                let parts: Vec<String> = shown.into_iter().map(|t| self.format_value_type_depth(t, depth + 1)).collect();
-                parts.join(" & ")
+                join_intersection(shown.into_iter().map(|t| self.format_value_type_depth(t, depth + 1)))
             }
             ValueType::TableShape(shape) => {
                 // Inline anonymous shape (cross-file overlay carrier). Format
@@ -2055,9 +2107,10 @@ impl AnalysisResult {
                 if depth >= 1 && ((has_methods && field_count > 2) || field_count > 4) {
                     return format!("{{... {} fields}}", field_count);
                 }
-                let fields: Vec<String> = shape.fields.iter()
+                let mut fields: Vec<String> = shape.fields.iter()
                     .map(|(n, t)| format!("{}: {}", n, self.format_value_type_depth(t, depth + 1)))
                     .collect();
+                fields.extend(shape.container_types().map(|(k, v)| render_elements(&k, v, |t| self.format_value_type_depth(t, depth + 1))));
                 format!("{{ {} }}", fields.join(", "))
             }
             ValueType::TypeVariable(name) => name.clone(),
@@ -2086,9 +2139,11 @@ impl AnalysisResult {
             return self.format_value_type_depth(vt, depth);
         }
         match vt {
-            ValueType::TypeVariable(name) => match subs.get(name) {
-                Some(t) => self.format_value_type_depth(t, depth),
-                None => name.clone(),
+            ValueType::TypeVariable(name) => match subs.get(name).cloned().or_else(|| self.indexed_access_type(name, subs)) {
+                Some(t) => self.format_value_type_depth(&t, depth),
+                None => split_indexed_access(name)
+                    .and_then(|(base, key)| Some(format!("{}[{key}]", self.format_value_type_depth(subs.get(base)?, depth + 1))))
+                    .unwrap_or_else(|| name.clone()),
             },
             ValueType::Function(Some(func_idx)) => {
                 self.format_function_value(*func_idx, depth, Some(subs))
@@ -2129,13 +2184,10 @@ impl AnalysisResult {
                 let parts: Vec<String> = types.iter()
                     .map(|t| self.format_type_subst(t, depth + 1, subs))
                     .collect();
-                parts.join(" | ")
+                join_union(&parts)
             }
             ValueType::Intersection(types) => {
-                let parts: Vec<String> = types.iter()
-                    .map(|t| self.format_type_subst(t, depth + 1, subs))
-                    .collect();
-                parts.join(" & ")
+                join_intersection(types.iter().map(|t| self.format_type_subst(t, depth + 1, subs)))
             }
             // OpaqueAlias always displays its alias name; the inner type is
             // not shown, so no substitution is needed. Explicit arm avoids
@@ -2305,14 +2357,15 @@ impl AnalysisResult {
         Some(crate::annotations::format_annotation_type(fun_ann))
     }
 
-    /// The `@param` description of the parameter `symbol_idx` declares.
-    pub(super) fn find_param_description(&self, symbol_idx: SymbolIndex) -> Option<String> {
+    /// The hover doc `@param` gives the parameter `symbol_idx` declares.
+    pub(super) fn param_doc(&self, symbol_idx: SymbolIndex) -> Option<HoverDoc> {
         if symbol_idx.is_external() {
             return None;
         }
-        self.ir.functions.iter().find_map(|func| {
+        self.ir.local_functions().find_map(|(func_idx, func)| {
             let pos = func.args.iter().position(|&s| s == symbol_idx)?;
-            func.param_descriptions.get(pos).cloned().flatten()
+            let description = func.param_descriptions.get(pos)?.as_ref()?;
+            Some(self.link_doc(description, || self.function_see_site(func_idx)))
         })
     }
 
@@ -2566,6 +2619,10 @@ impl AnalysisResult {
                 fields.iter().map(|(n, ft)| (n.clone(), self.substitute_annotation_type_vars(ft, subs))).collect(),
             ),
             AT::IndexedAccess(base, key) => {
+                let access = crate::annotations::format_annotation_type(ann);
+                if let Some(vt) = self.indexed_access_type(&access, subs) {
+                    return AT::Simple(self.format_value_type_depth(&vt, 1));
+                }
                 let substituted_base = subs.get(base)
                     .map(|vt| self.format_value_type_depth(vt, 1))
                     .unwrap_or_else(|| base.clone());
@@ -2970,7 +3027,7 @@ impl AnalysisResult {
                 result.push_str(if synthesized { "\n  cases (inferred):" } else { "\n  cases:" });
                 for (tuple_str, desc) in rows {
                     match desc {
-                        Some(d) => result.push_str(&format!("\n    {:<width$}  -- {}", tuple_str, d, width = widest)),
+                        Some(d) => result.push_str(&format!("\n    {:<width$}  -- {}", tuple_str, crate::annotations::plain_doc_text(&d), width = widest)),
                         None => result.push_str(&format!("\n    {}", tuple_str)),
                     }
                 }
@@ -3188,5 +3245,25 @@ mod container_shape_tests {
             TableShape::new_container(vec![], None, ValueType::Number),
             TableShape::new_container(vec![], Some(ValueType::String(None)), ValueType::Number)
         );
+    }
+}
+
+#[cfg(test)]
+mod join_union_tests {
+    use super::join_union;
+
+    fn join(members: &[&str]) -> String {
+        join_union(&members.iter().map(ToString::to_string).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn a_function_returning_something_is_grouped_before_another_member() {
+        assert_eq!(join(&["fun(): string", "number"]), "(fun(): string) | number");
+        assert_eq!(join(&["fun(a: number): string, number", "fun()"]), "(fun(a: number): string, number) | fun()");
+        // Nothing runs into one that is last or returns nothing.
+        assert_eq!(join(&["number", "fun(): string"]), "number | fun(): string");
+        assert_eq!(join(&["fun(a: number)", "fun(b)", "nil"]), "fun(a: number) | fun(b) | nil");
+        assert_eq!(join(&["{ f: fun(): number }", "string"]), "{ f: fun(): number } | string");
+        assert_eq!(join(&["fun(): string"]), "fun(): string");
     }
 }

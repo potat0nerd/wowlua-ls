@@ -322,6 +322,21 @@ impl AnalysisResult {
     /// Find a field by name across multiple tables and their parent classes.
     /// Returns the owning table index and the field's expr id.
     pub(super) fn find_field_in_tables(&self, table_indices: &[TableIndex], field_name: &str) -> Option<(TableIndex, ExprId)> {
+        let (owner, expr) = self.first_field_in_tables(table_indices, field_name)?;
+        // A function this file defines on the global (on its view of the class the call
+        // returns, `Frame`) is the global's, as every other file reads it, unless the
+        // class declares it.
+        let global = || table_indices.iter().copied().find(|&t| self.ir.is_named_call_global_instance(t)
+            && self.table(t).fields.get(field_name).is_some_and(|fi| matches!(self.ir.expr(fi.expr), Expr::FunctionDef(_))));
+        if !expr.is_external() && !self.ir.declares_beside_instance(table_indices, field_name)
+            && let Some(global) = global()
+        {
+            return Some((global, expr));
+        }
+        Some((owner, expr))
+    }
+
+    fn first_field_in_tables(&self, table_indices: &[TableIndex], field_name: &str) -> Option<(TableIndex, ExprId)> {
         // A member the call's class declares is its own, not what files write on the
         // global. A method this file defines there shows as its definition, and in
         // the file making the creating call, a member it writes shows as its writes
@@ -1068,7 +1083,7 @@ impl AnalysisResult {
         let table_idx = if let Some(child) = child_ident {
             if has_bracket {
                 // Bracket index: the receiver's element type
-                let value_type = self.bracket_receiver_element_type(&child, scope_offset)?;
+                let value_type = self.bracket_receiver_element_type(&child, self.bracket_key_kinds(node, scope_offset), scope_offset)?;
                 let bracket_idx = Self::extract_table_idx(&value_type)?;
                 // Chain any remaining direct Name tokens as field accesses
                 let mut idx = bracket_idx;
@@ -1128,17 +1143,30 @@ impl AnalysisResult {
         }
     }
 
-    /// The element type `t[k]` reads off the bracket receiver `node`: its
-    /// table's `value_type`, or the element type of a list or map carried
-    /// across files inline (`TableShape`).
-    fn bracket_receiver_element_type(&self, node: &SyntaxNode, scope_offset: TextSize) -> Option<ValueType> {
+    /// The kinds of key the bracket access `node` reads its table with.
+    fn bracket_key_kinds(&self, node: &SyntaxNode, scope_offset: TextSize) -> KeyKinds {
+        let Some(key) = node.children().nth(1) else { return KeyKinds::ANY };
+        match key.kind() {
+            SyntaxKind::Literal => match key.first_token().map(|t| t.kind()) {
+                Some(SyntaxKind::Number) => KeyKinds::LIST,
+                Some(SyntaxKind::String) => KeyKinds::STRING,
+                _ => KeyKinds::ANY,
+            },
+            _ => self.resolve_identifier_to_type(&key, scope_offset).map_or(KeyKinds::ANY, |ty| self.ir.key_kinds(&ty)),
+        }
+    }
+
+    /// The element type `t[k]` reads off the bracket receiver `node` with a key of
+    /// `kinds`: its table's, or that of a list or map carried across files inline
+    /// (`TableShape`).
+    fn bracket_receiver_element_type(&self, node: &SyntaxNode, kinds: KeyKinds, scope_offset: TextSize) -> Option<ValueType> {
         if let Some(idx) = self.resolve_identifier_to_table(node, scope_offset) {
-            return self.table(idx).value_type.clone();
+            return self.ir.element_under(idx, kinds);
         }
         let ty = self.resolve_identifier_to_type(node, scope_offset)?;
         let mut shapes = Vec::new();
         ty.collect_shape_containers(&mut shapes);
-        shapes.first().and_then(|s| s.value_type.as_deref().cloned())
+        shapes.first().and_then(|s| s.element_under(kinds))
     }
 
     /// Resolve an identifier node to its full resolved type (intersection-aware).

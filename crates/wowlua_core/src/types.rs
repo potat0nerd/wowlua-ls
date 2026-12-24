@@ -105,13 +105,65 @@ pub fn position_to_offset(text: &str, line: u32, character: u32) -> u32 {
 pub struct SignatureInfo {
     pub label: String,
     pub params: Vec<String>,
-    pub param_docs: Vec<Option<String>>,
-    pub doc: Option<String>,
+    pub param_docs: Vec<Option<HoverDoc>>,
+    pub doc: Option<HoverDoc>,
 }
 
 pub struct HoverResult {
     pub type_str: String,
-    pub doc: Option<String>,
+    pub doc: Option<HoverDoc>,
+}
+
+/// The doc of a hover or a signature: markdown, and the stretches of it that name
+/// a symbol a `@see` or `{@link}` refers to, which a client can be given as links.
+#[derive(Debug, Clone, Default)]
+pub struct HoverDoc {
+    pub text: String,
+    /// In order of position in `text`.
+    pub links: Vec<HoverDocLink>,
+}
+
+/// A name in a [`HoverDoc`] and where what it names is defined.
+#[derive(Debug, Clone)]
+pub struct HoverDocLink {
+    /// The name's byte range in [`HoverDoc::text`].
+    pub range: std::ops::Range<usize>,
+    pub definition: DefinitionResult,
+}
+
+impl HoverDoc {
+    /// `sections` one after the other, with `separator` between them. `None`
+    /// when there are none.
+    pub fn join(sections: impl IntoIterator<Item = HoverDoc>, separator: &str) -> Option<HoverDoc> {
+        sections.into_iter().reduce(|mut doc, section| {
+            doc.text.push_str(separator);
+            doc.append(section);
+            doc
+        })
+    }
+
+    /// Put `other` right after this doc.
+    pub fn append(&mut self, other: HoverDoc) {
+        let at = self.text.len();
+        self.text.push_str(&other.text);
+        self.links.extend(other.links.into_iter().map(|link| HoverDocLink {
+            range: link.range.start + at..link.range.end + at,
+            ..link
+        }));
+    }
+}
+
+impl From<String> for HoverDoc {
+    fn from(text: String) -> Self {
+        HoverDoc { text, links: Vec::new() }
+    }
+}
+
+impl std::ops::Deref for HoverDoc {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.text
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -275,7 +327,9 @@ pub enum ValueType {
     Table(Option<TableIndex>),
     Union(Vec<ValueType>),
     Intersection(Vec<ValueType>),  // T & U — has all properties of every member
-    TypeVariable(String), // Generic type parameter (e.g. "T")
+    /// Generic type parameter (`T`), a variadic one (`...M`), or an indexed access
+    /// of one (`T[K]`, [`ValueType::indexed_access`]), by its spelling.
+    TypeVariable(String),
     Userdata,
     Thread,
     /// Nominally distinct alias: `@alias (opaque) PlayerID number`.
@@ -334,6 +388,71 @@ pub enum ValueType {
     TableShape(Box<TableShape>),
 }
 
+/// The kinds of key a table's elements are written and read under, as a bitmask.
+/// `LIST` is a position in the table's list part: an append, a stored value
+/// (`table.insert`), what `ipairs` or `unpack` reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyKinds(u8);
+
+impl KeyKinds {
+    pub const NONE: KeyKinds = KeyKinds(0);
+    pub const LIST: KeyKinds = KeyKinds(1);
+    pub const NUMBER: KeyKinds = KeyKinds(1 << 1);
+    pub const STRING: KeyKinds = KeyKinds(1 << 2);
+    pub const BOOLEAN: KeyKinds = KeyKinds(1 << 3);
+    /// A table, function, userdata or thread.
+    pub const OBJECT: KeyKinds = KeyKinds(1 << 4);
+    pub const ANY: KeyKinds = KeyKinds((1 << 5) - 1);
+
+    pub fn and(self, other: KeyKinds) -> KeyKinds {
+        KeyKinds(self.0 | other.0)
+    }
+
+    pub fn without(self, other: KeyKinds) -> KeyKinds {
+        KeyKinds(self.0 & !other.0)
+    }
+
+    pub fn meets(self, other: KeyKinds) -> bool {
+        self.0 & other.0 != 0
+    }
+}
+
+/// What a table whose element type is inferred holds under each kind of key, for one
+/// holding different values under different ones: a list that is also a lookup
+/// (`tinsert(names, name)`, `names[name] = true`) lists strings and maps them to
+/// booleans. Its `value_type` is the union of them all.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ElementsByKey(pub Vec<(KeyKinds, ValueType)>);
+
+impl ElementsByKey {
+    /// The elements a key of `kinds` reads: `None` when nothing is written under
+    /// one. A list read of a table nothing appends to takes what number keys hold.
+    pub fn under(&self, kinds: KeyKinds) -> Option<ValueType> {
+        let held = |kinds: KeyKinds| {
+            let held: Vec<ValueType> = self.0.iter()
+                .filter(|(k, _)| k.meets(kinds))
+                .map(|(_, ty)| ty.clone())
+                .collect();
+            (!held.is_empty()).then(|| ValueType::make_union(held))
+        };
+        held(kinds).or_else(|| (kinds == KeyKinds::LIST).then(|| held(KeyKinds::NUMBER)).flatten())
+    }
+}
+
+/// The base and key of the type variable `name` when it is an indexed access
+/// (`T[K]`, [`ValueType::indexed_access`]).
+pub fn split_indexed_access(name: &str) -> Option<(&str, &str)> {
+    name.strip_suffix(']')?.split_once('[')
+}
+
+/// Whether the type variable `name` is the generic `generic` or an indexed access
+/// naming it as its base or in its key.
+pub fn type_variable_mentions(name: &str, generic: &str) -> bool {
+    name == generic || split_indexed_access(name).is_some_and(|(base, key)| {
+        base == generic || key.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|word| word == generic)
+    })
+}
+
 /// Inline anonymous table type carried by [`ValueType::TableShape`]. Minimal by
 /// design: an ordered (sorted-by-name, for deterministic output) list of
 /// `field → type` pairs, where each type is already in ext-index space.
@@ -376,6 +495,13 @@ pub struct TableShape {
     /// run-time keys — read so in other files too. Runtime-only, like `value_type`.
     #[serde(skip)]
     pub closed: bool,
+    /// The container's elements are typed by what its file writes there under various
+    /// keys, not by an author. Runtime-only, like `value_type`.
+    #[serde(skip)]
+    pub filled: bool,
+    /// See [`TableInfo::elements_by_key`]. Runtime-only, like `value_type`.
+    #[serde(skip)]
+    pub elements_by_key: Option<Box<ElementsByKey>>,
 }
 
 // Locations are navigation metadata, not part of the type's structural identity.
@@ -385,6 +511,7 @@ impl PartialEq for TableShape {
         self.fields == other.fields
             && self.value_type == other.value_type
             && self.key_type == other.key_type
+            && self.elements_by_key == other.elements_by_key
     }
 }
 
@@ -402,7 +529,7 @@ impl TableShape {
     ) -> Self {
         fields.sort_by(|a, b| a.0.cmp(&b.0));
         field_defs.sort_by(|a, b| a.0.cmp(&b.0));
-        TableShape { fields, field_defs, value_type: None, key_type: None, closed: false }
+        TableShape { fields, field_defs, value_type: None, key_type: None, closed: false, filled: false, elements_by_key: None }
     }
 
     /// Build a container shape carrying an array/map element type (and optionally
@@ -424,6 +551,13 @@ impl TableShape {
     pub fn container_types(&self) -> Option<(ValueType, &ValueType)> {
         let value = self.value_type.as_deref()?;
         Some((self.key_type.as_deref().cloned().unwrap_or(ValueType::Number), value))
+    }
+
+    /// What a key of `kinds` reads from a container shape.
+    pub fn element_under(&self, kinds: KeyKinds) -> Option<ValueType> {
+        self.elements_by_key.as_ref()
+            .and_then(|elements| elements.under(kinds))
+            .or_else(|| self.value_type.as_deref().cloned())
     }
 
     /// Whether this is a map container (`table<K, V>`) rather than an array.
@@ -1045,10 +1179,17 @@ impl ValueType {
         }
     }
 
+    /// The type of `base[key]` where `base` is a generic, until a call binds the
+    /// generics it names: a type variable of its own, spelled as the annotation, so
+    /// it is neither `base` nor bound as it.
+    pub fn indexed_access(base: &str, key: &str) -> ValueType {
+        ValueType::TypeVariable(format!("{base}[{key}]"))
+    }
+
     /// [`Self::contains_type_variable`] for the type variable `name` alone.
     pub fn mentions_type_variable(&self, name: &str) -> bool {
         match self {
-            ValueType::TypeVariable(n) => n == name,
+            ValueType::TypeVariable(n) => type_variable_mentions(n, name),
             ValueType::Union(types) | ValueType::Intersection(types) => types.iter().any(|t| t.mentions_type_variable(name)),
             ValueType::OpaqueAlias(_, inner) | ValueType::Secret(inner) | ValueType::CaseInsensitive(inner) => inner.mentions_type_variable(name),
             _ => false,
@@ -1572,9 +1713,9 @@ pub struct Function {
     /// `Return` binds F from the last multi-return call in the varargs.
     #[serde(default)]
     pub vararg_projection: Option<ProjectionKind>,
-    /// Event-params projection: vararg params (and named params beyond the event
-    /// param) get types from the event payload when the event param is narrowed to
-    /// a string literal. Stores (event_type_name, event_param_index).
+    /// Event-params projection: `...` gets its types from the event payload when the
+    /// event param is narrowed to a string literal. So do an inline callback's named
+    /// params past those of the signature typing it, ahead of its `...`. Stores (event_type_name, index of the event param in `args`).
     #[serde(default)]
     pub event_params: Option<(String, usize)>,
     /// `@narrows-arg N` — calling this function narrows the Nth argument's type
@@ -1587,6 +1728,11 @@ pub struct Function {
     /// element type from those values.
     #[serde(default)]
     pub stores_into: Option<usize>,
+    /// The return slots nothing annotates that give a table's element (`return
+    /// self.cache[k]`), which may be missing though the type doesn't say so. Only on a
+    /// workspace function another file's analysis read (`Ir::ensure_overlay`).
+    #[serde(skip)]
+    pub element_returns: Vec<usize>,
     /// `@requires T: Constraint` — the method may only be called when the
     /// receiver's class type parameter `T` is bound to a type assignable to
     /// `Constraint`. Stored as (param_name, constraint_type_string); the
@@ -1626,6 +1772,10 @@ pub struct Function {
     /// `return <condition>`. Workspace-only: stub functions have no bodies.
     #[serde(skip)]
     pub inferred_guard: Option<Box<InferredGuard>>,
+    /// The parameters (`self` of a `:` method included) the body writes elements into
+    /// (`function M.Collect(out) out[k] = v end`): a call fills the table it passes there.
+    #[serde(skip)]
+    pub filled_params: Vec<usize>,
 }
 
 /// What a call to a guard function — one whose body is a single
@@ -1811,6 +1961,10 @@ pub struct TableInfo {
     pub array_fields: Vec<ExprId>,
     pub key_type: Option<ValueType>,
     pub value_type: Option<ValueType>,
+    /// What the table holds under each kind of key, when the writes typing its
+    /// elements put different values under different ones.
+    #[serde(skip)]
+    pub elements_by_key: Option<Box<ElementsByKey>>,
     /// A generic class's key and value types in terms of its type params
     /// (`ClassDecl::map_signature`), which an instantiation `Class<A, B>`
     /// substitutes its arguments into.
@@ -2047,11 +2201,28 @@ pub struct InjectFieldCheck {
 
 pub type GenericBinding = (String, ValueType, Option<(u32, u32)>);
 
+/// The arguments a call passes for the generic `K` of a `---@param ... K` whose
+/// constraint is a `keyof`. Each names a field, and a variadic return over `K`
+/// (`...T[K]`) gives one value for each of them, in order.
+#[derive(Debug, Clone)]
+pub struct KeyArguments {
+    /// `K`.
+    pub generic: String,
+    /// The type of each key, with the position of the argument passing it.
+    pub keys: Vec<(usize, ValueType)>,
+    /// The last argument passes on a number of values the call doesn't show (`...`,
+    /// another call), so there may be more keys, of any type.
+    pub open: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct CallResolution {
     pub func_idx: FunctionIndex,
     pub expected_args: Vec<ResolvedCallArg>,
+    /// What the call binds each generic to, and the argument binding it. A generic
+    /// `key_arguments` binds has an entry for each of its keys.
     pub generic_subs: Vec<GenericBinding>,
+    pub key_arguments: Option<KeyArguments>,
     pub projected_f_idx: Option<FunctionIndex>,
     /// For method calls on a parameterized receiver, the substitution of the
     /// receiver class's type params to concrete types (e.g. `{T: boolean}`).
@@ -2072,6 +2243,20 @@ pub struct CallResolution {
 }
 
 impl CallResolution {
+    /// What the call binds each generic to: one several arguments bind, to any of
+    /// theirs.
+    pub fn generic_bindings(&self) -> crate::collections::HashMap<String, ValueType> {
+        let mut bindings = crate::collections::HashMap::default();
+        for (name, bound, _) in &self.generic_subs {
+            let bound = match bindings.remove(name) {
+                Some(other) => ValueType::make_union(vec![other, bound.clone()]),
+                None => bound.clone(),
+            };
+            bindings.insert(name.clone(), bound);
+        }
+        bindings
+    }
+
     /// Resolve the table whose fields define the valid keys for a `keyof X`
     /// generic constraint at this call site:
     /// - `keyof self` returns `receiver_table_idx` (populated for method calls only)
@@ -2234,6 +2419,26 @@ mod tests {
             }
         }
         deduped
+    }
+
+    /// A list that is also a lookup gives each kind of key its own elements.
+    #[test]
+    fn elements_by_key_reads_its_kind_of_key() {
+        let names = ElementsByKey(vec![
+            (KeyKinds::LIST, ValueType::String(None)),
+            (KeyKinds::STRING, ValueType::Boolean(None)),
+        ]);
+        assert_eq!(names.under(KeyKinds::LIST), Some(ValueType::String(None)));
+        assert_eq!(names.under(KeyKinds::STRING), Some(ValueType::Boolean(None)));
+        assert_eq!(names.under(KeyKinds::OBJECT), None);
+        assert_eq!(names.under(KeyKinds::ANY), Some(ValueType::make_union(vec![ValueType::String(None), ValueType::Boolean(None)])));
+
+        // With nothing appended, its list holds what number keys do.
+        let seen = ElementsByKey(vec![
+            (KeyKinds::NUMBER, ValueType::Number),
+            (KeyKinds::STRING, ValueType::Boolean(None)),
+        ]);
+        assert_eq!(seen.under(KeyKinds::LIST), Some(ValueType::Number));
     }
 
     #[test]

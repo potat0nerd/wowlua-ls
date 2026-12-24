@@ -2708,6 +2708,56 @@ mod tests {
         }
     }
 
+    /// A `@see` naming a built-in function links to its line in the materialized stubs.
+    #[test]
+    fn hover_see_links_reach_stub_functions() {
+        let Ok(stubs) = load_precomputed_stubs() else { return };
+        let mut ws = WorkspaceState::for_test(None);
+        ws.pre_globals = Arc::new(stubs.pre_globals);
+        ws.stub_scan = stubs.scan_index;
+
+        let uri = lsp_types::Uri::from_str("file:///tmp/wowlua-hover-links-test/See.lua").unwrap();
+        let text = "--- @see CreateFrame\n--- @see assert\nlocal function make() end\n";
+        let (tree, analysis) = analyze_lua(&uri, text, &ws.pre_globals, &ws.configs);
+        let hover = analysis.hover_at(&tree, text.find("make").unwrap() as u32).expect("hover on the function");
+        let HoverContents::Markup(markup) = lua_hover(&hover, &analysis, &uri, text, &HashMap::default()).contents else {
+            panic!("expected markdown");
+        };
+        for name in ["CreateFrame", "assert"] {
+            let (_, url) = markup.value.split_once(&format!("@*see* [`{name}`](")).unwrap_or_else(|| panic!("{name} is linked: {}", markup.value));
+            let (file, line) = url.split_once(')').unwrap().0.rsplit_once("#L").unwrap();
+            let path = uri_to_abs_path(&lsp_types::Uri::from_str(file).unwrap()).expect("a file URI");
+            let stub_text = std::fs::read_to_string(&path).unwrap();
+            let declaration = stub_text.lines().nth(line.parse::<usize>().unwrap() - 1).unwrap_or_default();
+            assert!(declaration.contains(&format!("function {name}(")), "got {declaration:?}");
+        }
+    }
+
+    /// Another file's `@see` can name a FrameXML function, as this file's own can.
+    #[test]
+    fn hover_see_links_reach_framexml_from_another_file() {
+        let Ok(stubs) = load_precomputed_stubs() else { return };
+        let tmp = std::env::temp_dir().join(format!("wowlua_hover_see_framexml_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("defs.lua"), "---@see GameTooltip_Hide\nfunction SeeFrameXml() end\n").unwrap();
+        let user = tmp.join("user.lua");
+        let text = "SeeFrameXml()\n";
+        std::fs::write(&user, text).unwrap();
+        let mut ws = WorkspaceState::for_test(Some(tmp.clone()));
+        ws.stub_pre_globals = Arc::new(stubs.pre_globals);
+        ws.stub_scan = stubs.scan_index;
+        rescan_workspace_from_disk(&mut HashMap::default(), &mut ws);
+        let uri = abs_path_to_uri(&user).unwrap();
+        let (tree, analysis) = analyze_lua(&uri, text, &ws.pre_globals, &ws.configs);
+        let hover = analysis.hover_at(&tree, 2).expect("hover on the call");
+        let HoverContents::Markup(markup) = lua_hover(&hover, &analysis, &uri, text, &HashMap::default()).contents else {
+            panic!("expected markdown");
+        };
+        assert!(markup.value.contains("@*see* [`GameTooltip_Hide`]("), "{}", markup.value);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     /// Call hierarchy from a prepared item: the incoming/outgoing requests find the
     /// function again from the offset the item stores, which was the definition's
     /// start (where nothing resolves), so both always came back empty. An outgoing
@@ -2992,6 +3042,7 @@ mod tests {
                 returns_enum: false,
                 secret: None,
                 inferred_guard: None,
+                filled_params: Vec::new(),
                 string_value: None,
                 number_value: None,
                 is_override: false,
@@ -3014,6 +3065,7 @@ mod tests {
                 assigned_call_local: None,
                 through_local: None,
                 through_callee: None,
+                through_alias: false,
                 moved_from_local: false,
                 enum_members: false,
                 inferred_type: None,
@@ -3549,6 +3601,7 @@ mod tests {
             returns_enum: false,
             secret: None,
             inferred_guard: None,
+            filled_params: Vec::new(),
             string_value: None,
             number_value: None,
             is_override: false,
@@ -3571,6 +3624,7 @@ mod tests {
             assigned_call_local: None,
             through_local: None,
             through_callee: None,
+            through_alias: false,
             moved_from_local: false,
             enum_members: false,
             inferred_type: None,
@@ -5421,7 +5475,7 @@ end
             let tree = parse_lua(text);
             let result = analyze_lua_parsed(&writer_uri, &ws.pre_globals, &ws.configs, &tree);
             let offset = text.find("@class DocGone").unwrap() + "@class ".len();
-            result.hover_at(&tree, offset as u32).and_then(|h| h.doc)
+            result.hover_at(&tree, offset as u32).and_then(|h| h.doc).map(|doc| doc.text)
         };
         assert_eq!(class_doc(saved).as_deref(), Some("Old doc"), "the saved doc shows");
         assert_eq!(class_doc("---@class DocGone\nlocal DocGone = {}\n"), None, "the removed doc is gone");
@@ -5852,7 +5906,7 @@ end
         let doc = &documents[&reader.to_string()];
         let offset = LEDGER_READER.find(needle).unwrap() + at;
         let hover = doc.analysis.as_ref().unwrap().hover_at(doc.tree.as_ref().unwrap(), offset as u32).unwrap();
-        format!("{}\n{}", hover.type_str, hover.doc.unwrap_or_default())
+        format!("{}\n{}", hover.type_str, hover.doc.unwrap_or_default().text)
     }
 
     /// A scanned workspace of `ledger.lua` ([`LEDGER_SAVED`]) and `reader.lua`
@@ -7228,6 +7282,371 @@ end
         }));
         assert!(none.is_null(), "{none}");
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// The names in a hover's `@see` lines link to what they refer to, as the file
+    /// declaring the hovered function means them: its locals from its own hover
+    /// only, never another file's local of the same name.
+    #[test]
+    fn hover_links_see_names_to_their_definitions() {
+        let tmp = std::env::temp_dir().join(format!("wowlua_hover_see_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let defs = tmp.join("defs.lua");
+        let user = tmp.join("user.lua");
+        std::fs::write(&defs, "\
+local _, ns = ...
+local function helper() end
+
+---@class SeeLinkCodec
+SeeLinkCodec = {}
+function SeeLinkCodec:Encode(str) return str end
+function ns.Open() end
+
+---Reads a value.
+---@see SeeLinkCodec:Encode(str) to write one
+---@see SeeLinkCodec
+---@see ns.Open
+---@see helper
+---@see https://example.com/docs
+---@see NoSuchName
+function SeeLinkRead() helper() end
+").unwrap();
+        std::fs::write(&user, "local _, ns = ...\nlocal function helper() end\nhelper()\nSeeLinkRead()\n").unwrap();
+        let mut ws = build_ws_for_dir(&tmp);
+        let mut documents: HashMap<String, Document> = HashMap::default();
+        let mut hover = |path: &Path, line: u32, character: u32| {
+            let (uri, doc) = open_doc(&ws, path);
+            documents.insert(uri.to_string(), doc);
+            let hover = request_result(&mut documents, &mut ws, "textDocument/hover", serde_json::json!({
+                "textDocument": { "uri": uri }, "position": { "line": line, "character": character },
+            }));
+            hover["contents"]["value"].as_str().unwrap().to_string()
+        };
+        let defs_uri = abs_path_to_uri(&defs).unwrap();
+        let link = |name: &str, line: u32| format!("[`{name}`]({}#L{line})", defs_uri.as_str());
+        let doc = |helper: &str| format!(
+            "\n---\nReads a value.\n\n@*see* {}(str) to write one\n\n@*see* {}\n\n@*see* {}\n\n@*see* {helper}\n\n@*see* https://example.com/docs\n\n@*see* NoSuchName",
+            link("SeeLinkCodec:Encode", 6), link("SeeLinkCodec", 4), link("ns.Open", 7),
+        );
+
+        let value = hover(&defs, 15, 12);
+        assert!(value.contains(&doc(&link("helper", 2))), "{value}");
+        let value = hover(&user, 3, 2);
+        assert!(value.contains(&doc("helper")), "{value}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A `{@link Name}` links in every description a hover or signature help shows,
+    /// as the file it is written in means the name.
+    #[test]
+    fn inline_links_link_in_hover_and_signature_help() {
+        let tmp = std::env::temp_dir().join(format!("wowlua_inline_link_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let defs = tmp.join("defs.lua");
+        let user = tmp.join("user.lua");
+        std::fs::write(&defs, "\
+local _, ns = ...
+local function helper() end
+---@enum LinkKind
+LinkKind = { One = 1 }
+function ns.Open() end
+
+---A {@link LinkKind} box.
+---@class LinkBox
+---@field kind number One of {@link LinkKind}, set by {@link ns.Open}.
+LinkBox = {}
+
+---Fills a {@link LinkBox}, using {@link helper}.
+---@param kind number for example {@link LinkKind.One} or {@link NoSuchKind}
+---@param ... string {@link ns.Open} names
+---@return number # A {@link LinkKind}.
+---@deprecated Use {@link ns.Open}.
+function LinkFill(kind, ...) helper() return kind end
+").unwrap();
+        std::fs::write(&user, "\
+local _, ns = ...
+local function helper() end
+helper()
+LinkFill(1)
+print(LinkBox.kind, LinkBox)
+
+---@class LinkChild : LinkBox
+---@field own number like {@link LinkKind}
+local child = {}
+print(child.kind, child.own)
+").unwrap();
+        let mut ws = build_ws_for_dir(&tmp);
+        let mut documents: HashMap<String, Document> = HashMap::default();
+        for path in [&defs, &user] {
+            let (uri, doc) = open_doc(&ws, path);
+            documents.insert(uri.to_string(), doc);
+        }
+        let mut request = |method: &str, path: &Path, line: u32, character: u32| {
+            request_result(&mut documents, &mut ws, method, serde_json::json!({
+                "textDocument": { "uri": abs_path_to_uri(path).unwrap() },
+                "position": { "line": line, "character": character },
+            }))
+        };
+        let defs_uri = abs_path_to_uri(&defs).unwrap();
+        let link = |name: &str, line: u32| format!("[`{name}`]({}#L{line})", defs_uri.as_str());
+        let kind = link("LinkKind", 3);
+        let open = link("ns.Open", 5);
+        let fills = |helper: &str| format!("Fills a {}, using {helper}.", link("LinkBox", 8));
+        let field = format!("One of {kind}, set by {open}.");
+        let param = format!("for example {} or NoSuchKind", link("LinkKind.One", 4));
+
+        for (path, line, character, expected) in [
+            (&user, 3, 2, fills("helper")),
+            (&user, 3, 2, format!("**Deprecated.** Use {open}.")),
+            (&user, 3, 2, format!("@*param* `kind` — {param}")),
+            (&user, 3, 2, format!("@*return* — A {kind}.")),
+            (&user, 4, 15, field.clone()),
+            (&user, 4, 21, format!("A {kind} box.")),
+            (&user, 9, 13, field),
+            (&user, 9, 25, format!("like {kind}")),
+            (&defs, 16, 11, fills(&link("helper", 2))),
+            (&defs, 16, 19, param.clone()),
+            (&defs, 16, 26, format!("{open} names")),
+        ] {
+            let hover = request("textDocument/hover", path, line, character);
+            let value = hover["contents"]["value"].as_str().unwrap_or_default();
+            assert!(value.contains(&expected), "{expected} in {value}");
+        }
+
+        // The names in prose comments, right in the comment.
+        for (line, character, signature, target) in [
+            (6, 13, "(enum) LinkKind", 2),
+            (11, 18, "(class) LinkBox", 7),
+            (11, 43, "(local) function helper()", 1),
+        ] {
+            let hover = request("textDocument/hover", &defs, line, character);
+            let value = hover["contents"]["value"].as_str().unwrap_or_default();
+            assert!(value.contains(signature), "{signature} in {value}");
+            let definition = request("textDocument/definition", &defs, line, character);
+            assert_eq!(definition["range"]["start"]["line"], target, "{signature}: {definition}");
+        }
+
+        let help = request("textDocument/signatureHelp", &user, 3, 9);
+        let signature = &help["signatures"][0];
+        assert_eq!(signature["documentation"]["value"], fills("helper"));
+        assert_eq!(signature["parameters"][0]["documentation"]["value"], param);
+        assert_eq!(signature["parameters"][1]["documentation"]["value"], format!("{open} names"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A field's description means the names in it as the file with its `@field`
+    /// does, however the hovered table comes by the field: this file reopening the
+    /// class or declaring a child of it copies the field, and an instance reads it
+    /// through its metatable.
+    #[test]
+    fn inline_links_in_a_field_mean_what_its_declaring_file_does() {
+        let Ok(stubs) = load_precomputed_stubs() else { return };
+        let tmp = std::env::temp_dir().join(format!("wowlua_inline_link_field_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let defs = tmp.join("defs.lua");
+        let user = tmp.join("user.lua");
+        std::fs::write(&defs, "\
+local _, ns = ...
+local function helper() end
+function ns.Open() end
+---@class LinkBase
+---@field size number set by {@link helper} in {@link ns.Open}
+LinkBase = {}
+local object = setmetatable({}, { __index = LinkBase })
+print(object.size, helper)
+").unwrap();
+        std::fs::write(&user, "\
+local _, ns = ...
+local function helper() end
+---@class LinkBase
+---@field own number set by {@link helper}
+local Base = LinkBase
+---@class LinkKid : LinkBase
+local kid = {}
+local object = setmetatable({}, { __index = Base })
+print(Base.size, kid.size, helper)
+print(object.size, kid.own, object.own)
+").unwrap();
+        let mut ws = WorkspaceState::for_test(Some(tmp.clone()));
+        ws.stub_pre_globals = Arc::new(stubs.pre_globals);
+        ws.stub_scan = stubs.scan_index;
+        rescan_workspace_from_disk(&mut HashMap::default(), &mut ws);
+        let mut documents: HashMap<String, Document> = HashMap::default();
+        for path in [&defs, &user] {
+            let (uri, doc) = open_doc(&ws, path);
+            documents.insert(uri.to_string(), doc);
+        }
+        let link = |name: &str, path: &Path, line: u32| format!("[`{name}`]({}#L{line})", abs_path_to_uri(path).unwrap().as_str());
+        let open = link("ns.Open", &defs, 3);
+        let size = |helper: &str| format!("set by {helper} in {open}");
+        let own = format!("set by {}", link("helper", &user, 2));
+        for (path, line, character, expected) in [
+            (&defs, 7, 14, size(&link("helper", &defs, 2))),
+            (&user, 8, 12, size("helper")),
+            (&user, 8, 22, size("helper")),
+            (&user, 9, 14, size("helper")),
+            (&user, 9, 24, own.clone()),
+            (&user, 9, 36, own),
+        ] {
+            let hover = request_result(&mut documents, &mut ws, "textDocument/hover", serde_json::json!({
+                "textDocument": { "uri": abs_path_to_uri(path).unwrap() },
+                "position": { "line": line, "character": character },
+            }));
+            let value = hover["contents"]["value"].as_str().unwrap_or_default();
+            assert!(value.contains(&expected), "{}:{line}:{character}: {expected} in {value}", path.display());
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A function's doc names its own parameters before any variable outside it.
+    #[test]
+    fn inline_links_name_the_functions_parameters() {
+        let tmp = std::env::temp_dir().join(format!("wowlua_inline_link_param_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let defs = tmp.join("defs.lua");
+        let user = tmp.join("user.lua");
+        std::fs::write(&defs, "\
+local mode = 1
+linkCount = 2
+---@param a string used with {@link mode} and {@link linkCount}
+---@param mode string
+---@param linkCount number
+function LinkParams(a, mode, linkCount) end
+LinkParams(\"\", \"\", mode)
+").unwrap();
+        std::fs::write(&user, "LinkParams(\"\", \"\", 1)\n").unwrap();
+        let mut ws = build_ws_for_dir(&tmp);
+        let mut documents: HashMap<String, Document> = HashMap::default();
+        for path in [&defs, &user] {
+            let (uri, doc) = open_doc(&ws, path);
+            documents.insert(uri.to_string(), doc);
+        }
+        let defs_uri = abs_path_to_uri(&defs).unwrap();
+        let link = |name: &str, line: u32| format!("[`{name}`]({}#L{line})", defs_uri.as_str());
+        for (path, line, expected) in [
+            (&defs, 6, format!("used with {} and {}", link("mode", 6), link("linkCount", 6))),
+            // Another file's parameters have no location to link, nor does the
+            // global of the same name stand in for one.
+            (&user, 0, "used with mode and linkCount".to_string()),
+        ] {
+            let hover = request_result(&mut documents, &mut ws, "textDocument/hover", serde_json::json!({
+                "textDocument": { "uri": abs_path_to_uri(path).unwrap() }, "position": { "line": line, "character": 2 },
+            }));
+            let value = hover["contents"]["value"].as_str().unwrap_or_default();
+            assert!(value.contains(&expected), "{expected} in {value}");
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A function's own name isn't what its `@see` means, though the hover reads
+    /// the `@see` at its definition: a local wrapping a global links to the global,
+    /// as going to the definition from the comment does.
+    #[test]
+    fn hover_links_a_wrappers_see_to_the_global_it_shadows() {
+        let tmp = std::env::temp_dir().join(format!("wowlua_hover_see_own_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("defs.lua"), "function SeeWrapped() end\nfunction SeeAssigned() end\n").unwrap();
+        let user = tmp.join("user.lua");
+        std::fs::write(&user, "\
+---@see SeeWrapped
+local function SeeWrapped() end
+---@see SeeAssigned
+local SeeAssigned = function() end
+---@see later
+local function early() end
+local function later() end
+").unwrap();
+        let mut ws = build_ws_for_dir(&tmp);
+        let (uri, doc) = open_doc(&ws, &user);
+        let mut documents: HashMap<String, Document> = HashMap::from_iter([(uri.to_string(), doc)]);
+        for (line, character, name, file, target) in [
+            (1, 16, "SeeWrapped", "defs.lua", 1),
+            (3, 7, "SeeAssigned", "defs.lua", 2),
+            (5, 16, "later", "user.lua", 7),
+        ] {
+            let hover = request_result(&mut documents, &mut ws, "textDocument/hover", serde_json::json!({
+                "textDocument": { "uri": uri }, "position": { "line": line, "character": character },
+            }));
+            let value = hover["contents"]["value"].as_str().unwrap();
+            let link = format!("@*see* [`{name}`]({}#L{target})", abs_path_to_uri(&tmp.join(file)).unwrap().as_str());
+            assert!(value.contains(&link), "{link} in {value}");
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// `ns` in another file's `@see ns.Member` is that file's addon's namespace, not
+    /// the hovering file's, in a workspace of several addons.
+    #[test]
+    fn hover_links_see_to_the_declaring_addons_namespace() {
+        let tmp = std::env::temp_dir().join(format!("wowlua_hover_see_addons_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        for addon in ["AddonA", "AddonB"] {
+            let dir = tmp.join(addon);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(".wowluarc.json"), "{ \"addonRoot\": true }").unwrap();
+        }
+        std::fs::write(tmp.join("AddonB/lib.lua"), "\
+local _, ns = ...
+
+function ns.Init() end
+function ns.OnlyB() end
+
+---@see ns.Init
+---@see ns.OnlyB
+---@see ns.OnlyA
+function SeeLibBOpen() end
+").unwrap();
+        let main = tmp.join("AddonA/main.lua");
+        std::fs::write(&main, "local _, ns = ...\nfunction ns.Init() end\nfunction ns.OnlyA() end\nSeeLibBOpen()\n").unwrap();
+        let mut ws = build_ws_for_dir(&tmp);
+        let (uri, doc) = open_doc(&ws, &main);
+        let mut documents: HashMap<String, Document> = HashMap::from_iter([(uri.to_string(), doc)]);
+        let hover = request_result(&mut documents, &mut ws, "textDocument/hover", serde_json::json!({
+            "textDocument": { "uri": uri }, "position": { "line": 3, "character": 2 },
+        }));
+        let value = hover["contents"]["value"].as_str().unwrap();
+        let lib = abs_path_to_uri(&tmp.join("AddonB/lib.lua")).unwrap();
+        let expected = format!(
+            "@*see* [`ns.Init`]({0}#L3)\n\n@*see* [`ns.OnlyB`]({0}#L4)\n\n@*see* ns.OnlyA",
+            lib.as_str(),
+        );
+        assert!(value.contains(&expected), "{expected} in {value}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Hovering a `@see` that names another file's field shows the type a read of
+    /// it gives, though nothing in this file reads it.
+    #[test]
+    fn see_hover_types_unread_crossfile_fields() {
+        let tmp = std::env::temp_dir().join(format!("wowlua_see_unread_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("defs.lua"), "\
+local _, ns = ...
+local function make() return \"x\" end
+ns.Util = {}
+ns.Util.name = make()
+SeePlain = { inner = { depth = 1 } }
+").unwrap();
+        let user = tmp.join("user.lua");
+        let text = "local _, ns = ...\n---@see ns.Util.name\n---@see SeePlain.inner.depth\nlocal function f() end\n";
+        std::fs::write(&user, text).unwrap();
+        let mut ws = build_ws_for_dir(&tmp);
+        let (uri, doc) = open_doc(&ws, &user);
+        let mut documents: HashMap<String, Document> = HashMap::from_iter([(uri.to_string(), doc)]);
+        for (line, character, expected) in [(1, 17, "(field) name: string"), (2, 24, "(field) depth: number")] {
+            let hover = request_result(&mut documents, &mut ws, "textDocument/hover", serde_json::json!({
+                "textDocument": { "uri": uri }, "position": { "line": line, "character": character },
+            }));
+            let value = hover["contents"]["value"].as_str().unwrap_or_default();
+            assert!(value.contains(&format!("\n{expected}\n")), "{expected} in {value}");
+        }
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

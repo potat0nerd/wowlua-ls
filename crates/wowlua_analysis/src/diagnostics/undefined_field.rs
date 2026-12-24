@@ -1,5 +1,6 @@
 use crate::collections::HashSet;
 use crate::analysis::{AnalysisResult, Ir};
+use crate::analysis::deferred::InstanceCall;
 use crate::ast::{AstNode, BinaryExpression, Expression, Identifier, IfBranch, LocalAssign, Operator, RepeatUntilLoop, UnaryExpression, WhileLoop};
 use crate::syntax::NodeOrToken;
 use crate::syntax::syntax_kind::SyntaxKind;
@@ -237,6 +238,36 @@ fn intersection_tables(ir: &Ir, t: &ValueType, out: &mut Vec<TableIndex>) -> boo
     }
 }
 
+/// The tables a read of a global's object is checked against, where files define
+/// functions on that global (`PreResolvedGlobals::call_global_instances`): the table
+/// holding those, and the one class its call returns (`MyFrame = CreateFrame("Frame")`),
+/// as a frame no file defines anything on is checked against `Frame`. `None` for any
+/// other intersection: beside a template, or a table whose members the call's file
+/// doesn't all show, and in the files that don't create it, one only created by name
+/// (`local f = CreateFrame("Frame", "MyFrame")`), whose fields written through `f` they
+/// may not see.
+fn named_instance_tables(ir: &Ir, members: &[ValueType]) -> Option<[TableIndex; 2]> {
+    let instance = members.iter().find_map(|m| match m {
+        ValueType::Table(Some(idx)) if ir.is_named_call_global_instance(*idx) => Some(*idx),
+        _ => None,
+    })?;
+    if !ir.creates_instance(instance) && ir.instance_calls.get(&instance) != Some(&InstanceCall::Object) {
+        return None;
+    }
+    // A shape of nothing but what the instance holds adds no field.
+    let known = |m: &ValueType| match m {
+        ValueType::Table(Some(idx)) => *idx == instance,
+        ValueType::TableShape(shape) => shape.key_type.is_none() && shape.value_type.is_none()
+            && shape.fields.iter().all(|(name, _)| ir.table(instance).fields.contains_key(name)),
+        _ => false,
+    };
+    let mut rest = members.iter().filter(|m| !known(m));
+    match (rest.next(), rest.next()) {
+        (Some(&ValueType::Table(Some(class))), None) if ir.table(class).class_name.is_some() => Some([instance, class]),
+        _ => None,
+    }
+}
+
 /// A `string`-typed receiver whose string-ness is reliable enough to flag
 /// unknown field reads on. Narrowing / grouping wrappers are peeled to the
 /// underlying receiver, which must then be a *direct* string value: a literal, a
@@ -277,6 +308,13 @@ pub fn receiver_tables(ir: &Ir, t: &ValueType, receiver: ExprId, is_call: impl F
     let mut tables = Vec::new();
     match t {
         ValueType::Table(Some(idx)) => {
+            // What files define on a global whose call says nothing of its value (an
+            // unknown library's object) isn't all it has.
+            if ir.is_named_call_global_instance(*idx)
+                && (ir.creates_instance(*idx) || ir.instance_calls.get(idx) != Some(&InstanceCall::Table))
+            {
+                return None;
+            }
             tables.push(*idx);
             // A classless call's object (`Ir::call_object_type`: the result of a
             // call returning one of several tables, with a method defined on it)
@@ -298,7 +336,11 @@ pub fn receiver_tables(ir: &Ir, t: &ValueType, receiver: ExprId, is_call: impl F
             let declared = matches!(*ir.expr(super::unwrap_to_inner_expr(ir, receiver)),
                 Expr::SymbolRef(sym, _) if ir.declares_intersection(sym, t));
             let call_object = members.iter().any(|m| matches!(m, ValueType::Table(Some(idx)) if ir.is_call_object_members(*idx)));
-            if !(declared || call_object) || !intersection_tables(ir, t, &mut tables) { return None; }
+            if declared || call_object {
+                if !intersection_tables(ir, t, &mut tables) { return None; }
+            } else {
+                tables.extend(named_instance_tables(ir, members)?);
+            }
         }
         // For unions, recurse into intersection/opaque-alias members so mixin
         // patterns like `(Frame & Template) | AceEvent-3.0` check all tables.
@@ -502,7 +544,7 @@ fn mark_membership(expr: &Expression<'_>, suppress: &mut HashSet<u32>, out_guard
 
 fn mark_membership_ident(ident: &Identifier<'_>, suppress: &mut HashSet<u32>, out_guards: &mut Vec<Vec<String>>) {
     // A chain containing a call isn't a pure field-read probe.
-    if ident.contains_call() {
+    if ident.calls_anything() {
         return;
     }
     let path = ident.names();
@@ -573,7 +615,7 @@ fn negation_guard_path(expr: &Expression<'_>) -> Option<Vec<String>> {
         && un.kind() == Operator::Not
         && let Some(inner) = un.get_terms().first()
         && let Expression::Identifier(ident) = unwrap_grouped(inner)
-        && !ident.contains_call()
+        && !ident.calls_anything()
     {
         let path = ident.names();
         if path.len() >= 2 {
@@ -706,6 +748,15 @@ impl DiagnosticPass for UndefinedField {
             // has a fully-known field set that can't grow at runtime, so an unknown
             // field there is always a typo, even inside a condition.
             if membership_suppressed.contains(start) { continue; }
+            // An object kept in a table (`bars[unit] = bar`) is typed by what was stored:
+            // a frame commonly has members this file can't see, as an inferred
+            // intersection does, and one stored as a base class may be of a subclass
+            // that has this member.
+            if super::reads_written_element(analysis, *table)
+                && (analysis.ir.is_stub_object_class(named_idx) || analysis.ir.subclass_has_field(named_idx, field))
+            {
+                continue;
+            }
             // Name the primitive `string` type rather than the internal `stringlib`
             // class for a string-*value* receiver: a `String` type, or a `string`-bearing
             // union that resolved to the library table. A direct read on the `string`

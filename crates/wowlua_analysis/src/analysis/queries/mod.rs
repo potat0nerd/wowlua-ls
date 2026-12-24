@@ -28,6 +28,7 @@ mod nav;
 mod path_accesses;
 mod references;
 mod rename;
+mod see;
 mod signature;
 mod snippets;
 

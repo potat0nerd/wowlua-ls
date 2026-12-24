@@ -25,6 +25,7 @@ mod data_params;
 mod secret_stubs;
 mod tooltip_accessors;
 mod case_insensitive;
+mod client_signatures;
 mod number_text;
 mod orchestrate;
 #[cfg(test)]
@@ -42,6 +43,7 @@ pub(in crate::stub_gen) use data_params::*;
 pub(in crate::stub_gen) use secret_stubs::*;
 pub(in crate::stub_gen) use tooltip_accessors::*;
 pub(in crate::stub_gen) use case_insensitive::*;
+pub(in crate::stub_gen) use client_signatures::*;
 pub(in crate::stub_gen) use number_text::*;
 pub use orchestrate::regenerate_stubs;
 

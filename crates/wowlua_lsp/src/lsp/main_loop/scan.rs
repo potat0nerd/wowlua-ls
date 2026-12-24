@@ -866,7 +866,7 @@ pub fn scan_workspace_with_stubs(
             collect_lua_paths_filtered(dir, &mut paths, &mut xml_paths, configs);
         }
     }
-    // Scan external library directories (absolute paths in `library` config)
+    // Scan external library directories (`library` paths that leave the config's folder)
     for lib_dir in configs.external_library_dirs() {
         if lib_dir.is_dir() {
             collect_lua_paths_filtered(&lib_dir, &mut paths, &mut xml_paths, configs);
@@ -942,7 +942,7 @@ pub(super) fn scan_directory_pass1(
             collect_lua_paths_filtered(dir, &mut paths, &mut xml_paths, configs);
         }
     }
-    // Scan external library directories (absolute paths in `library` config)
+    // Scan external library directories (`library` paths that leave the config's folder)
     for lib_dir in configs.external_library_dirs() {
         if lib_dir.is_dir() {
             collect_lua_paths_filtered(&lib_dir, &mut paths, &mut xml_paths, configs);

@@ -3,6 +3,8 @@ use crate::collections::{HashMap, HashSet};
 use crate::types::*;
 use super::Analysis;
 use super::NarrowTarget;
+use super::indexed_access::{KeyedSlot, is_keyof_generic, key_for_slot, keyed_return_arity};
+use crate::pre_globals::annotation_type_references_type_params;
 use crate::syntax::stack::ensure_sufficient_stack;
 
 pub(super) struct CallSiteInfo {
@@ -413,7 +415,8 @@ impl<'a> Analysis<'a> {
                 }
         }
 
-        let ret_index = self.func(func_idx).effective_return_index(*ret_index);
+        let slot = *ret_index;
+        let ret_index = self.func(func_idx).effective_return_index(slot);
 
         // Extract scalar fields without cloning the full Function struct
         let has_generics = !self.func(func_idx).generics.is_empty();
@@ -467,7 +470,7 @@ impl<'a> Analysis<'a> {
             .map(|k| (k.clone(), None)).collect();
 
         // Propagate callee's fun() param annotation types into inline function params
-        self.propagate_inline_callback_params(args, &param_annotations, self_offset, &class_gen_context, &class_type_param_subs);
+        self.propagate_inline_callback_params(func_idx, args, &param_annotations, self_offset, &class_gen_context, &class_type_param_subs);
 
         // Build generic substitution map from call-site arg types
         let mut generic_subs: HashMap<String, ValueType> = HashMap::default();
@@ -497,7 +500,9 @@ impl<'a> Analysis<'a> {
         // arg checks, leaving the binding itself (used for `ipairs` reads etc.)
         // at its precise intersection.
         let mut array_bound_generics: HashSet<String> = HashSet::default();
+        let outer_awaits = std::mem::replace(&mut self.binding_awaits_elements, false);
         let waits_on_variadic = self.infer_call_generic_subs(func_idx, func, func_expr_id, args, &func_args, &param_annotations, &generics, &defclass, self_offset, is_method_call, call_func_table_idx, &mut generic_subs, &mut generic_arg_indices, &mut substitutable_generic_names, &mut constraint_fallback_names, &mut array_bound_generics);
+        let awaits_elements = std::mem::replace(&mut self.binding_awaits_elements, outer_awaits);
 
         // Type event-callback params from a literal event name. For:
         //   ---@generic E: FrameEvent
@@ -541,6 +546,23 @@ impl<'a> Analysis<'a> {
         // (e.g. 2-arg overload vs 3-arg primary for tinsert).
         if has_generics && let Some(overload) = matching_overload {
             self.reinfer_overload_generics(overload, args, &generics, overload_self_offset, &mut generic_subs, &mut generic_arg_indices, &mut substitutable_generic_names, &mut constraint_fallback_names, &mut array_bound_generics);
+        }
+
+        // The keys passed for a `---@param ... K` with `K: keyof T` bind `K`. An
+        // overload has its own parameters.
+        let mut key_arguments = None;
+        let mut waits_on_variadic = waits_on_variadic;
+        if has_generics && matching_overload.is_none()
+            && let Some((keys, untyped)) = self.call_key_arguments(func_idx, args, self_offset)
+        {
+            let any_key: Vec<ValueType> = keys.keys.iter().map(|(_, key)| key.clone())
+                .chain(keys.open.then_some(ValueType::Any))
+                .collect();
+            if !any_key.is_empty() {
+                generic_subs.insert(keys.generic.clone(), ValueType::make_union(any_key));
+            }
+            waits_on_variadic |= untyped && !self.call_arguments_settled();
+            key_arguments = Some(keys);
         }
 
         // Resolve string-bound function-constrained generics to global function types.
@@ -605,6 +627,7 @@ impl<'a> Analysis<'a> {
                 expr_id, func_expr_id, func_idx, args, arg_ranges, &param_annotations, self_offset,
                 is_method_call, field_range, &generics, &class_type_param_subs, resolved_call_args,
                 &mut generic_subs, &generic_arg_indices, &mut substitutable_generic_names,
+                key_arguments.as_ref(),
             );
         }
         // A variadic generic's argument with no type yet: resolved again once it
@@ -612,6 +635,25 @@ impl<'a> Analysis<'a> {
         if waits_on_variadic {
             self.variadic_waiting_calls.insert(expr_id);
             return None;
+        }
+        // Resolved again once the writes into its table argument type it.
+        if awaits_elements {
+            return None;
+        }
+        // A slot of a value per key is typed by its own, in a tuple-union's cases by
+        // `try_case_return_type`.
+        if let Some(keys) = &key_arguments
+            && !self.func(func_idx).overloads.iter().any(|o| o.is_return_only)
+        {
+            let func = self.func(func_idx);
+            match key_for_slot(keys, &func.return_annotations_raw, func.has_vararg_return, slot) {
+                KeyedSlot::Unkeyed => {}
+                KeyedSlot::Key(key) => {
+                    generic_subs.insert(keys.generic.clone(), key);
+                    key_arguments = None;
+                }
+                KeyedSlot::PastLast => return Some(ValueType::Nil),
+            }
         }
 
         // Extract receiver expression once for both overload self<R> and primary @return self.
@@ -676,14 +718,22 @@ impl<'a> Analysis<'a> {
                     .and_then(|o| o.returns_raw.get(ret_index)).cloned()
             {
                 let fn_generics = self.func(func_idx).generic_constraints_raw.clone();
-                self.cache_parameterized_return_type_args(expr_id, &raw_ret, &fn_generics, &generic_subs);
+                self.cache_parameterized_return_type_args(expr_id, &raw_ret, &fn_generics, &generic_subs, None);
             }
             return Some(rt);
         }
 
+        if union_alt_func_indices.is_empty() {
+            match self.try_case_return_type(func_idx, slot, &generic_subs, key_arguments.as_ref(), expr_id) {
+                GenericReturn::Value(vt) => return Some(vt),
+                GenericReturn::Deferred => return None,
+                GenericReturn::Fallthrough => {}
+            }
+        }
+
         // Generic substitution for non-overload return types.
         if !generic_subs.is_empty() {
-            match self.try_generic_return_type(func_idx, ret_index, &generic_subs, &return_annotations, expr_id, return_overloads_may_nil) {
+            match self.try_generic_return_type(func_idx, ret_index, &generic_subs, key_arguments.as_ref(), &return_annotations, expr_id, return_overloads_may_nil) {
                 GenericReturn::Value(vt) => return Some(vt),
                 GenericReturn::Deferred => return None,
                 GenericReturn::Fallthrough => {}
@@ -757,8 +807,10 @@ impl<'a> Analysis<'a> {
                     // declared TypeVariable on the declaration, while later
                     // versions hold the reassigned concrete type.
                     let param_type = self.ir.param_decl_type(self.ir.func(func_idx), i + self_offset).cloned();
+                    // `T[K]` binds neither: the call types it from what binds them.
+                    let binds = |name: &str| split_indexed_access(name).is_none();
                     if let Some(ValueType::TypeVariable(ref name)) = param_type {
-                        if !generic_subs.contains_key(name) {
+                        if binds(name) && !generic_subs.contains_key(name) {
                             // Skip empty-union args (result of and-narrowing nil types:
                             // `x and func(x)` where x is nil → StripFalsy(nil) = Union([]))
                             // so a later argument can provide a meaningful type for inference.
@@ -768,12 +820,9 @@ impl<'a> Analysis<'a> {
                             // For backtick params (`T` or unions containing `T`), resolve the string literal to a type
                             let inferred = if param_annotations.get(i + self_offset).is_some_and(crate::annotations::annotation_contains_backtick) {
                                 self.resolve_backtick_arg(arg_expr_id, &arg_type, param_type.as_ref())
-                            } else if matches!(&arg_type, ValueType::String(None))
-                                && let Some(literal) = self.ir.string_literals.get(arg_expr_id)
-                                && self.func(func_idx).generic_constraints_raw.iter().any(|(n, c)| n == name && c.as_ref().is_some_and(|s| crate::annotations::parse_keyof_constraint(s).is_some()))
-                            {
+                            } else if is_keyof_generic(self.func(func_idx), name) {
                                 // Preserve literal value for keyof constraint validation
-                                ValueType::String(Some(literal.clone()))
+                                self.ir.key_argument_type(*arg_expr_id, arg_type.clone())
                             } else {
                                 arg_type.clone()
                             };
@@ -816,7 +865,7 @@ impl<'a> Analysis<'a> {
                                 }
                             }
                         if let Some(name) = types.iter().find_map(|t| match t {
-                            ValueType::TypeVariable(n) => Some(n),
+                            ValueType::TypeVariable(n) if binds(n) => Some(n),
                             _ => None,
                         })
                             && !generic_subs.contains_key(name) {
@@ -887,7 +936,7 @@ impl<'a> Analysis<'a> {
                     .skip(non_vararg_count)
                     .map(|&arg_expr_id| self.resolve_expr(arg_expr_id))
                     .collect();
-                waits = !(self.variadic_settled || self.ir.stand_ins_settled) && excess.iter().any(Option::is_none);
+                waits = !self.call_arguments_settled() && excess.iter().any(Option::is_none);
                 let excess_types: Vec<ValueType> = if waits {
                     Vec::new()
                 } else {
@@ -1483,8 +1532,9 @@ impl<'a> Analysis<'a> {
         generic_subs: &mut HashMap<String, ValueType>,
         generic_arg_indices: &HashMap<String, usize>,
         substitutable_generic_names: &mut HashSet<String>,
+        key_arguments: Option<&KeyArguments>,
     ) {
-        let generic_subs_ir: Vec<GenericBinding> = generic_subs.iter()
+        let mut generic_subs_ir: Vec<GenericBinding> = generic_subs.iter()
             .map(|(name, vt)| {
                 let arg_range = generic_arg_indices.get(name)
                     .and_then(|&idx| arg_ranges.get(idx).copied());
@@ -1505,6 +1555,11 @@ impl<'a> Analysis<'a> {
                     entry.insert(name.clone(), vt.clone());
                 }
             }
+        }
+        if let Some(keys) = key_arguments {
+            generic_subs_ir.retain(|(name, ..)| *name != keys.generic);
+            generic_subs_ir.extend(keys.keys.iter()
+                .map(|(arg, key)| (keys.generic.clone(), key.clone(), arg_ranges.get(*arg).copied())));
         }
 
         // Resolve the receiver's class table for method calls. Reused for
@@ -1543,6 +1598,7 @@ impl<'a> Analysis<'a> {
             func_idx,
             expected_args: resolved_call_args,
             generic_subs: generic_subs_ir,
+            key_arguments: key_arguments.cloned(),
             projected_f_idx: None,
             receiver_param_subs: class_type_param_subs.clone(),
             receiver_table_idx,
@@ -2016,14 +2072,52 @@ impl<'a> Analysis<'a> {
     }
 
 
+    /// Resolve return slot `slot` of a tuple-union `@return` (`(true, ...T) | (false,
+    /// string)`) to what each case gives there, where a case's variadic end does: its
+    /// columns only type the slots every case declares.
+    fn try_case_return_type(
+        &mut self,
+        func_idx: FunctionIndex,
+        slot: usize,
+        generic_subs: &HashMap<String, ValueType>,
+        key_arguments: Option<&KeyArguments>,
+        expr_id: ExprId,
+    ) -> GenericReturn {
+        let func = self.func(func_idx);
+        if func.return_annotations.is_empty()
+            || !func.return_projections.is_empty()
+            || !func.overloads.iter().any(|o| o.is_return_only && self.ir.case_types_slot(o, key_arguments, slot))
+        {
+            return GenericReturn::Fallthrough;
+        }
+        let unbound: Vec<String> = func.generic_constraints_raw.iter()
+            .map(|(name, _)| name)
+            .filter(|name| !generic_subs.contains_key(*name))
+            .cloned()
+            .collect();
+        let (cases, waits) = self.noting_indexed_waits(|this| this.call_cases(func_idx, key_arguments, generic_subs));
+        if waits {
+            self.variadic_waiting_calls.insert(expr_id);
+            return GenericReturn::Deferred;
+        }
+        let ty = ValueType::make_union(cases.iter().map(|case| case.return_type_at(slot)).collect());
+        if unbound.iter().any(|name| ty.mentions_type_variable(name)) {
+            return GenericReturn::Fallthrough;
+        }
+        GenericReturn::Value(ty)
+    }
+
     /// Resolve a generic, non-overload `@return` type by substituting bound generics:
-    /// backtick (type-name), `T[K]` indexed access, or the directly substituted
-    /// annotation. Returns `Deferred` when a projection's binding isn't available yet.
+    /// backtick (type-name), or the directly substituted annotation. Returns
+    /// `Deferred` when a projection's binding or an indexed field's type isn't
+    /// available yet.
+    #[allow(clippy::too_many_arguments)] // threads call-resolution state from resolve_function_call; bundling adds indirection
     fn try_generic_return_type(
         &mut self,
         func_idx: FunctionIndex,
         ret_index: usize,
         generic_subs: &HashMap<String, ValueType>,
+        key_arguments: Option<&KeyArguments>,
         return_annotations: &[ValueType],
         expr_id: ExprId,
         return_overloads_may_nil: bool,
@@ -2039,23 +2133,14 @@ impl<'a> Analysis<'a> {
                             return GenericReturn::Value(ValueType::String(Some(type_name)));
                         }
 
-        // IndexedAccess return: `@return T[K]` — resolve the field type on T using bound K
         let fn_generics = self.func(func_idx).generic_constraints_raw.clone();
-        if let Some(raw_ret) = self.func(func_idx).return_annotations_raw.get(ret_index)
-            && let crate::annotations::AnnotationType::IndexedAccess(table_name, key_ann) = raw_ret.clone()
-            && let Some(table_vt) = generic_subs.get(&table_name)
-                && let ValueType::Table(Some(table_idx)) = table_vt {
-                    let table_idx = *table_idx;
-                    let key_vt = self.resolve_annotation_type_mut_gen(&key_ann, &fn_generics)
-                        .map(|v| self.substitute_generics_deep(&v, generic_subs))
-                        .unwrap_or(ValueType::Any);
-                    if let Some(ft) = self.resolve_indexed_access_field(table_idx, &key_vt) {
-                        return GenericReturn::Value(ft);
-                    }
-                }
         if let Some(ret_vt) = return_annotations.get(ret_index) {
             self.projection_deferred = false;
-            let substituted = self.substitute_generics_deep(ret_vt, generic_subs);
+            let (substituted, waits) = self.noting_indexed_waits(|this| this.substitute_call_generics(ret_vt, generic_subs, key_arguments));
+            if waits {
+                self.variadic_waiting_calls.insert(expr_id);
+                return GenericReturn::Deferred;
+            }
             if self.projection_deferred {
                 // A projection (returns<F>/params<F>) couldn't be resolved
                 // because the bound F's type isn't available yet. Defer
@@ -2086,7 +2171,13 @@ impl<'a> Analysis<'a> {
                     && let Some(raw_ret) = self.func(func_idx).return_annotations_raw
                         .get(ret_index).cloned()
                 {
-                    self.cache_parameterized_return_type_args(expr_id, &raw_ret, &fn_generics, generic_subs);
+                    let ((), waits) = self.noting_indexed_waits(|this| {
+                        this.cache_parameterized_return_type_args(expr_id, &raw_ret, &fn_generics, generic_subs, key_arguments);
+                    });
+                    if waits {
+                        self.variadic_waiting_calls.insert(expr_id);
+                        return GenericReturn::Deferred;
+                    }
                 }
                 if return_overloads_may_nil && !substituted.contains_nil() && !matches!(substituted, ValueType::Any) {
                     return GenericReturn::Value(ValueType::make_union(vec![substituted, ValueType::Nil]));
@@ -2111,6 +2202,7 @@ impl<'a> Analysis<'a> {
         raw_ret: &crate::annotations::AnnotationType,
         fn_generics: &[(String, Option<String>)],
         generic_subs: &HashMap<String, ValueType>,
+        key_arguments: Option<&KeyArguments>,
     ) {
         let Some(type_arg_anns) = self.ir.class_type_arg_anns(raw_ret, self.annotation_names_ext_first) else {
             return;
@@ -2119,7 +2211,7 @@ impl<'a> Analysis<'a> {
             .map(|ta| self.resolve_annotation_type_mut_gen(ta, fn_generics).unwrap_or(ValueType::Any))
             .collect();
         for arg in &mut substituted_args {
-            *arg = self.substitute_generics_deep(arg, generic_subs);
+            *arg = self.substitute_call_generics(arg, generic_subs, key_arguments);
         }
         if !substituted_args.is_empty() {
             self.call_type_args.insert(expr_id, substituted_args);
@@ -2549,12 +2641,21 @@ impl<'a> Analysis<'a> {
     /// function-literal arguments, enabling contextual typing of callbacks.
     fn propagate_inline_callback_params(
         &mut self,
+        func_idx: FunctionIndex,
         args: &[ExprId],
         param_annotations: &[crate::annotations::AnnotationType],
         self_offset: usize,
         class_gen_context: &[(String, Option<String>)],
         class_type_param_subs: &HashMap<String, ValueType>,
     ) {
+        // What `T[K]` is waits for the argument binding `K`
+        // (`propagate_fn_generic_callback_params`).
+        let func = self.func(func_idx);
+        let keyof_generics: Vec<String> = func.generics.iter()
+            .map(|(name, _)| name)
+            .filter(|name| is_keyof_generic(func, name))
+            .cloned()
+            .collect();
         for (i, arg_expr_id) in args.iter().enumerate() {
             // Check if this argument is an inline function definition
             let inline_func_idx = match self.ir.expr(*arg_expr_id) {
@@ -2573,6 +2674,7 @@ impl<'a> Analysis<'a> {
                 let rest = vararg.map(|p| std::iter::repeat_n(p, named.saturating_sub(sig.params.len())));
                 for (j, param_info) in sig.params.iter().chain(rest.into_iter().flatten()).enumerate() {
                     if !self.param_untyped(inline_func_idx, j) { continue; }
+                    if annotation_type_references_type_params(&param_info.typ, &keyof_generics) { continue; }
                     if let Some(vt) = self.resolve_annotation_with_class_generics(
                         &param_info.typ, class_gen_context, class_type_param_subs,
                     ) {
@@ -2782,7 +2884,7 @@ impl<'a> Analysis<'a> {
             let Some(payload_params) = self.ir.ext.event_types.get(&event_type_name)
                 .and_then(|m| m.get(&event_name))
                 .map(|payload| payload.params.clone()) else { continue };
-            let vararg_types = self.resolve_event_payload_types(&event_type_name, &event_name, &payload_params);
+            let mut vararg_types = self.resolve_event_payload_types(&event_type_name, &event_name, &payload_params);
             if vararg_types.is_empty() { continue; }
             let target_args = self.ir.functions[target_func_idx.val()].args.clone();
             // A named handler is dispatched as `self[method](self, event, ...)`, so the
@@ -2826,8 +2928,13 @@ impl<'a> Analysis<'a> {
                     v.resolved_type = Some(vt.clone());
                 }
             }
-            let scope = self.ir.functions[target_func_idx.val()].scope;
-            self.event_vararg_types.insert(scope, vararg_types);
+            // The callback's own `...` holds what its named params left.
+            let named = target_args.len().saturating_sub(self_off + vararg_pos).min(vararg_types.len());
+            vararg_types.drain(..named);
+            if !vararg_types.is_empty() {
+                let scope = self.ir.functions[target_func_idx.val()].scope;
+                self.event_vararg_types.insert(scope, vararg_types);
+            }
         }
     }
 
@@ -3241,6 +3348,7 @@ impl<'a> Analysis<'a> {
                 table_arg_calls.insert(arg, (call, pos));
             }
         }
+        self.table_fill_calls = table_call_args.clone();
         self.table_call_args = table_call_args;
         self.table_arg_calls = table_arg_calls;
     }
@@ -3424,6 +3532,8 @@ impl<'a> Analysis<'a> {
                 // Propagate event_params from the expected function to the inline callback
                 if let Some(ref ep) = self.func(expected_fn_idx).event_params.clone() {
                     self.ir.functions[inline_func_idx.val()].event_params = Some(ep.clone());
+                    let payload_start = self.func(expected_fn_idx).args.len();
+                    self.event_payload_starts.insert(inline_func_idx, payload_start);
                     // Two mechanisms preserve the event type name for hover display:
                     //  1. event_type_display — propagates through SymbolRef so
                     //     `local e = event` also shows the alias (resolve.rs).
@@ -3504,7 +3614,9 @@ impl<'a> Analysis<'a> {
         // `NPCData | {npcID: number}`).
         let tbl_indices: Vec<TableIndex> = match &tbl_type {
             Some(ValueType::Table(Some(idx))) => vec![*idx],
-            Some(ValueType::Union(members)) => {
+            // An intersection's are one object's: a created frame, and what files
+            // define on its global (`deferred::with_instance_table`).
+            Some(ValueType::Union(members) | ValueType::Intersection(members)) => {
                 members.iter().filter_map(|m| match m {
                     ValueType::Table(Some(idx)) => Some(*idx),
                     _ => None,
@@ -4278,48 +4390,20 @@ impl<'a> Analysis<'a> {
         }
     }
 
-    // ── Indexed access resolution ──────────────────────────────────────────────
-
-    /// Resolve `T[K]` to the field type on a table, given the bound key type.
-    /// If K is a single string literal, returns that field's type.
-    /// If K is a union of string literals, returns a union of field types.
-    fn resolve_indexed_access_field(&mut self, table_idx: TableIndex, key_vt: &ValueType) -> Option<ValueType> {
-        match key_vt {
-            ValueType::String(Some(field_name)) => {
-                self.resolve_field_type_on_table(table_idx, field_name)
-            }
-            ValueType::Union(members) => {
-                let literals: Vec<String> = members.iter().filter_map(|m| {
-                    if let ValueType::String(Some(name)) = m { Some(name.clone()) } else { None }
-                }).collect();
-                let field_types: Vec<ValueType> = literals.iter().filter_map(|name| {
-                    self.resolve_field_type_on_table(table_idx, name)
-                }).collect();
-                if field_types.is_empty() {
-                    None
-                } else {
-                    Some(ValueType::make_union(field_types))
-                }
-            }
-            _ => None,
-        }
-    }
-
-    /// Get the type of a named field on a table (annotation or resolved expression).
-    fn resolve_field_type_on_table(&mut self, table_idx: TableIndex, field_name: &str) -> Option<ValueType> {
-        let fi = self.get_field(table_idx, field_name)?;
-        let ann = fi.annotation.clone();
-        let expr_id = fi.expr;
-        ann.or_else(|| self.resolve_expr(expr_id))
-    }
-
     // ── Generic substitution ─────────────────────────────────────────────────
 
     pub(super) fn substitute_generics_deep(&mut self, vt: &ValueType, subs: &HashMap<String, ValueType>) -> ValueType {
-        self.substitute_generics_within(vt, subs, &mut Vec::new())
+        self.substitute_generics_within(vt, subs, None, &mut Vec::new())
     }
 
-    /// [`Self::substitute_generics_deep`] with the tables and functions being
+    /// [`Self::substitute_generics_deep`] in what a call passing `keys` returns: a
+    /// function in it returning a value per key (`fun(): number, ...T[K]`) returns
+    /// one for each of them.
+    pub(super) fn substitute_call_generics(&mut self, vt: &ValueType, subs: &HashMap<String, ValueType>, keys: Option<&KeyArguments>) -> ValueType {
+        self.substitute_generics_within(vt, subs, keys, &mut Vec::new())
+    }
+
+    /// [`Self::substitute_call_generics`] with the tables and functions being
     /// substituted on the way to `vt` (`in_progress`): a type that reaches itself
     /// (a generic class whose method takes the class, `fun(owner: Owner<T>)` on
     /// `Owner<T>`) is kept as it is where it recurs.
@@ -4327,11 +4411,14 @@ impl<'a> Analysis<'a> {
         &mut self,
         vt: &ValueType,
         subs: &HashMap<String, ValueType>,
+        keys: Option<&KeyArguments>,
         in_progress: &mut Vec<ValueType>,
     ) -> ValueType {
         match vt {
             ValueType::TypeVariable(name) => {
-                subs.get(name).cloned().unwrap_or_else(|| vt.clone())
+                subs.get(name).cloned()
+                    .or_else(|| self.indexed_access_type(name, subs))
+                    .unwrap_or_else(|| vt.clone())
             }
             ValueType::Union(types) => {
                 // Keep unsubstituted type variables in place: dropping them would
@@ -4341,7 +4428,7 @@ impl<'a> Analysis<'a> {
                 // Downstream callers treat a union still containing a type variable
                 // as unresolved and skip the check entirely.
                 let subst: Vec<_> = types.iter()
-                    .map(|t| self.substitute_generics_within(t, subs, in_progress))
+                    .map(|t| self.substitute_generics_within(t, subs, keys, in_progress))
                     .collect();
                 ValueType::make_union(subst)
             }
@@ -4353,8 +4440,10 @@ impl<'a> Analysis<'a> {
                 // to a type variable of the calling function (`Mixin(f, mixin)` with
                 // `mixin: T1`) is that function's generic, which its own callers bind.
                 let mut subst: Vec<_> = types.iter()
-                    .filter(|t| !matches!(t, ValueType::TypeVariable(name) if !subs.contains_key(name)))
-                    .map(|t| self.substitute_generics_within(t, subs, in_progress))
+                    .filter_map(|t| match t {
+                        ValueType::TypeVariable(name) if !subs.contains_key(name) => self.indexed_access_type(name, subs),
+                        _ => Some(self.substitute_generics_within(t, subs, keys, in_progress)),
+                    })
                     .collect();
                 // A member bound to `nil` (`Mixin(f, mixin)`'s `T1` from a call
                 // passing `nil`) adds no members to the others.
@@ -4407,11 +4496,11 @@ impl<'a> Analysis<'a> {
                 in_progress.push(vt.clone());
                 let dummy_node = func.def_node;
                 let is_vararg = func.is_vararg;
-                let has_vararg_return_clone = func.has_vararg_return;
+                let mut has_vararg_return = func.has_vararg_return;
                 let param_optional = func.param_optional.clone();
                 let param_annotations = func.param_annotations.clone();
                 let return_annotations = func.return_annotations.clone();
-                let return_annotations_raw = func.return_annotations_raw.clone();
+                let mut return_annotations_raw = func.return_annotations_raw.clone();
                 let return_labels = func.return_labels.clone();
                 let explicit_void_return = func.explicit_void_return;
                 let implicit_nil_return = func.implicit_nil_return;
@@ -4430,7 +4519,7 @@ impl<'a> Analysis<'a> {
 
                 // Add the original (non-projected) named args first
                 for (idx, (id, resolved)) in arg_infos.iter().enumerate() {
-                    let substituted = resolved.as_ref().map(|t| self.substitute_generics_within(t, subs, in_progress));
+                    let substituted = resolved.as_ref().map(|t| self.substitute_generics_within(t, subs, keys, in_progress));
                     let sym_idx = SymbolIndex(self.ir.symbols.len());
                     let order = self.ir.next_order();
                     self.ir.symbols.push(Symbol {
@@ -4520,16 +4609,44 @@ impl<'a> Analysis<'a> {
                                     result.extend(f_returns);
                                 }
                             } else {
-                                result.push(self.substitute_generics_within(ret_vt, subs, in_progress));
+                                result.push(self.substitute_generics_within(ret_vt, subs, keys, in_progress));
                             }
                         } else {
-                            result.push(self.substitute_generics_within(ret_vt, subs, in_progress));
+                            result.push(self.substitute_generics_within(ret_vt, subs, keys, in_progress));
                         }
                     }
                     result
+                } else if let Some(keys) = keys
+                    && return_annotations_raw.len() == return_annotations.len()
+                    && let Some(arity) = keyed_return_arity(keys, &return_annotations_raw, has_vararg_return)
+                {
+                    let open = keys.open;
+                    let last = return_annotations.len() - 1;
+                    let mut result = Vec::new();
+                    let mut raws = Vec::new();
+                    for slot in 0..arity + usize::from(open) {
+                        let declared = slot.min(last);
+                        let ret_vt = &return_annotations[declared];
+                        result.push(match key_for_slot(keys, &return_annotations_raw, has_vararg_return, slot) {
+                            KeyedSlot::Unkeyed => self.substitute_generics_within(ret_vt, subs, Some(keys), in_progress),
+                            KeyedSlot::Key(key) => {
+                                let mut subs = subs.clone();
+                                subs.insert(keys.generic.clone(), key);
+                                self.substitute_generics_within(ret_vt, &subs, None, in_progress)
+                            }
+                            KeyedSlot::PastLast => ValueType::Nil,
+                        });
+                        raws.push(match &return_annotations_raw[declared] {
+                            crate::annotations::AnnotationType::VarArgs(inner) if slot < arity => (**inner).clone(),
+                            raw => raw.clone(),
+                        });
+                    }
+                    return_annotations_raw = raws;
+                    has_vararg_return = open;
+                    result
                 } else {
                     return_annotations.iter()
-                        .map(|t| self.substitute_generics_within(t, subs, in_progress))
+                        .map(|t| self.substitute_generics_within(t, subs, keys, in_progress))
                         .collect()
                 };
                 // Taken after the returns are substituted: a function among them is
@@ -4599,7 +4716,7 @@ impl<'a> Analysis<'a> {
                     returns_class_name: false,
                     returns_enum: false,
                     secret: None,
-                    has_vararg_return: has_vararg_return_clone,
+                    has_vararg_return,
                     see: Vec::new(),
                     flavors: 0,
                     flavor_guard: 0,
@@ -4608,9 +4725,11 @@ impl<'a> Analysis<'a> {
                     event_params: None,
                     narrows_arg: None,
                     stores_into: None,
+                    element_returns: Vec::new(),
                     requires_constraints: Vec::new(),
                     returns_self_type_args: None,
                     inferred_guard: None,
+                    filled_params: Vec::new(),
                 });
                 in_progress.pop();
                 ValueType::Function(Some(new_func_idx))
@@ -4650,10 +4769,10 @@ impl<'a> Analysis<'a> {
                     })
                 }).collect();
 
-                let new_key = old_key.as_ref().map(|t| self.substitute_generics_within(t, subs, in_progress));
-                let new_val = old_val.as_ref().map(|t| self.substitute_generics_within(t, subs, in_progress));
+                let new_key = old_key.as_ref().map(|t| self.substitute_generics_within(t, subs, keys, in_progress));
+                let new_val = old_val.as_ref().map(|t| self.substitute_generics_within(t, subs, keys, in_progress));
                 let fields: HashMap<String, crate::types::FieldInfo> = old_fields.into_iter().map(|(name, fi)| {
-                    let new_ann = fi.annotation.as_ref().map(|t| self.substitute_generics_within(t, subs, in_progress));
+                    let new_ann = fi.annotation.as_ref().map(|t| self.substitute_generics_within(t, subs, keys, in_progress));
                     (name, crate::types::FieldInfo {
                         expr: fi.expr,
                         extra_exprs: fi.extra_exprs,
@@ -4678,17 +4797,17 @@ impl<'a> Analysis<'a> {
                 ValueType::Table(Some(new_table_idx))
             }
             ValueType::OpaqueAlias(name, inner) => {
-                ValueType::OpaqueAlias(name.clone(), Box::new(self.substitute_generics_within(inner, subs, in_progress)))
+                ValueType::OpaqueAlias(name.clone(), Box::new(self.substitute_generics_within(inner, subs, keys, in_progress)))
             }
-            ValueType::Secret(inner) => ValueType::secret_of(self.substitute_generics_within(inner, subs, in_progress)),
+            ValueType::Secret(inner) => ValueType::secret_of(self.substitute_generics_within(inner, subs, keys, in_progress)),
             ValueType::FunctionSig(shape) => {
                 let new_params = shape.params.iter().map(|p| ShapeParam {
                     name: p.name.clone(),
-                    ty: self.substitute_generics_within(&p.ty, subs, in_progress),
+                    ty: self.substitute_generics_within(&p.ty, subs, keys, in_progress),
                     optional: p.optional,
                 }).collect();
                 let new_returns = shape.returns.iter()
-                    .map(|r| self.substitute_generics_within(r, subs, in_progress))
+                    .map(|r| self.substitute_generics_within(r, subs, keys, in_progress))
                     .collect();
                 ValueType::FunctionSig(Box::new(FunctionShape {
                     params: new_params,
@@ -5029,7 +5148,7 @@ impl<'a> Analysis<'a> {
     /// `@cast x -T`), or a merge one of whose values does (after
     /// `if c then x = y end`) — not a reassignment or a `@cast`, which the
     /// inferred type doesn't reach.
-    fn version_holds_argument(&self, sym: SymbolIndex, ver: usize) -> bool {
+    pub(super) fn version_holds_argument(&self, sym: SymbolIndex, ver: usize) -> bool {
         let mut seen = crate::collections::HashSet::default();
         let mut pending = vec![ver];
         while let Some(ver) = pending.pop() {
@@ -5448,7 +5567,7 @@ impl<'a> Analysis<'a> {
     }
 
     /// The candidate param `expr_id` reads, and the version it reads.
-    fn candidate_version_in(&self, expr_id: ExprId, candidates: &crate::collections::HashSet<SymbolIndex>) -> Option<(SymbolIndex, usize)> {
+    pub(super) fn candidate_version_in(&self, expr_id: ExprId, candidates: &crate::collections::HashSet<SymbolIndex>) -> Option<(SymbolIndex, usize)> {
         let mut cur = expr_id;
         loop {
             match self.expr(cur) {
@@ -6094,7 +6213,7 @@ struct BackwardInferenceSigParam {
 /// (`unbound`): `Button & T1` is `Button`. `None` when one stands alone (`T1`,
 /// `T1 | string`) or nothing else is left in its intersection (`T & Tp`).
 fn without_unbound_members(vt: &ValueType, unbound: &[&str]) -> Option<ValueType> {
-    let is_unbound = |t: &ValueType| matches!(t, ValueType::TypeVariable(name) if unbound.contains(&name.as_str()));
+    let is_unbound = |t: &ValueType| matches!(t, ValueType::TypeVariable(name) if unbound.iter().any(|u| type_variable_mentions(name, u)));
     match vt {
         ValueType::Intersection(members) => {
             let mut kept: Vec<ValueType> = members.iter().filter(|m| !is_unbound(m)).cloned().collect();

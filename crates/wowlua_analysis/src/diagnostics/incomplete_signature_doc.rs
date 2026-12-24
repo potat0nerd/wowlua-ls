@@ -23,11 +23,14 @@ impl DiagnosticPass for IncompleteSignatureDoc {
             let has_return_ann = !func.return_annotations_raw.is_empty()
                 || func.returns_self
                 || func.returns_built;
+            // A `@param` taken from the overridden method starts no documentation here,
+            // nor is it missing from what there is.
+            let written = |pos: usize| !analysis.ir.param_is_inherited(func_idx, pos);
             // Nor does the call a handler is passed to annotate its event parameter or
             // varargs (an author who types the event's payload annotates both).
             let has_vararg_ann = analysis.vararg_user_annotated_fns.contains(&func_idx);
             let event_param = func.event_params.as_ref().filter(|_| !has_vararg_ann).map(|&(_, i)| i);
-            let has_param_ann = func.param_annotations.iter().enumerate().any(|(i, a)| a != &sentinel && Some(i) != event_param)
+            let has_param_ann = func.param_annotations.iter().enumerate().any(|(i, a)| a != &sentinel && written(i) && Some(i) != event_param)
                 || has_vararg_ann;
             if !has_param_ann && !has_return_ann { continue; }
 

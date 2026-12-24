@@ -95,6 +95,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 
 use crate::analysis::{Analysis, AnalysisConfig, Ir};
+use crate::analysis::overrides::InheritedParam;
 use crate::pre_globals::PreResolvedGlobals;
 use crate::types::{DefNode, Expr, ExprId, FunctionIndex, ResolvedOverload, SymbolIndex, TableIndex, ValueType};
 
@@ -117,6 +118,9 @@ pub struct DeferredCallGlobal {
     /// A `@creates-global` creating call, rather than an `X = <call>` right-hand
     /// side.
     pub created: bool,
+    /// Whether a file assigns the global a call by name, whatever `created` says of
+    /// the call harvested: `X = CreateFrame("Frame", "X")` is both.
+    pub assigned: bool,
     /// For `X = w`, the local `w` the call initializes.
     pub local: Option<String>,
 }
@@ -218,15 +222,46 @@ pub struct DeferredSig {
     /// Precise correlated return-only "case" overloads (and any other inferred
     /// overloads), with their types lifted into ext space; likewise.
     pub overloads: Vec<ResolvedOverload>,
+    /// `Function::element_returns`.
+    pub element_returns: Vec<usize>,
     /// The type the defining file's analysis gives each parameter no `@param`
     /// types, by position (`None`: annotated, a receiver the build typed, or no more
     /// than `any`; a call object's method's receiver is harvested).
     pub params: Vec<Option<ValueType>>,
     /// The generics the defining file's analysis gives the function beyond its
-    /// `@generic`s that a harvested parameter carries: a parameter it returns as
-    /// passed (`return 0, guid`) is one, so a call types that return by its argument
-    /// in every file.
-    pub generics: Vec<String>,
+    /// `@generic`s that a harvested parameter carries, with their constraints: a
+    /// parameter it returns as passed (`return 0, guid`) is one, so a call types that
+    /// return by its argument in every file; so is one an inherited `@param` names.
+    pub generics: Vec<(String, Option<String>)>,
+    /// The `@param`s the function takes from the method it overrides
+    /// (`Ir::inherited_params`).
+    pub inherited: Vec<InheritedParam>,
+}
+
+impl DeferredSig {
+    /// Give `func`, the coarse function of this signature, the generics and the
+    /// inherited `@param`s its defining file's analysis gave it.
+    fn declare_on(&self, func: &mut crate::types::Function, ext: &PreResolvedGlobals) {
+        for (name, constraint) in &self.generics {
+            let resolved = constraint.as_ref()
+                .and_then(|c| crate::annotations::resolve_annotation_type(&crate::annotations::parse_type(c), &[], &ext.classes, &ext.aliases));
+            func.generic_constraints_raw.push((name.clone(), constraint.clone()));
+            func.generics.push((name.clone(), resolved));
+        }
+        for param in &self.inherited {
+            match func.param_annotations.get_mut(param.pos) {
+                Some(annotation) => {
+                    annotation.clone_from(&param.annotation);
+                    func.param_optional[param.pos] = param.optional;
+                }
+                None => {
+                    let generics: Vec<String> = func.generics.iter().map(|(name, _)| name.clone()).collect();
+                    func.vararg_projection = crate::annotations::match_projection(&param.annotation, &generics);
+                    func.vararg_annotation = Some(param.annotation.clone());
+                }
+            }
+        }
+    }
 }
 
 /// A unit of deferred harvest: one file analyzed on its own (its deferred returns,
@@ -823,15 +858,13 @@ impl Ir {
             ver.resolved_type = Some(ty.clone());
             self.symbol_overlay.insert(sym_idx, sym);
         }
-        if returns || !sig.generics.is_empty() {
+        if returns || !sig.generics.is_empty() || !sig.inherited.is_empty() {
             let mut precise = coarse.clone();
+            sig.declare_on(&mut precise, &ext);
             if returns {
                 precise.return_annotations = sig.returns;
                 precise.overloads = sig.overloads;
-            }
-            for name in sig.generics {
-                precise.generic_constraints_raw.push((name.clone(), None));
-                precise.generics.push((name, None));
+                precise.element_returns = sig.element_returns;
             }
             self.overlay.insert(func_idx, precise);
         }
@@ -883,13 +916,15 @@ impl Ir {
         }
         let ty = if let Some(dcg) = self.ext.deferred_call_globals.get(&sym_idx) {
             let path = dcg.path.clone();
-            let Some(ty) = resolve_deferred_call_global_type(&self.ext, sym_idx) else { return };
-            self.deferred_dep_files.insert(path);
+            let ty = resolve_deferred_call_global_type(&self.ext, sym_idx);
             // The fields files write on it (`MyFrame.x = v`) are slots of their own.
-            match self.ext.call_global_instances.get(&sym_idx) {
-                Some(&instance) => with_instance_table(ty, instance),
+            let ty = match self.ext.call_global_instances.get(&sym_idx) {
+                Some(&instance) => self.call_object_with_instance(ty, instance),
                 None => ty,
-            }
+            };
+            let Some(ty) = ty else { return };
+            self.deferred_dep_files.insert(path);
+            ty
         } else if let Some(spec) = self.ext.deferred_slot_globals.get(&sym_idx) {
             // A harvest reads a global the workspace build gives a table as that
             // table: what other values files write it matter where it is read,
@@ -917,6 +952,54 @@ impl Ir {
             ver.resolved_type = Some(ty);
         }
         self.symbol_overlay.insert(sym_idx, precise);
+    }
+
+    /// Note what the call creating the global whose object `instance` is part of says of
+    /// it, for `undefined-field` ([`Self::instance_calls`]).
+    pub(crate) fn note_instance_call(&mut self, instance: TableIndex) {
+        if self.instance_calls.contains_key(&instance) || !self.is_named_call_global_instance(instance) {
+            return;
+        }
+        let ext = Arc::clone(&self.ext);
+        let mut said = InstanceCall::Unknown;
+        for (&sym, _) in ext.call_global_instances.iter().filter(|&(_, &t)| t == instance) {
+            let Some(call) = ext.deferred_call_globals.get(&sym) else { continue };
+            self.deferred_dep_files.insert(call.path.clone());
+            if !call.assigned { continue; }
+            match resolve_deferred_call_global_type(&ext, sym) {
+                None | Some(ValueType::Any | ValueType::Nil) => continue,
+                ty => said = match self.call_object_with_instance(ty, instance) {
+                    Some(ValueType::Table(_)) => InstanceCall::Table,
+                    _ => InstanceCall::Object,
+                },
+            }
+        }
+        self.instance_calls.insert(instance, said);
+    }
+
+    /// The type of a global a call creates, `ty` (`None` where the call's file can't
+    /// type it), whose `instance` holds what files write on it: both, or the instance
+    /// alone where the call adds nothing to what the global's own definitions, which
+    /// name it, say (`X = Lib:New("X")` returning a `table`, `X = setmetatable({}, mt)`).
+    fn call_object_with_instance(&self, ty: Option<ValueType>, instance: TableIndex) -> Option<ValueType> {
+        if self.table(instance).class_name.is_none() {
+            return ty.map(|ty| with_instance_table(ty, instance));
+        }
+        let ty = ty.and_then(|ty| {
+            let mut members = match ty {
+                ValueType::Intersection(members) => members,
+                other => vec![other],
+            };
+            drop_defined_members(&mut members, instance, &self.ext);
+            match members.len() {
+                0 | 1 => members.pop(),
+                _ => Some(ValueType::Intersection(members)),
+            }
+        }).filter(|ty| match ty.strip_nil() {
+            ValueType::Any | ValueType::Nil => false,
+            other => !self.is_generic_table(&other),
+        });
+        Some(ty.map_or(ValueType::Table(Some(instance)), |ty| with_instance_table(ty, instance)))
     }
 
     /// Ensure the per-file `overlay_fields` holds a precise `FieldInfo` for a
@@ -1446,11 +1529,18 @@ impl Analysis<'_> {
                     self.ir.symbol_overlay.insert(sym_idx, sym);
                 }
             }
-            if ext.deferred_returns.contains(&fidx) {
+            let inherited = self.ir.inherited_params.get(&local_idx).map(|i| i.params.clone()).unwrap_or_default();
+            let returns = ext.deferred_returns.contains(&fidx);
+            if returns || !inherited.is_empty() {
                 let local = &self.ir.functions[local_idx.val()];
                 let mut precise = coarse.clone();
-                precise.return_annotations = crate::analysis::queries::inferred_return_types(&self.ir, local);
-                precise.overloads = local.overloads.clone();
+                let mut generics = generics_beyond(coarse, local);
+                generics.retain(|(name, _)| inherited.iter().any(|p| p.names(name)));
+                DeferredSig { generics, inherited, ..DeferredSig::default() }.declare_on(&mut precise, &ext);
+                if returns {
+                    precise.return_annotations = crate::analysis::queries::inferred_return_types(&self.ir, local);
+                    precise.overloads = local.overloads.clone();
+                }
                 self.ir.overlay.insert(fidx, precise);
             }
         }
@@ -1879,10 +1969,11 @@ fn harvest_slots(
             // (`App = { Store = {} }`, `App.Store = CreateStore()` elsewhere) says
             // nothing of what the slot holds.
             Some(ValueType::Table(Some(idx))) if ctor_entry && !idx.is_external() && ir.table(idx).is_shapeless() => {}
-            // A map whose elements the file reads as unknown (its keyed writes fill
-            // it) is a plain `table` there; a list's constructor types its elements.
+            // A map whose elements the file reads as unknown (nothing types them) is
+            // a plain `table` there; a list's constructor types its elements.
             Some(ValueType::Table(Some(idx)))
                 if ir.unknown_element_tables.contains(&idx)
+                    && ir.table(idx).value_type.is_none()
                     && ir.table(idx).fields.is_empty()
                     && (ir.scanned_field_maps.contains(&idx) || ir.table(idx).array_fields.is_empty()) =>
             {
@@ -1958,6 +2049,35 @@ fn without_instance_tables(ty: ValueType, ext: &PreResolvedGlobals) -> ValueType
         }
         other => other,
     }
+}
+
+/// What the call creating a global says of its object ([`Ir::instance_calls`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstanceCall {
+    /// Nothing: its value is unknown, or only the frame's name ties what files define
+    /// on it to the global, so it may have members no file is seen to write.
+    Unknown,
+    /// That it is a table: what files write on it is all there is.
+    Table,
+    /// A type of its own (`Frame`), beside what files write.
+    Object,
+}
+
+/// Take out of `members`, what a file types a global a call creates as, the functions
+/// it carries that `instance`, the global's own table, holds with their declarations
+/// (`function MyFrame:Refresh()`), and the members then saying no more than "a table".
+fn drop_defined_members(members: &mut Vec<ValueType>, instance: TableIndex, ext: &PreResolvedGlobals) {
+    let defined = |name: &str| ext.table(instance).fields.get(name)
+        .is_some_and(|fi| matches!(ext.expr(fi.expr), Expr::FunctionDef(_)));
+    members.retain_mut(|member| {
+        if let ValueType::TableShape(shape) = member {
+            shape.fields.retain(|(name, _)| !defined(name));
+            shape.field_defs.retain(|(name, _)| !defined(name));
+            !shape.fields.is_empty() || shape.value_type.is_some()
+        } else {
+            *member != ValueType::Table(None)
+        }
+    });
 }
 
 /// `ty`, a call's value, with the table of the fields files write on it
@@ -2151,7 +2271,8 @@ pub fn resolve_deferred_class_field_others(
             .filter(|(path, _)| path != writer)
             .filter_map(|(_, ty)| ty.clone())
             .collect();
-        Some((!others.is_empty()).then(|| ValueType::make_union(others)))
+        // A bare `table` says nothing besides the writer's own writes, as to readers.
+        Some((!others.is_empty()).then(|| ValueType::make_union(others)).filter(|ty| *ty != ValueType::Table(None)))
     })
 }
 
@@ -2749,7 +2870,8 @@ fn gate_class_fields(ext: &Arc<PreResolvedGlobals>, per_file: &[(PathBuf, Arc<Fi
                 ClassField { ty: contribution(&all), writers, ..ClassField::default() }
             }
         };
-        // A record files write elements into under run-time keys holds those too.
+        // A record files write elements into under run-time keys holds those too. (A map
+        // its own file types by its writes stays as that file reads it.)
         let field = if element_writes {
             let mut elements: Vec<ValueType> = Vec::new();
             for (_, f) in &files {
@@ -2822,7 +2944,7 @@ fn with_record_fields(ty: ValueType, fields: &[(String, ValueType)]) -> ValueTyp
         return ty;
     }
     match ty {
-        ValueType::TableShape(shape) if shape.value_type.is_none() && shape.key_type.is_none() => {
+        ValueType::TableShape(shape) if shape.filled || (shape.value_type.is_none() && shape.key_type.is_none()) => {
             let mut shape = *shape;
             for (name, field_ty) in fields {
                 if shape.field(name).is_none() {
@@ -2834,6 +2956,15 @@ fn with_record_fields(ty: ValueType, fields: &[(String, ValueType)]) -> ValueTyp
         }
         ValueType::Union(members) => ValueType::make_union(members.into_iter().map(|m| with_record_fields(m, fields)).collect()),
         other => other,
+    }
+}
+
+/// Whether `ty` is, or may be, a list or map other files build.
+pub(crate) fn holds_elements(ty: &ValueType) -> bool {
+    match ty {
+        ValueType::TableShape(shape) => shape.value_type.is_some(),
+        ValueType::Union(members) => members.iter().any(holds_elements),
+        _ => false,
     }
 }
 
@@ -3140,18 +3271,17 @@ fn harvest_sigs(
             let Some(loc) = ext.function_locations.get(&fidx) else { continue };
             let sig = match by_start.get(&loc.start) {
                 Some(&local_idx) if !ext.deferred_returns.contains(&fidx) => {
-                    let (params, generics) = harvest_params_and_generics(ext, fidx, &ir.functions[local_idx.val()], result, path, globals);
-                    DeferredSig { params, generics, ..DeferredSig::default() }
+                    harvest_params_and_generics(ext, fidx, local_idx, result, path, globals)
                 }
                 Some(&local_idx) => {
                     let local = &ir.functions[local_idx.val()];
-                    let (params, generics) = harvest_params_and_generics(ext, fidx, local, result, path, globals);
+                    let sig = harvest_params_and_generics(ext, fidx, local_idx, result, path, globals);
                     // The returns may also carry the function's own `@generic`s,
                     // which its `@param`s bind (`return Mixin(f, mixin)` with
                     // `mixin: T` returns `Frame & T`).
                     let type_vars: Vec<String> = ext.func(fidx).generics.iter()
                         .map(|(name, _)| name.clone())
-                        .chain(generics.iter().cloned())
+                        .chain(sig.generics.iter().map(|(name, _)| name.clone()))
                         .collect();
                     // Derive both arity and per-slot types from the engine's
                     // inferred returns, using the *same* summary the definition
@@ -3165,7 +3295,7 @@ fn harvest_sigs(
                     // return types — this harvest is the single source of truth.
                     // Each slot is lifted into ext space; a slot that lifts to bare
                     // `any` (anonymous table decay) stays `Any`.
-                    let returns = result
+                    let returns: Vec<ValueType> = result
                         .inferred_return_types(local)
                         .into_iter()
                         .enumerate()
@@ -3188,7 +3318,10 @@ fn harvest_sigs(
                         .iter()
                         .map(|o| lift_overload_to_ext(o, ir, ext, globals, &type_vars))
                         .collect();
-                    DeferredSig { returns, overloads, params, generics }
+                    let element_returns = (0..returns.len())
+                        .filter(|&slot| crate::diagnostics::returns_element(result, local_idx, slot, 0))
+                        .collect();
+                    DeferredSig { returns, overloads, element_returns, ..sig }
                 }
                 // No matching function in the re-analyzed file (shouldn't happen, but
                 // be safe): keep the coarse values so we don't re-analyze repeatedly.
@@ -3230,39 +3363,53 @@ fn harvest_params(
         }
         let ty = ir.param_decl_type(local, i)?;
         let lifted = lift_signature_type(ty, ir, ext, Some(result), Some(path), globals, generics);
-        (!lifted.contains_any()).then_some(lifted)
+        if lifted.contains_any() {
+            return None;
+        }
+        match call_object_receiver(ext, coarse, i) {
+            Some(object) => more_than_object(ir, lifted, object),
+            None => Some(lifted),
+        }
     }).collect()
 }
 
-/// [`harvest_params`] for `local`, and the generics its file's analysis gave it
-/// beyond its `@generic`s (the parameters it returns as passed) that a harvested
-/// parameter carries: a call binds no other (one for a `:` method's implicit
-/// `self`, which the build types), so it decays to `any` where it appears.
+/// The parameters' part of the signature of `local_idx`, the defining file's function
+/// for the deferred `fidx`: [`harvest_params`], the `@param`s it inherits, and the
+/// generics its file's analysis gave it beyond its `@generic`s (the parameters it
+/// returns as passed, the ones an inherited `@param` names) that one of those carries:
+/// a call binds no other (one for a `:` method's implicit `self`, which the build
+/// types), so it decays to `any` where it appears.
 fn harvest_params_and_generics(
     ext: &Arc<PreResolvedGlobals>,
     fidx: FunctionIndex,
-    local: &crate::types::Function,
+    local_idx: FunctionIndex,
     result: &crate::analysis::AnalysisResult,
     path: &Path,
     globals: &GlobalTables,
-) -> (Vec<Option<ValueType>>, Vec<String>) {
-    let coarse = ext.func(fidx);
-    let inferred: Vec<String> = local.generics.iter()
-        .map(|(name, _)| name)
-        .filter(|name| !coarse.generics.iter().any(|(c, _)| c == *name))
+) -> DeferredSig {
+    let (coarse, local) = (ext.func(fidx), result.func(local_idx));
+    let mut generics = generics_beyond(coarse, local);
+    let names: Vec<String> = generics.iter().map(|(name, _)| name.clone()).collect();
+    let params = harvest_params(ext, fidx, local, result, path, globals, &names);
+    let inherited = result.ir.inherited_params.get(&local_idx).map(|i| i.params.clone()).unwrap_or_default();
+    generics.retain(|(name, _)| {
+        params.iter().flatten().any(|ty| mentions_type_variable(ty, name)) || inherited.iter().any(|p| p.names(name))
+    });
+    DeferredSig { params, generics, inherited, ..DeferredSig::default() }
+}
+
+/// The generics `local`, the defining file's function for `coarse`, has beyond it.
+fn generics_beyond(coarse: &crate::types::Function, local: &crate::types::Function) -> Vec<(String, Option<String>)> {
+    local.generic_constraints_raw.iter()
+        .filter(|(name, _)| !coarse.generics.iter().any(|(c, _)| c == name))
         .cloned()
-        .collect();
-    let params = harvest_params(ext, fidx, local, result, path, globals, &inferred);
-    let generics = inferred.into_iter()
-        .filter(|name| params.iter().flatten().any(|ty| mentions_type_variable(ty, name)))
-        .collect();
-    (params, generics)
+        .collect()
 }
 
 /// Whether the type variable `name` appears anywhere in `ty`.
 fn mentions_type_variable(ty: &ValueType, name: &str) -> bool {
     match ty {
-        ValueType::TypeVariable(n) => n == name,
+        ValueType::TypeVariable(n) => crate::types::type_variable_mentions(n, name),
         ValueType::Union(members) | ValueType::Intersection(members) => members.iter().any(|m| mentions_type_variable(m, name)),
         ValueType::OpaqueAlias(_, inner) | ValueType::Secret(inner) | ValueType::CaseInsensitive(inner) => mentions_type_variable(inner, name),
         ValueType::FunctionSig(shape) => shape.params.iter().any(|p| mentions_type_variable(&p.ty, name))
@@ -3277,10 +3424,33 @@ fn mentions_type_variable(ty: &ValueType, name: &str) -> bool {
 /// Whether the build left parameter `pos` of the workspace function `coarse` untyped
 /// (no `@param`, nor a type it gave, as a `:` method's receiver): the parameters
 /// whose type the defining file's analysis supplies ([`harvest_params`],
-/// `Analysis::overlay_own_functions`).
+/// `Analysis::overlay_own_functions`). So is the receiver of a method of a global a
+/// call creates, which the file knows the call's type of.
 fn untyped_param(ext: &PreResolvedGlobals, coarse: &crate::types::Function, pos: usize) -> bool {
     coarse.param_annotations.get(pos).is_some_and(crate::annotations::annotation_type_is_empty)
-        && ext.sym(coarse.args[pos]).versions.get(coarse.param_version(pos)).is_some_and(|v| v.resolved_type.is_none())
+        && (ext.sym(coarse.args[pos]).versions.get(coarse.param_version(pos)).is_some_and(|v| v.resolved_type.is_none())
+            || call_object_receiver(ext, coarse, pos).is_some())
+}
+
+/// The table of what files write on a global a call creates
+/// (`PreResolvedGlobals::call_global_instances`) that the build typed parameter `pos`
+/// of `coarse` as, the receiver of a method defined on that global.
+fn call_object_receiver(ext: &PreResolvedGlobals, coarse: &crate::types::Function, pos: usize) -> Option<TableIndex> {
+    match ext.sym(*coarse.args.get(pos)?).versions.get(coarse.param_version(pos))?.resolved_type {
+        Some(ValueType::Table(Some(idx))) if ext.is_call_global_instance(idx) => Some(idx),
+        _ => None,
+    }
+}
+
+/// `ty`, what a file types the object of the global holding `object` as, where it says
+/// more than `object` and "a table" do.
+fn more_than_object(ir: &Ir, ty: ValueType, object: TableIndex) -> Option<ValueType> {
+    let ValueType::Intersection(mut members) = ty else {
+        return (!ir.is_generic_table(&ty)).then_some(ty);
+    };
+    members.retain(|m| !ir.is_generic_table(m));
+    let more = members.iter().any(|m| *m != ValueType::Table(Some(object)));
+    more.then_some(ValueType::Intersection(members))
 }
 
 /// The resolved type of every call-typed global defined in `path` (`None` when
@@ -3936,7 +4106,11 @@ impl CarriedFields {
         // the members written onto it as fields of its own.
         let record = match &ty {
             ValueType::Table(None) => Some(None),
-            ValueType::TableShape(shape) if shape.value_type.is_none() && shape.key_type.is_none() => Some(Some(&**shape)),
+            ValueType::TableShape(shape)
+                if (shape.value_type.is_none() && shape.key_type.is_none()) || (shape.filled && !shape.fields.is_empty()) =>
+            {
+                Some(Some(&**shape))
+            }
             _ => None,
         };
         if let Some(record) = record {
@@ -3955,7 +4129,14 @@ impl CarriedFields {
             if !added {
                 return ty;
             }
-            return ValueType::TableShape(Box::new(crate::types::TableShape::new_with_defs(fields, field_defs)));
+            let mut shape = crate::types::TableShape::new_with_defs(fields, field_defs);
+            if let Some(record) = record {
+                shape.key_type = record.key_type.clone();
+                shape.value_type = record.value_type.clone();
+                shape.filled = record.filled;
+                shape.elements_by_key = record.elements_by_key.clone();
+            }
+            return ValueType::TableShape(Box::new(shape));
         }
         let members: &[ValueType] = match &ty {
             ValueType::Table(Some(_)) => std::slice::from_ref(&ty),
@@ -4563,6 +4744,16 @@ impl<'a> LiftGuard<'a> {
         self.budget = rest;
         true
     }
+
+    /// Whether the type variable `name`, or both sides of an indexed access, are
+    /// generics of the signature lifted.
+    fn names_type_vars(&self, name: &str) -> bool {
+        let declared = |name: &str| self.type_vars.iter().any(|v| v == name);
+        match crate::types::split_indexed_access(name) {
+            Some((base, key)) => declared(base) && (declared(key) || key.starts_with('"')),
+            None => declared(name),
+        }
+    }
 }
 
 /// Convert a `ValueType` produced by per-file analysis into external-index space
@@ -4672,10 +4863,15 @@ fn lift_local_type_to_ext_depth(
                 // types live on the arena `TableInfo` (`value_type` / `key_type`
                 // / `is_explicit_map`), so no resolved-expr cache is needed here.
                 // Bounded by the same guards as the function-signature lift.
-                if depth >= LIFT_MAX_DEPTH || guard.tables_on_path.contains(idx) || !guard.reserve(1) {
+                let mut names: Vec<&String> = if ir.holds_fields_and_elements(*idx) { info.fields.keys().collect() } else { Vec::new() };
+                if depth >= LIFT_MAX_DEPTH || guard.tables_on_path.contains(idx) || !guard.reserve(1 + names.len()) {
                     return ValueType::Table(None);
                 }
                 guard.tables_on_path.push(*idx);
+                names.sort_unstable();
+                let fields: Vec<(String, ValueType)> = names.iter()
+                    .map(|&name| (name.clone(), lift_field_type(&info.fields[name], ir, ext, depth, res, guard)))
+                    .collect();
                 let lowered_val = lift_local_type_to_ext_depth(vt, ir, ext, depth + 1, res, guard);
                 // Carry the key only for a genuine map — an explicit `table<K,V>`
                 // OR an *inferred* non-`Number` key (resolve.rs sets key_type on
@@ -4691,12 +4887,15 @@ fn lift_local_type_to_ext_depth(
                 } else {
                     None
                 };
+                let elements_by_key = info.elements_by_key.as_ref().map(|elements| Box::new(crate::types::ElementsByKey(
+                    elements.0.iter().map(|(kinds, ty)| (*kinds, lift_local_type_to_ext_depth(ty, ir, ext, depth + 1, res, guard))).collect(),
+                )));
                 guard.tables_on_path.pop();
-                ValueType::TableShape(Box::new(crate::types::TableShape::new_container(
-                    Vec::new(),
-                    lowered_key,
-                    lowered_val,
-                )))
+                let mut shape = crate::types::TableShape::new_container(fields, lowered_key, lowered_val);
+                shape.field_defs = local_field_defs(ir, *idx, &names, guard.path);
+                shape.elements_by_key = elements_by_key;
+                shape.filled = ir.write_keyed_tables.contains(idx);
+                ValueType::TableShape(Box::new(shape))
             } else if !info.fields.is_empty() && info.array_fields.is_empty() {
                 // Anonymous record (named fields, no class name, no container
                 // element type): carry each field's resolved type inline as a
@@ -4793,6 +4992,16 @@ fn lift_local_type_to_ext_depth(
                 }
             }
             lifted.extend(own);
+            let instance = lifted.iter().find_map(|m| match m {
+                ValueType::Table(Some(idx)) if ext.is_call_global_instance(*idx) => Some(*idx),
+                _ => None,
+            });
+            if let Some(instance) = instance {
+                drop_defined_members(&mut lifted, instance, ext);
+            }
+            if lifted.len() == 1 {
+                return lifted.remove(0);
+            }
             ValueType::Intersection(lifted)
         }
         ValueType::OpaqueAlias(name, inner) => {
@@ -4822,7 +5031,7 @@ fn lift_local_type_to_ext_depth(
         }
         // Unbound type variables have no meaning in the caller's context, but for
         // the generics of the signature lifted.
-        ValueType::TypeVariable(name) if guard.type_vars.contains(name) => ty.clone(),
+        ValueType::TypeVariable(name) if guard.names_type_vars(name) => ty.clone(),
         ValueType::TypeVariable(_) => ValueType::Any,
         // Primitives, Any, Nil, Table(None), Function(None), FunctionSig, etc.
         other => other.clone(),

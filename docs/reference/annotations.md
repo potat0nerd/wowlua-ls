@@ -6,10 +6,10 @@ Quick reference for every annotation wowlua-ls supports. For detailed usage and 
 
 | Annotation | Description | Guide |
 |---|---|---|
-| `@param name type` | Parameter type. `name?` for optional. | [Basic Annotations](/guide/basic-annotations) |
+| `@param name type` | Parameter type. `name?` for optional. A method that overrides an annotated one [takes its types](/guide/classes#overriding-methods). | [Basic Annotations](/guide/basic-annotations) |
 | `@return type [name]` | Return type. Use multiple lines or one comma-separated line (`@return A, B`) for multi-return. | [Basic Annotations](/guide/basic-annotations) |
 | `@return (A, B) \| (C, D)` | Tuple-union return with correlated narrowing. | [Multi-Return](/guide/multi-return) |
-| `@return ...T` | Variadic return: fills remaining positions with T. | [Multi-Return](/guide/multi-return) |
+| `@return ...T` | Variadic return: fills remaining positions with T. `T ...` means the same. | [Multi-Return](/guide/multi-return) |
 | `@type type` | Variable type annotation. `@type A, B` types each target of a multi-target assignment (`local a, b = ...`) in order. | [Basic Annotations](/guide/basic-annotations) |
 | `@as type` | Inline expression type assertion (`--[[@as T]]`). | [Basic Annotations](/guide/basic-annotations) |
 | `@cast var [+\|-]type` | Change variable type: replace, add (`+`), remove (`-`). | [Basic Annotations](/guide/basic-annotations) |
@@ -107,7 +107,8 @@ Retail only. A value that may be secret is typed `secret<T>` (see [Type syntax](
 | `@noreturn` | Calls to the function never return (it always raises an error). A call to it ends its block like `return` does: an `if` branch ending in one narrows the code after the `if`, and a function ending in one doesn't get [`missing-return`](/reference/diagnostics). For the narrowing, a file-local helper must be defined above the `if`. `error` has this tag. [Guide](/guide/nil-safety#early-exit-if-not-x-then-return-end) |
 | `@meta` | Declaration-only file. Suppresses runtime/behavior diagnostics, but the annotations are still checked: undefined type/class references ([`undefined-doc-name`](/reference/diagnostics), [`undefined-doc-class`](/reference/diagnostics)), malformed annotations, `@field`/`@param` not attached to a `@class`/function ([`doc-field-no-class`](/reference/diagnostics), [`doc-func-no-function`](/reference/diagnostics)), invalid `@diagnostic` codes, and `nil` table-key types are reported. An annotated declaration here can also [override a built-in stub](#meta-and-overriding-built-in-stubs) of the same name. |
 | `@diagnostic disable: code[, code...]` | Suppress diagnostics from this line on; `enable` turns them back on. `disable-line` covers the same line and `disable-next-line` the line below. Without codes, applies to every diagnostic. [Guide](/guide/diagnostics#suppressing-diagnostics) |
-| `@see symbol` | Cross-reference shown in hover. |
+| `@see symbol` | Cross-reference shown in hover, linked to the symbol's definition: a global (`CreateFrame`), a method or field (`Frame:SetPoint`), a class or alias, a local of the same file, or, above a function, one of its parameters. Text after the name is a description, and a URL works too. Hover and go-to-definition also work on the name in the comment. |
+| `{@link symbol}` | A link inside any description (`@param`, `@return`, `@field`, `@deprecated`, the text after a `@see` name, or a plain `---` comment): `---@param mode string # for example {@link SomeEnum}`. Takes the same names as `@see`, and hover and signature help show it as a clickable name. Hover and go-to-definition also work on the name in the comment. Inside backticks it is shown as written. |
 | `@constructor` | Above a method: marks it as the class constructor. Fields it assigns to `self` don't trigger [`inject-field`](/reference/diagnostics), and calling the class table (`MyClass(...)`) checks the arguments against its parameters. |
 | `@constructor name` | In a `@class` block: names the constructor method, like marking that method with `@constructor`. Subclasses inherit it. |
 | `@accessor name [visibility]` | Set visibility for methods defined through a sub-table accessor. [Guide](/guide/classes#accessor-visibility-accessor) |
@@ -372,7 +373,7 @@ The built-in WoW types the game resolves without regard to case are declared thi
 | `A \| B` | Union |
 | `A & B` | Intersection |
 | `T[]` | Array |
-| `T[K]` | Indexed access: field type of K on T |
+| `T[K]` | Indexed access: field type of K on T. A variadic return `...T[K]` with `@param ... K` gives [one value per key](/guide/generics#variadic-keys) |
 | `keyof T` | A string that is one of `T`'s field/method names (see below) |
 | `secret<T>` | A `T` that may be a [secret value](/guide/secrets) (retail); `T\|secret<T>` means the same. As a parameter type with a generic `T`, it binds `T` to the argument's type without its secrecy (`secretunwrap`) |
 | `[T1, T2]` | Tuple: fixed-shape table (`{ [1]: T1, [2]: T2 }`) |

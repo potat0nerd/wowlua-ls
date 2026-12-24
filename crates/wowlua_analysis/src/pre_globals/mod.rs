@@ -172,7 +172,7 @@ fn substitute_annotation_type_inner(
 /// or any serialized type changes shape — or when serialized data changes
 /// meaning, like a new flavor bit in the `flavors` masks.
 pub const BLOB_MAGIC: u32 = 0x574F575F; // "WOW_"
-pub const BLOB_VERSION: u32 = 53;
+pub const BLOB_VERSION: u32 = 54;
 
 /// Wrapper for the precomputed stubs blob: the PreResolvedGlobals, plus what the
 /// workspace scans read of the stub declarations it was built from.
@@ -1570,7 +1570,8 @@ fn settle_instance_tables(
 /// is skipped too: it would put a guessed type on the class's sub-table.
 ///
 /// A deep *method definition* (`function C.sub.f()`) walks into a field the class
-/// has, or one the workspace assigns a table constructor (`table_writes`); any
+/// has, or one the workspace assigns a table constructor or writes through a local
+/// holding the class's global (`table_writes`); any
 /// other first segment is taken for an `@accessor` (see [`Self::enter_field_path`]).
 ///
 /// `walked_ctor_tables` holds the constructor entries such a write or definition
@@ -1636,6 +1637,11 @@ impl<'a> ClassFieldPaths<'a> {
                     {
                         walkable.insert(key);
                     }
+                }
+                // Written through a local holding the global (`A.Sub = {}`): the scan
+                // doesn't say what, but a function defined in it says it is a table.
+                ExternalGlobalKind::ForeignField(path, field) if path.is_empty() => {
+                    table_writes.insert((g.name.as_str(), field.as_str()));
                 }
                 ExternalGlobalKind::Table if g.declares_class => {
                     let Some(AnnotationType::Simple(class)) = g.returns.first() else { continue };
@@ -1766,7 +1772,25 @@ fn is_typed_field_write(g: &crate::annotations::ExternalGlobal) -> bool {
 }
 
 fn is_framexml_path(path: &Option<std::path::PathBuf>) -> bool {
-    path.as_ref().is_some_and(|p| p.to_string_lossy().replace('\\', "/").contains("/Annotations/FrameXML/"))
+    // By components: a path has `\\` between them on Windows.
+    path.as_ref().is_some_and(|p| {
+        p.components().zip(p.components().skip(1)).any(|(a, b)| a.as_os_str() == "Annotations" && b.as_os_str() == "FrameXML")
+    })
+}
+
+#[cfg(test)]
+mod framexml_path_tests {
+    use super::is_framexml_path;
+    use std::path::Path;
+
+    #[test]
+    fn framexml_stubs_are_told_by_their_directory_on_every_system() {
+        let clone = Path::new("clones").join("vscode-wow-api").join("Annotations");
+        assert!(is_framexml_path(&Some(clone.join("FrameXML").join("A.lua"))));
+        assert!(!is_framexml_path(&Some(clone.join("Core").join("A.lua"))));
+        assert!(!is_framexml_path(&Some(clone.join("Core").join("FrameXML").join("A.lua"))));
+        assert!(!is_framexml_path(&None));
+    }
 }
 
 struct GlobalLookupCtx<'a> {
@@ -1845,6 +1869,8 @@ pub struct FnMeta<'a> {
     pub flavors_mask: u8,
     pub flavor_guard_mask: u8,
     pub inferred_guard: Option<Box<crate::types::InferredGuard>>,
+    /// `Function::filled_params`.
+    pub filled_params: Vec<usize>,
     pub dummy_node: DefNode,
 }
 
@@ -1891,6 +1917,7 @@ impl<'a> FnMeta<'a> {
             flavors_mask: 0,
             flavor_guard_mask: 0,
             inferred_guard: None,
+            filled_params: Vec::new(),
             dummy_node,
         }
     }
@@ -1937,6 +1964,7 @@ impl<'a> FnMeta<'a> {
             flavors_mask: g.flavors,
             flavor_guard_mask: g.flavor_guard,
             inferred_guard: g.inferred_guard.clone(),
+            filled_params: g.filled_params.clone(),
             dummy_node,
         }
     }
@@ -3283,7 +3311,7 @@ impl BuildContext {
                     && let Some(path) = &g.source_path
                 {
                     self.deferred_call_globals.insert(sym_idx, crate::analysis::deferred::DeferredCallGlobal {
-                        path: path.clone(), call_offset: g.def_start, global: g.name.clone(), created: true, local: None,
+                        path: path.clone(), call_offset: g.def_start, global: g.name.clone(), created: true, assigned: false, local: None,
                     });
                 }
                 if g.flavor_guard != 0 {
@@ -5480,6 +5508,10 @@ impl PreResolvedGlobals {
                 return Some(ValueType::Table(Some(table_idx)));
             }
             AnnotationType::NonNil(inner) => return Self::resolve_annotation_gen(inner, generics, ctx),
+            // A bare name may be a variadic generic (`...M`).
+            AnnotationType::VarArgs(inner) if !matches!(**inner, AnnotationType::Simple(_)) => {
+                return Self::resolve_annotation_gen(inner, generics, ctx);
+            }
             AnnotationType::Union(parts) => {
                 let drop_projections = crate::annotations::union_drops_projections(parts, generics);
                 let considered: Vec<&AnnotationType> = parts.iter()
@@ -5594,7 +5626,6 @@ impl PreResolvedGlobals {
         let mut arg_symbols = Vec::new();
         let mut param_annotations = Vec::new();
         let mut param_optional = Vec::new();
-        let mut event_params_info: Option<(String, usize)> = None;
         let mut vararg_proj: Option<crate::types::ProjectionKind> = None;
         let mut vararg_ann: Option<AnnotationType> = None;
         let generic_names_owned: Vec<String> = generics.iter().map(|(n, _)| n.clone()).collect();
@@ -5604,8 +5635,6 @@ impl PreResolvedGlobals {
                 // Detect `params<F>` projection on vararg slot when F is a generic
                 if let Some(proj) = crate::annotations::match_projection(&p.typ, &generic_names_owned) {
                     vararg_proj = Some(proj);
-                } else if let Some(ep) = crate::annotations::detect_event_params(&p.typ, params, &generic_names_owned) {
-                    event_params_info = Some(ep);
                 }
                 continue;
             }
@@ -5624,6 +5653,8 @@ impl PreResolvedGlobals {
             param_annotations.push(p.typ.clone());
             param_optional.push(p.optional);
         }
+        let event_params_info = vararg_ann.as_ref()
+            .and_then(|typ| crate::annotations::detect_event_params(typ, &param_annotations, &generic_names_owned));
 
         let mut has_vararg_return = returns.last().is_some_and(|r| matches!(r, AnnotationType::VarArgs(_)));
 
@@ -5718,9 +5749,11 @@ impl PreResolvedGlobals {
             vararg_projection: vararg_proj, event_params: event_params_info,
             narrows_arg: None,
             stores_into: None,
+            element_returns: Vec::new(),
             requires_constraints: Vec::new(),
             returns_self_type_args: None,
             inferred_guard: None,
+            filled_params: Vec::new(),
         });
         ValueType::Function(Some(func_idx))
     }
@@ -5765,6 +5798,7 @@ impl PreResolvedGlobals {
             flavors_mask,
             flavor_guard_mask,
             inferred_guard,
+            filled_params,
             dummy_node,
         } = meta;
         let func_scope_local = ctx.scopes.len();
@@ -6131,9 +6165,11 @@ impl PreResolvedGlobals {
             event_params: None,
             narrows_arg: narrows_arg_raw,
             stores_into: stores_into_raw,
+            element_returns: Vec::new(),
             requires_constraints: requires_raw,
             returns_self_type_args,
             inferred_guard,
+            filled_params,
         });
 
         func_idx

@@ -2687,6 +2687,7 @@ pub mod scan_defclass;
 pub mod scan_built_name;
 pub mod scan_callback;
 pub mod scan_index;
+pub mod doc_links;
 
 pub use annotation_types::{
     collect_annotation_string_literals,
@@ -2697,6 +2698,7 @@ pub use annotation_types::{
     type_exceeds_depth_limit, MAX_TYPE_DEPTH,
 };
 pub use annotation_types::OverloadSig;
+pub use doc_links::{inline_links, plain_doc_text, replace_inline_links};
 pub use annotation_types::parse_overload;
 
 pub use annotation_scanning::{
