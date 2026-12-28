@@ -7,6 +7,7 @@ Complete reference of every diagnostic code. For an introduction to how diagnost
 | Code | Description |
 |---|---|
 | `syntax` | Lua syntax error: code that doesn't parse |
+| `newline-call` | A `(` starting a line after something it could be calling: Lua can't tell which is meant, and won't load the file |
 | `safety-limit` | Analysis of the file hit an internal limit and stopped early, so some types and diagnostics may be missing. Reported at the top of the file, or, for an expression chain too long to analyze, where it starts (see [the guide](/guide/diagnostics#safety-limit)) |
 
 ## Warning severity
@@ -57,7 +58,27 @@ Complete reference of every diagnostic code. For an introduction to how diagnost
 | `constructor-return` | `@constructor` with return other than `@return self` |
 | `ambiguity-1` | `a + b or 0` is `(a + b) or 0`, whose default is never used |
 | `unnecessary-assert` | `assert` of a value that is always truthy **(off by default)** |
+| `non-boolean-condition` | `if`/`elseif`/`while`/`repeat…until` condition or boolean conversion operand [isn't a `boolean`](#non-boolean-condition) **(off by default)** |
 | `count-down-loop` | For-loop step direction doesn't match start/end |
+| `invalid-format` | A literal `string.format` format that is malformed, or doesn't fit the number or types of its values **(off by default)** |
+| `invalid-pattern` | A malformed literal pattern for `find`, `match`, `gmatch` or `gsub`, or a `gsub` replacement naming a capture that doesn't exist **(off by default)** |
+| `expanded-argument` | A call returning several values as the last argument of `table.insert` or `tonumber`, which takes the second one as another argument **(off by default)** |
+| `method-without-self` | A method passed as a callback that is called without its `self` **(off by default)** |
+| `overwritten-global` | Assigning to a function or table of the game's, which replaces it for every addon **(off by default)** |
+| `loop-variable-assignment` | Assigning to a numeric `for` loop's variable, which doesn't change the loop **(off by default)** |
+| `modified-in-loop` | Removing from or adding to the table a loop is going through **(off by default)** |
+| `infinite-loop` | A loop whose condition nothing in it changes **(off by default)** |
+| `infinite-recursion` | A function that always calls itself **(off by default)** |
+| `duplicate-condition` | An `elseif` repeating the condition of an earlier branch, or an `and`/`or` repeating an operand **(off by default)** |
+| `identical-branches` | An `if` … `else` whose branches all do the same **(off by default)** |
+| `constant-comparison` | `==`/`~=` between values that can never be equal, outside `if` and loop conditions (see `redundant-condition`) **(off by default)** |
+| `falsy-ternary` | `a and b or c` where `b` may be `nil` or `false`, which gives `c` **(off by default)** |
+| `self-assignment` | A variable assigned to itself **(off by default)** |
+| `nil-in-list` | A `nil` between the elements of a table used as a list **(off by default)** |
+| `invalid-sort-comparator` | A `table.sort` comparator that is true for equal elements **(off by default)** |
+| `discarded-pcall` | `pcall` whose result isn't used, so errors go unseen **(off by default)** |
+| `unknown-event` | Registering an event the game doesn't have **(off by default)** |
+| `unknown-script` | Setting a script handler no widget has **(off by default)** |
 | `wrong-flavor-api` | API not available in all declared flavors |
 | `secret-arithmetic` | Arithmetic on a value that may be [secret](/guide/secrets) (retail) |
 | `secret-comparison` | Comparing a value that may be [secret](/guide/secrets), including as a numeric `for` bound (retail) |
@@ -74,7 +95,7 @@ Complete reference of every diagnostic code. For an introduction to how diagnost
 | `cannot-call` | Calling a value whose type is not callable |
 | `invalid-op` | Arithmetic, concatenation, or `<`/`>`/`<=`/`>=` applied to incompatible types (e.g. `+` on strings instead of `..`), or `#` on a value that has no length **(off by default)** |
 | `create-global` | Implicit global creation |
-| `invalid-class-parent` | Inheriting from a non-table type (`number`, `string`, literals, etc.) |
+| `invalid-class-parent` | Inheriting from a non-table type (a literal, a union, or `number`, `string`, etc. in a class with fields of its own) |
 | `mixed-enum-values` | `@enum` with mixed number/string values or unsupported value types |
 | `unknown-callback-event` | Event name passed to a callback registry that was never declared via `GenerateCallbackEvents` **(off by default)** |
 | `class-shadows-builtin` | A workspace `@class` with its own `@field`s reuses a built-in WoW API class name |
@@ -103,7 +124,6 @@ Complete reference of every diagnostic code. For an introduction to how diagnost
 | `redundant-or` | `or` where left side is always truthy (RHS is dead code) **(off by default)** |
 | `redundant-and` | `and` where left side is always falsy (RHS is dead code) or always truthy (operator is a no-op) **(off by default)** |
 | `redundant-condition` | `if`/`elseif`/`while` condition is [provably constant](#redundant-condition) **(off by default)** |
-| `non-boolean-condition` | `if`/`elseif`/`while`/`repeat…until` condition or boolean conversion operand [isn't a `boolean`](#non-boolean-condition) **(off by default)** |
 | `implicit-nil-return` | Bare `return` in function with optional `@return` **(off by default)** |
 | `unknown-param-type` | Parameter has an unknown or `any` type **(off by default)** |
 | `unknown-return-type` | Returned value has an unknown or `any` type **(off by default)** |
@@ -153,7 +173,7 @@ Flags `if`/`elseif`/`while`/`repeat...until` conditions that are provably always
 - **Self-comparison**: `x < x` or `x > x` (always false). `<=`/`>=`/`==`/`~=` self-comparisons are left alone, since NaN breaks them.
 - **Redundant `type()` guard**: `type(x) == "number"` where `x` is already known to be a `number` (always true) or can never be a `number` (always false).
 
-Loop idioms (`while true`, `repeat...until false`) are not flagged, and neither are conditions referencing variables reassigned inside loops. Tests of a global that may not exist yet aren't flagged either: one only a function assigns, one another file of the workspace sets (a saved variable, a frame from XML), any global read as `_G.Name`, or one some of the project's flavors lack. The result of a function that looks something up (`return cache[id]`) isn't taken to always be there either, unless a `@return` says so.
+Loop idioms (`while true`, `repeat...until false`) are not flagged, and neither are conditions referencing variables reassigned inside loops. In a function that may run later, such as a `C_Timer.After` callback, what the code around it has checked or assigned doesn't count for a field or variable that can hold other values. Tests of a global that may not exist yet aren't flagged either: one only a function assigns, one another file of the workspace sets (a saved variable, a frame from XML), any global read as `_G.Name`, or one some of the project's flavors lack. The result of a function that looks something up (`return cache[id]`) isn't taken to always be there either, unless a `@return` says so.
 
 ### `non-boolean-condition`
 

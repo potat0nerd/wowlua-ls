@@ -2401,8 +2401,9 @@ pub(super) fn try_batch_analyze(
         let ipp = file_path.as_ref()
             .map(|fp| ws.configs.implicit_protected_prefix_for(fp))
             .unwrap_or(false);
+        let addon_name = file_path.as_ref().and_then(|fp| ws.configs.addon_name_for(fp));
         let Some((mut new_globals, scan)) = contain(file_path.as_deref(), Task::Scan, || {
-            let (globals, _addon_ns_class) = crate::annotations::scan_file_globals_with_synth(root, None, crate::annotations::CorrelatedReturns::from_enabled(synth), crate::annotations::ProtectedPrefix::from_enabled(ipp), ws.stub_pre_globals.creates_global_specs());
+            let (globals, _addon_ns_class) = crate::annotations::scan_file_globals_with_synth(root, None, crate::annotations::CorrelatedReturns::from_enabled(synth), crate::annotations::ProtectedPrefix::from_enabled(ipp), ws.stub_pre_globals.creates_global_specs(), addon_name.as_deref());
             (globals, scan_all_annotations(root))
         }) else {
             return false;

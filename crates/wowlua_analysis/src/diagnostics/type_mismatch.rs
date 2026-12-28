@@ -91,6 +91,23 @@ fn is_mixed_in_self(analysis: &AnalysisResult, arg: ExprId, arg_type: &ValueType
             .is_some_and(|details| details.iter().all(|d| matches!(d, super::StructuralMismatchDetail::Missing { .. })))
 }
 
+/// Whether `arg` of the call `call` to `callee` is the object the called method was
+/// read from, passed as its receiver: `lib.Read(lib)`, or `pcall(self.Read, self)`,
+/// which passes its other arguments on (`params<F>`). Either is `self:Read()`, whose
+/// receiver isn't checked against the method's `self`.
+fn is_method_receiver(analysis: &AnalysisResult, call: ExprId, callee: FunctionIndex, arg: ExprId) -> bool {
+    let Expr::FunctionCall { func, args, is_method_call, .. } = analysis.expr(call) else { return false };
+    let passes_on = matches!(analysis.func(callee).vararg_projection, Some(ProjectionKind::Params(_)));
+    let function = match args.iter().position(|&a| a == arg) {
+        Some(0) if !is_method_call => *func,
+        Some(pos) if pos > 0 && passes_on => args[pos - 1],
+        _ => return false,
+    };
+    let Expr::FieldAccess { table, .. } = analysis.expr(super::unwrap_to_inner_expr(&analysis.ir, function)) else { return false };
+    let object = analysis.ir.narrow_target(arg);
+    object.is_some() && object == analysis.ir.narrow_target(*table)
+}
+
 /// Whether parameter `param` of `func` has no type but the one its use in the body
 /// suggests, and the body tests whether it's there before using it (`if not list
 /// then return end`). Comparing it (`old == list`) or storing it isn't a use.
@@ -208,7 +225,7 @@ fn param_declared_here(analysis: &AnalysisResult, func_idx: FunctionIndex) -> Ve
 
 impl DiagnosticPass for TypeMismatch {
     fn run_inject(&self, analysis: &AnalysisResult, _tree: &crate::syntax::tree::SyntaxTree, excess_inject: &mut Vec<InjectFieldCheck>, diags: &mut Vec<WowDiagnostic>) {
-        for cr in analysis.ir.call_resolutions.values() {
+        for (&call, cr) in &analysis.ir.call_resolutions {
             for check in &cr.expected_args {
                 let Some(expected_type) = &check.expected_type else { continue };
                 let Some(mut arg_type) = analysis.resolve_expr_type(check.arg_expr) else { continue };
@@ -294,6 +311,7 @@ impl DiagnosticPass for TypeMismatch {
                     }
                     if is_template_self(analysis, check.arg_expr, &arg_type, expected_type)
                         || is_mixed_in_self(analysis, check.arg_expr, &arg_type, expected_type)
+                        || is_method_receiver(analysis, call, cr.func_idx, check.arg_expr)
                         || (matches!(arg_type, ValueType::Nil) && is_nil_tested_param(analysis, cr.func_idx, &check.param_name))
                     {
                         continue;

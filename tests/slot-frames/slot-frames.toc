@@ -14,3 +14,6 @@ castbar_user.lua
 options_proto.lua
 options_main.lua
 options_user.lua
+hub_core.lua
+hub_panel.lua
+hub_user.lua

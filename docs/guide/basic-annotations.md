@@ -61,7 +61,7 @@ function registerPlayer(name, level, guild)
 end
 ```
 
-The `?` suffix makes a parameter optional (its type becomes `T | nil`). Callers that omit optional arguments won't get a `missing-parameter` warning.
+The `?` suffix makes a parameter optional (its type becomes `T | nil`). Callers that omit optional arguments won't get a `missing-parameter` warning. The same goes for a last parameter typed `any`, which includes `nil`.
 
 ### When to use it
 

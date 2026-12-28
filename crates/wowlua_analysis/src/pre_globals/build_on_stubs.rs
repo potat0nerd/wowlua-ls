@@ -12,7 +12,7 @@ use super::{
     resolve_funcall_function, resolve_field_ref_chain_from, GlobalLookupCtx,
     populate_table_fields, merge_table_fields, merge_ctor_fields, CtorFieldsCtx,
     FnBuildCtx, FnMeta, DeepPathCtx,
-    apply_mixin_parent_inheritance, mark_scripted_frames_open,
+    apply_mixin_parent_inheritance, mark_filled_classes_open,
     call_field_writes, call_field_method_table, keep_call_field_methods, settle_instance_tables, shadows_instance_member, lookup_field_with_parents,
     ctor_function_fields, method_replaces_placeholder, merge_walked_fields,
 };
@@ -122,6 +122,7 @@ struct BuildOnStubsContext<'a> {
     // Functions with multiple cross-file definitions disagreeing on arity (e.g.
     // flavor-split namespaced functions). `call_arity` skips arity checks for these.
     conflicting_arity_funcs: HashSet<FunctionIndex>,
+    redefined_funcs: HashSet<FunctionIndex>,
     // `@creates-global` side-effect globals: scope0 symbol → creating-call location.
     deferred_call_globals: HashMap<SymbolIndex, crate::analysis::deferred::DeferredCallGlobal>,
     // Class-typed fields written calls: the field's coarse expr → the calls.
@@ -196,6 +197,7 @@ impl<'a> BuildOnStubsContext<'a> {
             addon_ns_methods: Vec::new(),
             addon_ns_field_tables: HashMap::default(),
             conflicting_arity_funcs: HashSet::default(),
+            redefined_funcs: HashSet::default(),
             deferred_call_globals: HashMap::default(),
             deferred_call_fields: HashMap::default(),
             deferred_table_fields: HashMap::default(),
@@ -212,8 +214,7 @@ impl<'a> BuildOnStubsContext<'a> {
 
     /// True when the built-in stubs already define the global `name`.
     fn is_stub_global(&self, name: &str) -> bool {
-        let id = SymbolIdentifier::Name(name.to_string());
-        self.stubs_base.scope0_symbols.contains_key(&id) || self.stubs_base.framexml_scope0_symbols.contains_key(&id)
+        self.stubs_base.is_builtin_global(name)
     }
 
     /// The resolved type of the scope-0 global `name` (`scope0_symbols`, then the
@@ -662,9 +663,7 @@ impl<'a> BuildOnStubsContext<'a> {
             let table_idx = TableIndex(EXT_BASE + self.tables.len());
             self.tables.push(TableInfo {
                 class_name: Some(target_name.clone()),
-                // A class the call creating it names is its own declaration
-                // (`local lib = LibStub:NewLibrary("Lib")`).
-                open_mixin: !is_table && g.through_callee.is_none(),
+                open_mixin: !is_table,
                 ..Default::default()
             });
             self.classes.insert(target_name.clone(), table_idx);
@@ -1054,12 +1053,7 @@ impl<'a> BuildOnStubsContext<'a> {
                         // doesn't flag the other flavor's call sites against the one
                         // surviving definition (see `conflicting_arity_funcs`).
                         if let Some(existing_func_idx) = existing_func_idx {
-                            let existing_local = existing_func_idx.ext_offset();
-                            if super::duplicate_def_arity_conflicts(
-                                &self.functions[existing_local], &self.symbols, &g.params,
-                            ) {
-                                self.conflicting_arity_funcs.insert(existing_func_idx);
-                            }
+                            self.note_dropped_definition(existing_func_idx, g);
                         }
                         continue;
                     }
@@ -1240,15 +1234,31 @@ impl<'a> BuildOnStubsContext<'a> {
         );
     }
 
+    /// Note that `g`, another definition of the workspace function `kept`, is dropped
+    /// for saying nothing of its types: a call may reach it all the same, with the
+    /// arguments it takes and the values it returns.
+    fn note_dropped_definition(&mut self, kept: FunctionIndex, g: &crate::annotations::ExternalGlobal) {
+        self.redefined_funcs.insert(kept);
+        if super::duplicate_def_arity_conflicts(&self.functions[kept.ext_offset()], &self.symbols, &g.params) {
+            self.conflicting_arity_funcs.insert(kept);
+        }
+    }
+
     fn build_global_entries(&mut self, ws_globals: &[crate::annotations::ExternalGlobal], class_field_paths: &ClassFieldPaths) {
         use crate::annotations::{ExternalGlobalKind, FieldValueKind};
         let dummy_node = DefNode::DUMMY;
 
         // Build workspace global function entries
-        let mut seen_functions: HashSet<&str> = HashSet::default();
+        let mut seen_functions: HashMap<&str, Option<FunctionIndex>> = HashMap::default();
         for g in ws_globals {
             if let ExternalGlobalKind::Function = &g.kind {
-                if !seen_functions.insert(&g.name) { continue; }
+                if let Some(&registered) = seen_functions.get(g.name.as_str()) {
+                    if let Some(func_idx) = registered && !super::global_has_type_annotations(g) {
+                        self.note_dropped_definition(func_idx, g);
+                    }
+                    continue;
+                }
+                seen_functions.insert(&g.name, None);
                 // Skip if already in stubs
                 if self.scope0_symbols.contains_key(&SymbolIdentifier::Name(g.name.clone()))
                     || self.framexml_scope0_symbols.contains_key(&SymbolIdentifier::Name(g.name.clone())) {
@@ -1269,6 +1279,7 @@ impl<'a> BuildOnStubsContext<'a> {
                     super::shared::register_deferred_sig(g, func_idx, &mut self.deferred_returns, &mut self.deferred_params);
                 }
                 self.exprs.push(Expr::FunctionDef(func_idx));
+                seen_functions.insert(&g.name, Some(func_idx));
 
                 self.register_global(&g.name, Some(ValueType::Function(Some(func_idx))));
             }
@@ -1981,6 +1992,7 @@ impl<'a> BuildOnStubsContext<'a> {
             tuple_form_aliases: self.tuple_form_aliases,
             creates_global_specs: self.stubs_base.creates_global_specs.clone(),
             returns_enum_paths: HashSet::default(),
+            call_made_classes: HashSet::default(),
             scope0_symbols: self.scope0_symbols, framexml_scope0_symbols: self.framexml_scope0_symbols,
             symbol_locations: self.symbol_locations, function_locations: self.function_locations,
             function_names: self.function_names, function_to_field: self.function_to_field,
@@ -2013,6 +2025,7 @@ impl<'a> BuildOnStubsContext<'a> {
             addon_ns_methods: self.addon_ns_methods,
             addon_ns_field_tables: self.addon_ns_field_tables,
             conflicting_arity_funcs: self.conflicting_arity_funcs,
+            redefined_funcs: self.redefined_funcs,
             deferred_harvests: Default::default(),
             narrowing_methods: Default::default(),
             narrows_arg_names: Default::default(),
@@ -2055,10 +2068,26 @@ impl PreResolvedGlobals {
         let ws_class_names: HashSet<&str> = ws_classes.iter().map(|c| c.name.as_str()).collect();
         let mut class_naming = stubs_base.class_naming_functions();
         class_naming.extend(crate::annotations::class_naming_functions(ws_globals, ws_classes));
-        let ws_globals = &*crate::annotations::settle_call_classes(ws_globals, |name, callee| {
+        let names_class = |name: &str, callee: Option<&str>| {
             (ws_class_names.contains(name) || !stubs_base.classes.contains_key(name))
                 && callee.is_some_and(|callee| class_naming.contains(callee))
-        });
+        };
+        // The object of a call that creates its class is that class wherever it is kept.
+        let made: HashSet<&str> = ws_classes.iter()
+            .filter(|class| class.call_object.is_some() && !stubs_base.classes.contains_key(&class.name))
+            .map(|class| class.name.as_str())
+            .collect();
+        let (ws_globals, followed) = crate::annotations::settle_call_slots(
+            crate::annotations::settle_call_classes(ws_globals, names_class),
+            |class, callee| made.contains(class) && names_class(class, callee),
+            |global| ws_class_names.contains(global) || stubs_base.is_builtin_global(global),
+        );
+        let ws_globals = &*ws_globals;
+        let loses_object = |class: &ClassDecl| class.call_object.is_some_and(|object| !object.annotated && match object.kept {
+            crate::annotations::Kept::Followed => false,
+            crate::annotations::Kept::Slot => !followed.contains(&class.name),
+            crate::annotations::Kept::Lost => true,
+        } && made.contains(class.name.as_str()));
         let ws_classes = &*crate::annotations::apply_enum_calls(ws_classes, &returns_enum_paths);
         let ws_globals = &*crate::annotations::apply_enum_call_globals(ws_globals, &returns_enum_paths);
         let mut ctx = BuildOnStubsContext::new(stubs_base, implicit_protected_prefix);
@@ -2073,7 +2102,7 @@ impl PreResolvedGlobals {
         super::shared::drop_untyped_ctor_entries_typed_by_ancestors(
             ws_classes, &ctx.classes, &mut ctx.tables, &ctx.declared_class_fields, &mut ctx.field_locations,
         );
-        mark_scripted_frames_open(&mut ctx.tables, &ctx.classes, ws_classes);
+        mark_filled_classes_open(&mut ctx.tables, &ctx.classes, ws_classes, loses_object);
         ctx.settle_instance_tables();
         ctx.mark_callable_classes(callable_classes);
         ctx.build_global_entries(ws_globals, &class_field_paths);
@@ -2083,6 +2112,10 @@ impl PreResolvedGlobals {
         let method_stub_overrides = std::mem::take(&mut ctx.method_stub_overrides);
         let mut pg = ctx.finish(ws_classes, ws_globals);
         pg.returns_enum_paths = returns_enum_paths;
+        pg.call_made_classes = ws_classes.iter()
+            .filter(|class| class.call_object.is_some_and(|object| !object.annotated) && made.contains(class.name.as_str()))
+            .map(|class| class.name.clone())
+            .collect();
         // Record every workspace definition site per global/alias name (independent
         // of the name-dedup that registration applies) so go-to-definition can
         // offer all of them when a name is defined in more than one file.

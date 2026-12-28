@@ -16,7 +16,7 @@
 use crate::collections::{HashMap, HashSet};
 use crate::syntax::{NodeOrToken, SyntaxKind, SyntaxNode};
 use crate::types::*;
-use super::{Analysis, Ir};
+use super::{Analysis, Ir, NarrowTarget};
 
 /// The plain writes (`x = v`, `function x() end`) to one `local`, which
 /// `Analysis::local_writes` keys by the start of its declaration and its name.
@@ -268,10 +268,37 @@ impl<'a> Analysis<'a> {
             && !self.ir.class_def_symbols.contains_key(&sym)
     }
 
+    /// Whether what is known of `target` at `scope_idx` comes from the code around the
+    /// function it's read in: no guard or write of the function's own says it.
+    pub(super) fn is_outside_fact(&self, target: &NarrowTarget, scope_idx: ScopeIndex) -> bool {
+        for scope in self.ir.ancestor_scopes(scope_idx) {
+            if self.narrowing.has_fact(scope, target) {
+                return false;
+            }
+            if self.function_starts.contains_key(&scope) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether a read at `scope_idx` of version `ver` of `sym` is of an
+    /// [`Ir::rewritten_upvalues`] entry as the code around the function left it.
+    pub(super) fn reads_rewritten_upvalue(&self, sym: SymbolIndex, ver: usize, scope_idx: ScopeIndex) -> bool {
+        if self.ir.rewritten_upvalues.is_empty() || sym.is_external() {
+            return false;
+        }
+        let body = self.ir.ancestor_scopes(scope_idx).find(|s| self.function_starts.contains_key(s));
+        body.is_some_and(|body| self.ir.rewritten_upvalues.contains(&(body, sym))
+            && !self.ir.is_scope_eq_or_descendant(self.ir.sym(sym).versions[ver].created_in_scope, body)
+            && self.is_outside_fact(&NarrowTarget::Symbol(sym), scope_idx))
+    }
+
     /// Give the function whose body starts here an entry version of each local
     /// it reads from outside that the file writes where this function can't see
     /// it coming: in another function, or in the declaring one after this
-    /// function is created.
+    /// function is created. A parameter or annotated local so written is noted in
+    /// [`Ir::rewritten_upvalues`].
     pub(super) fn push_upvalue_entry_versions(&mut self, func_idx: FunctionIndex, body: SyntaxNode<'a>, body_scope: ScopeIndex) {
         if self.local_writes.is_empty() {
             return;
@@ -284,7 +311,7 @@ impl<'a> Analysis<'a> {
                 continue;
             }
             let Some(sym) = self.get_symbol(&SymbolIdentifier::Name(name.to_string()), body_scope) else { continue };
-            if !seen.insert(sym) || !self.is_plain_local(sym) {
+            if !seen.insert(sym) || sym.is_external() {
                 continue;
             }
             let prior = self.ir.version_for_scope(sym, body_scope);
@@ -294,7 +321,11 @@ impl<'a> Analysis<'a> {
             if local.writes.iter().any(|w| (w.func != local.decl_func || w.end > func_start)
                 && !(valued && w.start <= func_start && func_start < w.end))
             {
-                upvalues.push((sym, prior));
+                if self.is_plain_local(sym) {
+                    upvalues.push((sym, prior));
+                } else {
+                    self.ir.rewritten_upvalues.insert((body_scope, sym));
+                }
             }
         }
         for (sym, prior) in upvalues {

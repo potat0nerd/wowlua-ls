@@ -239,7 +239,7 @@ Fine-grained control over which diagnostics fire and at what severity:
 
 These diagnostics are off unless you explicitly enable them:
 
-`need-check-nil`, `nil-index`, `implicit-nil-return`, `invalid-op`, `unused-vararg`, `unused-function`, `incomplete-signature-doc`, `missing-param-annotation`, `missing-return-annotation`, `redundant-or`, `redundant-and`, `redundant-condition`, `non-boolean-condition`, `unnecessary-assert`, `unknown-callback-event`, `unknown-param-type`, `unknown-return-type`, `unknown-local-type`, `unknown-field-type`, `secret-any`, `index-any`, `call-any`
+`need-check-nil`, `nil-index`, `implicit-nil-return`, `invalid-op`, `unused-vararg`, `unused-function`, `incomplete-signature-doc`, `missing-param-annotation`, `missing-return-annotation`, `redundant-or`, `redundant-and`, `redundant-condition`, `non-boolean-condition`, `unnecessary-assert`, `unknown-callback-event`, `unknown-param-type`, `unknown-return-type`, `unknown-local-type`, `unknown-field-type`, `secret-any`, `index-any`, `call-any`, `invalid-format`, `invalid-pattern`, `expanded-argument`, `method-without-self`, `overwritten-global`, `loop-variable-assignment`, `modified-in-loop`, `infinite-loop`, `infinite-recursion`, `duplicate-condition`, `identical-branches`, `constant-comparison`, `falsy-ternary`, `self-assignment`, `nil-in-list`, `invalid-sort-comparator`, `discarded-pcall`, `unchecked-index`, `unknown-event`, `unknown-script`
 
 ### `addonRoot`
 

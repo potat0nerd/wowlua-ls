@@ -142,6 +142,10 @@ pub(super) fn merge_defclass_into_overlays(
                         existing.parents.push(parent.clone());
                     }
                 }
+                if let Some(object) = decl.call_object {
+                    let kept = existing.call_object.map_or(object.kept, |before| before.kept.max(object.kept));
+                    existing.call_object = Some(crate::annotations::CallObject { kept, ..object });
+                }
                 for sub in &decl.constraint_type_arg_subs {
                     if !existing.constraint_type_arg_subs.contains(sub) {
                         existing.constraint_type_arg_subs.push(sub.clone());
@@ -330,7 +334,13 @@ impl WorkspaceState {
         let defclass_decls: Vec<&ClassDecl> = self.ws_file_defclasses.values().flatten()
             .chain(xml_overlay_classes.iter())
             .collect();
+        let annotated: HashSet<String> = ws_classes_input.iter().map(|c| c.name.clone()).collect();
         let mut ws_classes = merge_defclass_into_overlays(ws_classes_input, &self.stub_scan.classes, defclass_decls);
+        crate::annotations::settle_call_objects(&mut ws_classes, &annotated, &ws_globals);
+        let mut addon_ns_class = self.ws_file_addon_ns_class.clone();
+        for (file, class) in crate::annotations::namespace_objects(self.ws_file_defclasses.values().flatten()) {
+            addon_ns_class.entry(file).or_insert(class);
+        }
 
         // Merge self-field scan results into classes and globals.
         // Typed + bare self-fields are added to ClassDecl.fields; funcall self-fields
@@ -361,7 +371,7 @@ impl WorkspaceState {
             file_roots: self.ws_file_globals.keys()
                 .filter_map(|file_path| Some((file_path.clone(), self.configs.addon_root_for(file_path)?.to_path_buf())))
                 .collect(),
-            class_names: self.configs.group_addon_ns_classes_by_root(&self.ws_file_addon_ns_class),
+            class_names: self.configs.group_addon_ns_classes_by_root(&addon_ns_class),
         });
 
         PreGlobalsInputs {
@@ -371,7 +381,7 @@ impl WorkspaceState {
             aliases: ws_aliases,
             events: ws_events,
             implicit_protected,
-            addon_ns_class: self.ws_file_addon_ns_class.clone(),
+            addon_ns_class,
             callable_classes: self.cached_callable_classes.clone(),
             callback_registries: self.ws_file_callback_registries.values().flatten().cloned().collect(),
             string_consts: self.ws_file_string_consts.values().flatten().cloned().collect(),

@@ -23,6 +23,7 @@ Quick reference for every annotation wowlua-ls supports. For detailed usage and 
 | `@class Name : A, B` | Multiple parent classes (comma-separated). | [Classes](/guide/classes#multiple-parents) |
 | `@class Name : A & B` | Multiple parent classes (intersection syntax). | [Classes](/guide/classes#multiple-parents) |
 | `@class Name : table<K, V>` | Class with dictionary key/value types. | [Classes](/guide/classes) |
+| `@class Name : number` | A name for a basic type, when the class has no fields: the same as [`@alias (opaque) Name number`](#opaque-aliases). | |
 | `@class (partial) Name` / `@class (exact) Name` | Accepted for compatibility; no effect. | [Classes](/guide/classes#partial-classes) |
 | `@class Name<T>` | Parameterized class. | [Generics](/guide/generics) |
 | `@class Name<T: Constraint>` | Parameterized class with type constraint. | [Generics](/guide/generics) |
@@ -324,6 +325,8 @@ lookupPlayer(getItemID())   -- ERROR: ItemID is not PlayerID
 - Different opaque aliases with the same inner type are **not** interchangeable (`ItemID` cannot be used as `PlayerID`)
 - Arithmetic and other operators unwrap to the inner type; results decay to the base type (`PlayerID + 1` produces `number`)
 - Hover displays the alias name, not the inner type
+
+`---@class PlayerID : number`, the way to name a type in LuaLS, declares an opaque alias as well. It works for `number`, `integer`, `string`, `boolean`, `function` and `thread`, in a class that has no fields and isn't declared on a table.
 
 Works with any inner type including string literal unions:
 

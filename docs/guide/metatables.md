@@ -115,6 +115,21 @@ local Counter = setmetatable({ n = 0 }, {
 local val = Counter() -- val: number
 ```
 
+The metatable can also be set in a statement of its own. Either way, other files can call the table too:
+
+```lua
+local _, ns = ...
+
+ns.Label = { prefix = "My addon: " }
+setmetatable(ns.Label, {
+    __call = function(self, text)
+        return self.prefix .. text
+    end
+})
+
+local label = ns.Label("ready") -- label: string
+```
+
 ## Operator metamethods
 
 Arithmetic operators check for metamethods and use their return types:

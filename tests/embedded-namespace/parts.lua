@@ -1,0 +1,3 @@
+local _, private = ...
+function private:OnNamespace() return 1 end
+private.value = 5

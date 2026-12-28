@@ -35,3 +35,19 @@ print(_G.GetText)
 local g = _G
 print(g.GetText)
 --      ^ refs: 31:14
+
+-- A parameter or a local named like a global is another variable than the one `_G`
+-- reaches: `_G.time` calls the game's function, and neither's references list the
+-- other's.
+local function refElapsed(time)
+    local now = _G.time()
+    local later = time + 1
+    return now, later
+end
+local date = "today"
+local refStamp = _G.date("%Y")
+local refDay = date
+-- One the file sets through `_G` itself is what it set, here a local's table.
+local RefShared = { size = 1 }
+_G.RefShared = RefShared
+local refSize = _G.RefShared.size

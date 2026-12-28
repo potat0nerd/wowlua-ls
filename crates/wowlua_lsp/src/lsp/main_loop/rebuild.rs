@@ -64,6 +64,7 @@ pub(super) fn global_semantic_eq(x: &ExternalGlobal, y: &ExternalGlobal) -> bool
         && x.assigned_call_local == y.assigned_call_local
         && x.through_local == y.through_local
         && x.through_callee == y.through_callee
+        && x.call_class == y.call_class
         && x.through_alias == y.through_alias
         && x.in_function == y.in_function
         // Constructor entries, ignoring their positional key ranges.
@@ -145,6 +146,7 @@ pub(super) fn class_semantic_eq(x: &ClassDecl, y: &ClassDecl) -> bool {
         && x.untyped_ctor_entries == y.untyped_ctor_entries
         && x.inferred_ctor_entries == y.inferred_ctor_entries
         && x.onload == y.onload
+        && x.call_object == y.call_object
         // The call's argument *values* are the members; their ranges are positional.
         && x.enum_call.as_ref().map(|c| (&c.callee, c.args.iter().map(|(v, _)| v).collect::<Vec<_>>()))
             == y.enum_call.as_ref().map(|c| (&c.callee, c.args.iter().map(|(v, _)| v).collect::<Vec<_>>()))
@@ -334,10 +336,11 @@ pub(super) fn update_file_scan(uri: &lsp_types::Uri, root: crate::syntax::Syntax
 
     let synth = ws.configs.correlated_return_overloads_for(&file_path);
     let ipp = ws.configs.implicit_protected_prefix_for(&file_path);
+    let addon_name = ws.configs.addon_name_for(&file_path);
     // Scan before changing anything, so a scan that panics leaves the workspace
     // with what the file was last scanned as.
     let Some((mut new_globals, addon_ns_class, new_prefixes, mut scan)) = contain(Some(&file_path), Task::Scan, || {
-        let (globals, addon_ns_class) = crate::annotations::scan_file_globals_with_synth(root, Some(&file_path), crate::annotations::CorrelatedReturns::from_enabled(synth), crate::annotations::ProtectedPrefix::from_enabled(ipp), ws.stub_pre_globals.creates_global_specs());
+        let (globals, addon_ns_class) = crate::annotations::scan_file_globals_with_synth(root, Some(&file_path), crate::annotations::CorrelatedReturns::from_enabled(synth), crate::annotations::ProtectedPrefix::from_enabled(ipp), ws.stub_pre_globals.creates_global_specs(), addon_name.as_deref());
         (globals, addon_ns_class, crate::annotations::scan_dynamic_global_prefixes(root), scan_all_annotations(root))
     }) else {
         return RebuildScope::None;

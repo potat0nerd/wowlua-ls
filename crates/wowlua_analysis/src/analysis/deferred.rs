@@ -224,6 +224,8 @@ pub struct DeferredSig {
     pub overloads: Vec<ResolvedOverload>,
     /// `Function::element_returns`.
     pub element_returns: Vec<usize>,
+    /// `Function::open_returns`.
+    pub open_returns: bool,
     /// The type the defining file's analysis gives each parameter no `@param`
     /// types, by position (`None`: annotated, a receiver the build typed, or no more
     /// than `any`; a call object's method's receiver is harvested).
@@ -294,6 +296,7 @@ enum ReadPart {
     Slot(SlotKey),
     /// A workspace class's fields its only Lua file harvests (`FileHarvest::classes`).
     ClassOf(String),
+    TableCall(TableIndex),
     /// One field of a class unit.
     Field(String),
     /// All of it: a class unit's fields.
@@ -311,6 +314,7 @@ impl ReadPart {
             ReadPart::FieldArgs(key) => fa.and_then(|h| h.field_args.get(key)) == fb.and_then(|h| h.field_args.get(key)),
             ReadPart::Slot(key) => fa.and_then(|h| h.slots.get(key)) == fb.and_then(|h| h.slots.get(key)),
             ReadPart::ClassOf(class) => fa.and_then(|h| h.classes.get(class)) == fb.and_then(|h| h.classes.get(class)),
+            ReadPart::TableCall(table) => fa.and_then(|h| h.table_calls.get(table)) == fb.and_then(|h| h.table_calls.get(table)),
             ReadPart::Field(field) => {
                 a.and_then(Harvest::class).and_then(|c| c.get(field)) == b.and_then(Harvest::class).and_then(|c| c.get(field))
             }
@@ -337,6 +341,9 @@ struct FileHarvest {
     /// The fields of each workspace class it is the only Lua file of
     /// ([`single_lua_file`]), as a harvest of the class gives them.
     classes: HashMap<String, ClassFields>,
+    /// What calling a workspace table runs, for each it gives a metatable with a
+    /// `__call`; a class's, for one it gives an instance of the class too.
+    table_calls: HashMap<TableIndex, Arc<crate::types::FunctionShape>>,
 }
 
 /// A class's harvested fields, by name: every field its files assign (absent:
@@ -865,6 +872,7 @@ impl Ir {
                 precise.return_annotations = sig.returns;
                 precise.overloads = sig.overloads;
                 precise.element_returns = sig.element_returns;
+                precise.open_returns = sig.open_returns;
             }
             self.overlay.insert(func_idx, precise);
         }
@@ -1833,6 +1841,7 @@ fn merge_records(per_file: Vec<Vec<ValueType>>) -> Vec<ValueType> {
     // Per field: its types, and how many records have it.
     let mut fields: Vec<(String, Vec<ValueType>, usize)> = Vec::new();
     let mut field_defs: Vec<(String, crate::types::ExternalLocation)> = Vec::new();
+    let mut call = None;
     let mut at = None;
     for ty in per_file.into_iter().flatten() {
         let ValueType::TableShape(shape) = ty else {
@@ -1849,7 +1858,8 @@ fn merge_records(per_file: Vec<Vec<ValueType>>) -> Vec<ValueType> {
             continue;
         }
         at.get_or_insert(out.len());
-        let shape = *shape;
+        let shape = Arc::unwrap_or_clone(shape);
+        call = call.or(shape.call);
         for (name, ty) in shape.fields {
             match fields.iter_mut().find(|(n, ..)| *n == name) {
                 Some((_, types, count)) => {
@@ -1874,8 +1884,9 @@ fn merge_records(per_file: Vec<Vec<ValueType>>) -> Vec<ValueType> {
         }
         (name, ValueType::make_union(types))
     }).collect();
-    let merged = ValueType::TableShape(Box::new(crate::types::TableShape::new_with_defs(fields, field_defs)));
-    out.insert(at.unwrap_or(0), merged);
+    let mut merged = crate::types::TableShape::new_with_defs(fields, field_defs);
+    merged.call = call;
+    out.insert(at.unwrap_or(0), ValueType::TableShape(Arc::new(merged)));
     out
 }
 
@@ -1886,13 +1897,13 @@ fn merge_records(per_file: Vec<Vec<ValueType>>) -> Vec<ValueType> {
 fn harvest_slots(
     ext: &Arc<PreResolvedGlobals>,
     path: &Path,
-    tree: &crate::syntax::tree::SyntaxTree,
+    writes: &[(crate::analysis::queries::WrittenSlot, crate::analysis::queries::SlotWrite, bool)],
     result: &crate::analysis::AnalysisResult,
     globals: &GlobalTables,
 ) -> HashMap<SlotKey, SlotValues> {
     use crate::analysis::queries::{SlotWrite, WrittenSlot};
     let mut slots: HashMap<SlotKey, SlotValues> = HashMap::default();
-    if ext.deferred_slot_fields.is_empty() && ext.deferred_slot_globals.is_empty() {
+    if writes.is_empty() {
         return slots;
     }
     let ir = &result.ir;
@@ -1904,13 +1915,13 @@ fn harvest_slots(
         .filter(|fi| !fi.expr.is_external() && !fi.extra_exprs.is_empty() && matches!(ir.expr(fi.expr), Expr::Literal(ValueType::Nil)))
         .map(|fi| fi.expr)
         .collect();
-    for (slot, value, ctor_entry) in result.slot_writes(tree, ext.slot_table_paths()) {
-        if matches!(value, SlotWrite::Value(v) if nil_initializers.contains(&v)) {
+    for (slot, value, ctor_entry) in writes {
+        if matches!(value, SlotWrite::Value(v) if nil_initializers.contains(v)) {
             continue;
         }
         let (key, global) = match slot {
             WrittenSlot::Field(table, field) => {
-                let Some(fi) = ext.try_table(table).and_then(|t| t.fields.get(&field)) else { continue };
+                let Some(fi) = ext.try_table(*table).and_then(|t| t.fields.get(field)) else { continue };
                 if !ext.deferred_slot_fields.contains_key(&fi.expr) {
                     continue;
                 }
@@ -1938,11 +1949,11 @@ fn harvest_slots(
         };
         let values = slots.entry(key).or_default();
         let value = match value {
-            SlotWrite::Value(value) => value,
+            SlotWrite::Value(value) => *value,
             // The type the author gives the write, as the file reads it, is the
             // slot's; one that doesn't cross files leaves the slot the scan's.
             SlotWrite::Declared(declared) => {
-                match declared.map(|ty| lift_local_type_to_ext_with(&ty, ir, ext, result, path, globals)).filter(|ty| !ty.contains_any()) {
+                match declared.as_ref().map(|ty| lift_local_type_to_ext_with(ty, ir, ext, result, path, globals)).filter(|ty| !ty.contains_any()) {
                     Some(ty) if !values.declared.contains(&ty) => values.declared.push(ty),
                     Some(_) => {}
                     None => values.annotated = true,
@@ -1968,7 +1979,7 @@ fn harvest_slots(
             // An empty table a constructor holds there that the file leaves empty
             // (`App = { Store = {} }`, `App.Store = CreateStore()` elsewhere) says
             // nothing of what the slot holds.
-            Some(ValueType::Table(Some(idx))) if ctor_entry && !idx.is_external() && ir.table(idx).is_shapeless() => {}
+            Some(ValueType::Table(Some(idx))) if *ctor_entry && !idx.is_external() && ir.table(idx).is_shapeless() => {}
             // A map whose elements the file reads as unknown (nothing types them) is
             // a plain `table` there; a list's constructor types its elements.
             Some(ValueType::Table(Some(idx)))
@@ -2071,9 +2082,10 @@ fn drop_defined_members(members: &mut Vec<ValueType>, instance: TableIndex, ext:
         .is_some_and(|fi| matches!(ext.expr(fi.expr), Expr::FunctionDef(_)));
     members.retain_mut(|member| {
         if let ValueType::TableShape(shape) = member {
+            let shape = Arc::make_mut(shape);
             shape.fields.retain(|(name, _)| !defined(name));
             shape.field_defs.retain(|(name, _)| !defined(name));
-            !shape.fields.is_empty() || shape.value_type.is_some()
+            !shape.is_empty()
         } else {
             *member != ValueType::Table(None)
         }
@@ -2911,7 +2923,7 @@ fn nil_entries_declared(ty: &ValueType) -> ValueType {
                     *t = ValueType::Any;
                 }
             }
-            ValueType::TableShape(Box::new(shape))
+            ValueType::TableShape(Arc::new(shape))
         }
         ValueType::Union(members) => ValueType::make_union(members.iter().map(nil_entries_declared).collect()),
         _ => ty.clone(),
@@ -2945,14 +2957,14 @@ fn with_record_fields(ty: ValueType, fields: &[(String, ValueType)]) -> ValueTyp
     }
     match ty {
         ValueType::TableShape(shape) if shape.filled || (shape.value_type.is_none() && shape.key_type.is_none()) => {
-            let mut shape = *shape;
+            let mut shape = Arc::unwrap_or_clone(shape);
             for (name, field_ty) in fields {
                 if shape.field(name).is_none() {
                     shape.fields.push((name.clone(), field_ty.clone()));
                 }
             }
             shape.fields.sort_by(|a, b| a.0.cmp(&b.0));
-            ValueType::TableShape(Box::new(shape))
+            ValueType::TableShape(Arc::new(shape))
         }
         ValueType::Union(members) => ValueType::make_union(members.into_iter().map(|m| with_record_fields(m, fields)).collect()),
         other => other,
@@ -2974,10 +2986,10 @@ pub(crate) fn holds_elements(ty: &ValueType) -> bool {
 fn with_dynamic_elements(ty: ValueType, elements: &ValueType) -> ValueType {
     match ty {
         ValueType::TableShape(shape) if shape.value_type.is_none() && shape.key_type.is_none() => {
-            let mut shape = *shape;
+            let mut shape = Arc::unwrap_or_clone(shape);
             shape.key_type = Some(Box::new(ValueType::String(None)));
             shape.value_type = Some(Box::new(elements.clone()));
-            ValueType::TableShape(Box::new(shape))
+            ValueType::TableShape(Arc::new(shape))
         }
         ValueType::Union(members) => ValueType::make_union(members.into_iter().map(|m| with_dynamic_elements(m, elements)).collect()),
         other => other,
@@ -3133,8 +3145,22 @@ fn harvest_class(
     (fields, siblings)
 }
 
-/// Analyze `path` — its open-buffer content if the editor has one, else the file on
-/// disk — the way harvests and discovery do. `None` if it can't be read.
+/// The text of `path`: its open-buffer content if the editor has one, else the file
+/// on disk. `None` if it can't be read.
+fn file_text(ext: &PreResolvedGlobals, path: &Path) -> Option<String> {
+    let unsaved = ext
+        .document_overrides
+        .read()
+        .ok()
+        .and_then(|docs| docs.get(path).cloned());
+    match unsaved {
+        Some(text) => Some(text),
+        None => crate::syntax::read_source_file(path).ok(),
+    }
+}
+
+/// Analyze `path` ([`file_text`]) the way harvests and discovery do. `None` if it
+/// can't be read.
 fn analyze_file(
     ext: &Arc<PreResolvedGlobals>,
     path: &Path,
@@ -3147,16 +3173,7 @@ fn analyze_file(
     if harvests.failed.read().is_ok_and(|failed| failed.contains(path)) {
         return None;
     }
-    // Prefer in-memory document content (unsaved editor buffer) over disk.
-    let text = ext
-        .document_overrides
-        .read()
-        .ok()
-        .and_then(|docs| docs.get(path).cloned());
-    let text = match text {
-        Some(t) => t,
-        None => crate::syntax::read_source_file(path).ok()?,
-    };
+    let text = file_text(ext, path)?;
 
     // Build per-file AnalysisConfig from project configs if available,
     // otherwise use defaults. The key settings are `correlated_return_overloads`
@@ -3215,13 +3232,132 @@ fn file_harvest(
     accumulate_class_fields_in_file(ext, path, tree, result, &mut acc);
     let mut classes = gate_class_fields(ext, &[(path.to_path_buf(), Arc::new(acc))]);
     classes.retain(|class, _| single_lua_file(ext, class) == Some(path));
+    let writes = if ext.deferred_slot_fields.is_empty() && ext.deferred_slot_globals.is_empty() {
+        Vec::new()
+    } else {
+        result.slot_writes(tree, ext.slot_table_paths())
+    };
     FileHarvest {
         sigs: harvest_sigs(ext, path, result, &globals),
         call_globals: harvest_call_globals(ext, path, tree, result, &globals),
         call_fields: harvest_call_fields(ext, path, tree, result, &globals),
         field_args: harvest_field_args(ext, path, result, &globals),
-        slots: harvest_slots(ext, path, tree, result, &globals),
+        slots: harvest_slots(ext, path, &writes, result, &globals),
         classes,
+        table_calls: harvest_table_calls(ext, path, tree, &writes, result, &globals),
+    }
+}
+
+/// See [`FileHarvest::table_calls`].
+fn harvest_table_calls(
+    ext: &Arc<PreResolvedGlobals>,
+    path: &Path,
+    tree: &crate::syntax::tree::SyntaxTree,
+    writes: &[(crate::analysis::queries::WrittenSlot, crate::analysis::queries::SlotWrite, bool)],
+    result: &crate::analysis::AnalysisResult,
+    globals: &GlobalTables,
+) -> HashMap<TableIndex, Arc<crate::types::FunctionShape>> {
+    use crate::analysis::queries::{slot_table, SlotWrite};
+    let ir = &result.ir;
+    let mut calls: HashMap<TableIndex, Arc<crate::types::FunctionShape>> = HashMap::default();
+    let mut add = |table: TableIndex, shape: Option<crate::types::FunctionShape>| {
+        calls.entry(table).or_insert_with(|| Arc::new(shape.unwrap_or_else(any_call)));
+    };
+    let mut unnamed: Vec<TableIndex> = Vec::new();
+    for (idx, info) in ir.local_tables().filter(|&(idx, _)| has_metatable_call(ir, idx)) {
+        match info.class_name.as_ref().and_then(|name| ext.classes.get(name)) {
+            Some(&class) => add(class, lift_table_call(idx, ir, ext, 0, Some(result), &mut LiftGuard::new(globals, Some(path)))),
+            None => unnamed.push(idx),
+        }
+    }
+    if !unnamed.is_empty() {
+        for (idx, table) in result.cross_file_tables(tree, ext.slot_table_paths(), &unnamed) {
+            add(table, lift_table_call(idx, ir, ext, 0, Some(result), &mut LiftGuard::new(globals, Some(path))));
+        }
+    }
+    let mut given: Vec<(TableIndex, FunctionIndex)> = ir.metatable_calls.iter()
+        .filter(|(table, _)| table.is_external())
+        .map(|(&table, &func)| (table, func))
+        .collect();
+    given.sort_unstable();
+    for (table, func) in given {
+        add(table, lift_func_to_shape(func, 1, ir, ext, 0, Some(result), &mut LiftGuard::new(globals, Some(path))));
+    }
+    // A value the file writes where other files write fields, which the build makes a
+    // table for them: what calling that value runs, not the table.
+    for (slot, write, _) in writes {
+        if let SlotWrite::Value(value) = write
+            && let Some(table) = slot_table(ext, slot).filter(|&t| ext.table(t).class_name.is_none())
+            && let Some(call) = written_call(result.resolve_expr_type(*value).as_ref())
+        {
+            calls.entry(table).or_insert(call);
+        }
+    }
+    calls
+}
+
+/// What calling a value of type `ty` runs, as far as the file writing it says: for one
+/// it knows nothing of, or a userdata, whose metatable is set out of sight, anything.
+/// `None` where it can't be called, and for a table the file builds.
+fn written_call(ty: Option<&ValueType>) -> Option<Arc<crate::types::FunctionShape>> {
+    match ty {
+        None | Some(ValueType::Any | ValueType::TypeVariable(_) | ValueType::Userdata | ValueType::Function(_)) => {
+            Some(Arc::new(any_call()))
+        }
+        Some(ty @ (ValueType::FunctionSig(_) | ValueType::TableShape(_))) => ty.inline_call().cloned(),
+        Some(ValueType::Union(members) | ValueType::Intersection(members)) => members.iter().find_map(|m| written_call(Some(m))),
+        Some(ValueType::OpaqueAlias(_, inner)) => written_call(Some(inner)),
+        Some(_) => None,
+    }
+}
+
+/// What calling the workspace table `table` runs, where a file gives it (or an
+/// instance of it, a class) a metatable with a `__call`, or writes a value that can be
+/// called there: asked of the files writing it, and of those declaring a class that
+/// mention a `__call`, which are added to `deps`.
+fn workspace_table_call(
+    ext: &Arc<PreResolvedGlobals>,
+    table: TableIndex,
+    deps: &mut HashSet<PathBuf>,
+) -> Option<Arc<crate::types::FunctionShape>> {
+    let info = ext.try_table(table)?;
+    let mut paths: Vec<&PathBuf> = match &info.class_name {
+        Some(name) => ext.class_locations_for_name(name).iter().map(|loc| &loc.path)
+            .chain(ext.deferred_class_field_paths.get(name).into_iter().flatten())
+            .collect(),
+        None => crate::analysis::queries::table_locations(ext, table).into_iter().map(|loc| &loc.path).collect(),
+    };
+    paths.sort_unstable();
+    paths.dedup();
+    paths.into_iter()
+        .filter(|path| info.class_name.is_none() || file_text(ext, path).is_some_and(|text| text.contains("__call")))
+        .find_map(|path| {
+            deps.insert(path.clone());
+            read_unit(ext, Unit::File(path.clone()), ReadPart::TableCall(table), |h| h.file().and_then(|f| f.table_calls.get(&table).cloned())).flatten()
+        })
+}
+
+impl Ir {
+    /// See [`workspace_table_call`], for a table the file reads: another file's, or
+    /// its own view of a class. Asked once per table.
+    pub(crate) fn resolve_workspace_table_call(&mut self, table: TableIndex) -> Option<Arc<crate::types::FunctionShape>> {
+        let table = self.workspace_table(table)?;
+        if let Some(call) = self.workspace_table_calls.get(&table) {
+            return call.clone();
+        }
+        let ext = Arc::clone(&self.ext);
+        let call = workspace_table_call(&ext, table, &mut self.deferred_dep_files);
+        self.workspace_table_calls.insert(table, call.clone());
+        call
+    }
+
+    /// The workspace's table for `table`: itself, or the class it is this file's
+    /// view of.
+    pub(crate) fn workspace_table(&self, table: TableIndex) -> Option<TableIndex> {
+        if table.is_external() {
+            return Some(table);
+        }
+        self.ext.classes.get(self.table(table).class_name.as_ref()?).copied()
     }
 }
 
@@ -3307,7 +3443,9 @@ fn harvest_sigs(
                                 return ValueType::Any;
                             }
                             let holders = returned_holders(result, local_idx, slot);
-                            wrap_overlay_shape(&t, lifted, result, ext, &holders, path, globals)
+                            wrap_overlay_shape(&t, lifted, result, ext, &holders, path, &mut |ty| {
+                                lift_local_type_to_ext_with(ty, ir, ext, result, path, globals)
+                            })
                         })
                         .collect();
                     // Lift the engine-synthesized overloads (precise correlated
@@ -3321,7 +3459,9 @@ fn harvest_sigs(
                     let element_returns = (0..returns.len())
                         .filter(|&slot| crate::diagnostics::returns_element(result, local_idx, slot, 0))
                         .collect();
-                    DeferredSig { returns, overloads, element_returns, ..sig }
+                    let open_returns = !local.rets.is_empty()
+                        && crate::diagnostics::body_return_count(result, local_idx).is_none_or(|count| count > returns.len());
+                    DeferredSig { returns, overloads, element_returns, open_returns, ..sig }
                 }
                 // No matching function in the re-analyzed file (shouldn't happen, but
                 // be safe): keep the coarse values so we don't re-analyze repeatedly.
@@ -3490,7 +3630,9 @@ fn harvest_call_globals(
                 holders.insert(local);
             }
             let lifted = lift_local_type_to_ext_with(&ty, ir, ext, result, path, globals);
-            Some(wrap_overlay_shape(&ty, lifted, result, ext, &holders, path, globals))
+            Some(wrap_overlay_shape(&ty, lifted, result, ext, &holders, path, &mut |ty| {
+                lift_local_type_to_ext_with(ty, ir, ext, result, path, globals)
+            }))
         })
         .filter(|t| !t.contains_any());
         harvested.insert(sym_idx, resolved);
@@ -4135,8 +4277,9 @@ impl CarriedFields {
                 shape.value_type = record.value_type.clone();
                 shape.filled = record.filled;
                 shape.elements_by_key = record.elements_by_key.clone();
+                shape.call = record.call.clone();
             }
-            return ValueType::TableShape(Box::new(shape));
+            return ValueType::TableShape(Arc::new(shape));
         }
         let members: &[ValueType] = match &ty {
             ValueType::Table(Some(_)) => std::slice::from_ref(&ty),
@@ -4187,8 +4330,9 @@ impl CarriedFields {
             fields.extend(own.fields.iter().cloned());
             field_defs.extend(own.field_defs.iter().cloned());
         }
-        let shape = crate::types::TableShape::new_with_defs(fields, field_defs);
-        kept.push(ValueType::TableShape(Box::new(shape)));
+        let mut shape = crate::types::TableShape::new_with_defs(fields, field_defs);
+        shape.call = own.and_then(|own| own.call.clone());
+        kept.push(ValueType::TableShape(Arc::new(shape)));
         ValueType::Intersection(kept)
     }
 }
@@ -4400,7 +4544,10 @@ fn resolve_alias_root(ir: &Ir, mut sym: SymbolIndex) -> SymbolIndex {
 pub(crate) fn carried_return_type(result: &crate::analysis::AnalysisResult, func: FunctionIndex, slot: usize, ty: &ValueType) -> Option<ValueType> {
     let path = result.ir.file_path.as_deref()?;
     let holders = returned_holders(result, func, slot);
-    let wrapped = wrap_overlay_shape(ty, ty.clone(), result, &result.ir.ext, &holders, path, &GlobalTables::default());
+    let globals = GlobalTables::default();
+    let wrapped = wrap_overlay_shape(ty, ty.clone(), result, &result.ir.ext, &holders, path, &mut |ty| {
+        lift_local_type_to_ext_with(ty, &result.ir, &result.ir.ext, result, path, &globals)
+    });
     (wrapped != *ty).then_some(wrapped)
 }
 
@@ -4484,7 +4631,7 @@ fn collect_value_holders(
 /// (each carrying the fields); `lifted` is its ext-space lift;
 /// `holders` are the locals the value is held in ([`returned_holders`]) and
 /// `def_path` its defining file. Returns `lifted` unchanged when there are no
-/// carryable fields.
+/// carryable fields. `lift` takes a field's type to ext space.
 ///
 /// **Per-*instance* narrowing.** The fields come from the per-assignment
 /// `field_assignments` log, filtered to those written through one of the
@@ -4501,7 +4648,7 @@ fn wrap_overlay_shape(
     ext: &PreResolvedGlobals,
     holders: &HashSet<SymbolIndex>,
     def_path: &Path,
-    globals: &GlobalTables,
+    lift: &mut dyn FnMut(&ValueType) -> ValueType,
 ) -> ValueType {
     // A nilable instance (`T?`, an implicit `nil` return beside it) carries its fields
     // as `T` does.
@@ -4509,7 +4656,7 @@ fn wrap_overlay_shape(
         && let [only] = members.iter().filter(|m| !matches!(m, ValueType::Nil)).collect::<Vec<_>>().as_slice()
         && members.len() == 2
     {
-        let wrapped = wrap_overlay_shape(only, lifted.strip_nil(), result, ext, holders, def_path, globals);
+        let wrapped = wrap_overlay_shape(only, lifted.strip_nil(), result, ext, holders, def_path, lift);
         return ValueType::make_union(vec![wrapped, ValueType::Nil]);
     }
     // The tables a write through the value lands on: its class, or the members of
@@ -4563,7 +4710,7 @@ fn wrap_overlay_shape(
             continue;
         }
         let Some(ty) = result.resolve_expr_type(fa.actual_expr) else { continue };
-        let lifted_ty = lift_local_type_to_ext_with(&ty, ir, ext, result, def_path, globals);
+        let lifted_ty = lift(&ty);
         let Some(site_ty) = CarriedFields::site_type(&ty, lifted_ty) else { continue };
         carried.add(&fa.field_name, site_ty, || {
             crate::types::ExternalLocation::analyzed(def_path.to_path_buf(), fa.ident_start, fa.ident_end, ir.source_hash)
@@ -4890,12 +5037,14 @@ fn lift_local_type_to_ext_depth(
                 let elements_by_key = info.elements_by_key.as_ref().map(|elements| Box::new(crate::types::ElementsByKey(
                     elements.0.iter().map(|(kinds, ty)| (*kinds, lift_local_type_to_ext_depth(ty, ir, ext, depth + 1, res, guard))).collect(),
                 )));
+                let call = lift_table_call(*idx, ir, ext, depth, res, guard);
                 guard.tables_on_path.pop();
                 let mut shape = crate::types::TableShape::new_container(fields, lowered_key, lowered_val);
                 shape.field_defs = local_field_defs(ir, *idx, &names, guard.path);
                 shape.elements_by_key = elements_by_key;
+                shape.call = call.map(Arc::new);
                 shape.filled = ir.write_keyed_tables.contains(idx);
-                ValueType::TableShape(Box::new(shape))
+                ValueType::TableShape(Arc::new(shape))
             } else if !info.fields.is_empty() && info.array_fields.is_empty() {
                 // Anonymous record (named fields, no class name, no container
                 // element type): carry each field's resolved type inline as a
@@ -4926,11 +5075,13 @@ fn lift_local_type_to_ext_depth(
                     .iter()
                     .map(|&name| (name.clone(), lift_field_type(&info.fields[name], ir, ext, depth, res, guard)))
                     .collect();
+                let call = lift_table_call(*idx, ir, ext, depth, res, guard);
                 guard.tables_on_path.pop();
                 let field_defs = local_field_defs(ir, *idx, &names, guard.path);
                 let mut shape = crate::types::TableShape::new_with_defs(fields, field_defs);
                 shape.closed = ir.is_closed_record(*idx);
-                let own = ValueType::TableShape(Box::new(shape));
+                shape.call = call.map(Arc::new);
+                let own = ValueType::TableShape(Arc::new(shape));
                 // A classless call's object (`local Derived = CreateFromMixins(Base)`
                 // with methods of its own, `Ir::call_object_type`) holds what is
                 // defined through it and reads the rest from the tables it copies:
@@ -4950,6 +5101,15 @@ fn lift_local_type_to_ext_depth(
                 if members.len() == 1 { members.remove(0) } else { ValueType::Intersection(members) }
             } else if info.is_shapeless() {
                 ValueType::Table(None)
+            } else if info.metatable_index.is_none()
+                && info.parent_classes.is_empty()
+                && !guard.tables_on_path.contains(idx)
+                && let Some(call) = lift_table_call(*idx, ir, ext, depth, res, guard)
+            {
+                // Nothing is known of the table but that it can be called.
+                let mut shape = crate::types::TableShape::new(Vec::new());
+                shape.call = Some(Arc::new(call));
+                ValueType::TableShape(Arc::new(shape))
             } else {
                 ValueType::Any
             }
@@ -4962,7 +5122,7 @@ fn lift_local_type_to_ext_depth(
                 // a table doesn't absorb.
                 for (member, l) in members.iter().zip(lifted.iter_mut()) {
                     if *l == ValueType::Table(None) && matches!(member, ValueType::Table(Some(idx)) if !idx.is_external()) {
-                        *l = ValueType::TableShape(Box::new(crate::types::TableShape::new(Vec::new())));
+                        *l = ValueType::TableShape(Arc::new(crate::types::TableShape::new(Vec::new())));
                     }
                 }
                 if absorbs_tables(&lifted) {
@@ -5025,9 +5185,9 @@ fn lift_local_type_to_ext_depth(
                 return ValueType::Function(None);
             }
             guard.funcs_on_path.push(*idx);
-            let shape = lift_local_func_to_shape(idx.val(), ir, ext, depth, res, guard);
+            let shape = lift_func_to_shape(*idx, 0, ir, ext, depth, res, guard);
             guard.funcs_on_path.pop();
-            shape.map_or(ValueType::Function(None), |s| ValueType::FunctionSig(Box::new(s)))
+            shape.map_or(ValueType::Function(None), |s| ValueType::FunctionSig(Arc::new(s)))
         }
         // Unbound type variables have no meaning in the caller's context, but for
         // the generics of the signature lifted.
@@ -5096,7 +5256,46 @@ fn lift_instance(
         .collect();
     guard.tables_on_path.pop();
     let shape = crate::types::TableShape::new_with_defs(fields, local_field_defs(ir, idx, &names, guard.path));
-    ValueType::Intersection(vec![class, ValueType::TableShape(Box::new(shape))])
+    ValueType::Intersection(vec![class, ValueType::TableShape(Arc::new(shape))])
+}
+
+/// Whether the metatable the analyzed file gives its table `idx` has a `__call`.
+fn has_metatable_call(ir: &Ir, idx: TableIndex) -> bool {
+    let info = ir.table(idx);
+    info.call_func_is_metamethod || info.metatable.is_some_and(|mt| ir.get_field(mt, "__call").is_some())
+}
+
+/// The signature of a call nothing is known of.
+fn any_call() -> crate::types::FunctionShape {
+    crate::types::FunctionShape { params: Vec::new(), returns: Vec::new(), is_vararg: true }
+}
+
+/// What calling the analyzed file's table `idx` runs, in ext space
+/// ([`crate::types::TableShape::call`]): `None` for one no metatable makes callable,
+/// [`any_call`] for a `__call` the file can't tell (a parameter) or one past the
+/// lift's bounds.
+fn lift_table_call(
+    idx: TableIndex,
+    ir: &Ir,
+    ext: &PreResolvedGlobals,
+    depth: usize,
+    res: Option<&crate::analysis::AnalysisResult>,
+    guard: &mut LiftGuard<'_>,
+) -> Option<crate::types::FunctionShape> {
+    if !has_metatable_call(ir, idx) {
+        return None;
+    }
+    let info = ir.table(idx);
+    let shape = match info.call_func.filter(|_| info.call_func_is_metamethod) {
+        Some(func) if depth < LIFT_MAX_DEPTH && !guard.funcs_on_path.contains(&func) => {
+            guard.funcs_on_path.push(func);
+            let shape = lift_func_to_shape(func, 1, ir, ext, depth, res, guard);
+            guard.funcs_on_path.pop();
+            shape
+        }
+        _ => None,
+    };
+    Some(shape.unwrap_or_else(any_call))
 }
 
 /// Where the analyzed file `path` defines the fields `names` of its table `idx`,
@@ -5118,13 +5317,15 @@ fn local_field_defs(ir: &Ir, idx: TableIndex, names: &[&String], path: Option<&P
         .collect()
 }
 
-/// Build an inline [`crate::types::FunctionShape`] from a local function index,
-/// lifting each parameter and return type into ext space. Used by the lift so a
-/// deferred function that returns a local function carries the precise callable
-/// signature cross-file instead of decaying to bare `function`. `None` when its
-/// params and returns don't fit the remaining budget.
-fn lift_local_func_to_shape(
-    local_idx: usize,
+/// Build an inline [`crate::types::FunctionShape`] from a function the analyzed file
+/// defines, lifting each parameter past the first `skip` and each return type into
+/// ext space. Used by the lift so a deferred function that returns a local function
+/// carries the precise callable signature cross-file instead of decaying to bare
+/// `function`, and for the `__call` of a callable table. `None` when its params and
+/// returns don't fit the remaining budget.
+fn lift_func_to_shape(
+    idx: FunctionIndex,
+    skip: usize,
     ir: &Ir,
     ext: &PreResolvedGlobals,
     depth: usize,
@@ -5132,21 +5333,23 @@ fn lift_local_func_to_shape(
     guard: &mut LiftGuard<'_>,
 ) -> Option<crate::types::FunctionShape> {
     use crate::types::{ShapeParam, SymbolIdentifier};
-    let func = &ir.functions[local_idx];
+    let func = ir.func(idx);
     let inferred;
-    let raw_returns: &[ValueType] = if func.return_annotations.is_empty() {
+    let returns_body_values = func.return_annotations.is_empty();
+    let raw_returns: &[ValueType] = if returns_body_values {
         inferred = inferred_returns_from_ir(ir, func);
         &inferred
     } else {
         &func.return_annotations
     };
-    if !guard.reserve(func.args.len() + raw_returns.len()) {
+    if !guard.reserve(func.args.len().saturating_sub(skip) + raw_returns.len()) {
         return None;
     }
     let params = func
         .args
         .iter()
         .enumerate()
+        .skip(skip)
         .map(|(i, &arg)| {
             let name = match &ir.sym(arg).id {
                 SymbolIdentifier::Name(n) => n.clone(),
@@ -5164,10 +5367,21 @@ fn lift_local_func_to_shape(
             ShapeParam { name, ty, optional }
         })
         .collect();
+    // What the function builds and returns carries what it writes on it, as the
+    // returns of a function other files know by its definition do (`harvest_sigs`).
+    let in_return = std::mem::replace(&mut guard.returned, true);
     let returns = raw_returns
         .iter()
-        .map(|t| lift_local_type_to_ext_depth(t, ir, ext, depth + 1, res, guard))
+        .enumerate()
+        .map(|(slot, t)| {
+            let lifted = lift_local_type_to_ext_depth(t, ir, ext, depth + 1, res, guard);
+            let (Some(result), Some(path), true) = (res, guard.path, returns_body_values) else { return lifted };
+            wrap_overlay_shape(t, lifted, result, ext, &returned_holders(result, idx, slot), path, &mut |ty| {
+                if guard.reserve(1) { lift_local_type_to_ext_depth(ty, ir, ext, depth + 1, res, guard) } else { ValueType::Any }
+            })
+        })
         .collect();
+    guard.returned = in_return;
     Some(crate::types::FunctionShape { params, returns, is_vararg: func.is_vararg })
 }
 

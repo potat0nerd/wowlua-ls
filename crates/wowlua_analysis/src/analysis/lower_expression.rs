@@ -966,6 +966,9 @@ impl<'a> Analysis<'a> {
             let tok_start = u32::from(token.text_range().start());
             self.symbol_version_at.insert(tok_start, version_idx);
             let sym_ref = self.ir.push_expr(Expr::SymbolRef(symbol_idx, version_idx));
+            if self.reads_rewritten_upvalue(symbol_idx, version_idx, scope_idx) {
+                self.ir.outside_facts.insert(sym_ref);
+            }
             self.sym_ref_sites.entry(symbol_idx).or_default().push((sym_ref, tok_start));
             if !symbol_idx.is_external()
                 && self.ir.sym(symbol_idx).scope_idx == ScopeIndex(0)
@@ -1066,30 +1069,43 @@ impl<'a> Analysis<'a> {
             // Build the full chain from root symbol through all intermediate fields.
             if let Some((sym_idx, mut chain)) = self.ir.extract_field_chain(base_expr_id) {
                 chain.push(field_token.text().to_string());
-                if let Some(guard_vt) = self.get_field_type_narrowing(sym_idx, &chain, scope_idx).cloned() {
-                    return self.ir.push_expr(Expr::TypeFilter(expr_id, guard_vt));
-                } else if let Some(strip_vt) = self.get_field_type_stripping(sym_idx, &chain, scope_idx).cloned() {
-                    let stripped = self.ir.push_expr(Expr::CastRemove(expr_id, strip_vt));
-                    // Also apply falsy/nil narrowing if both are active (e.g. elseif chain
-                    // strips literals AND the final branch has a truthiness guard).
-                    if self.is_field_falsy_narrowed(sym_idx, &chain, scope_idx) {
-                        return self.ir.push_expr(Expr::StripFalsy(stripped));
-                    } else if self.is_field_chain_narrowed(sym_idx, &chain, scope_idx) {
-                        return self.ir.push_expr(Expr::StripNil(stripped));
-                    }
-                    return stripped;
-                } else if self.is_field_falsy_narrowed(sym_idx, &chain, scope_idx) {
-                    return self.ir.push_expr(Expr::StripFalsy(expr_id));
-                } else if self.is_field_chain_narrowed(sym_idx, &chain, scope_idx) {
-                    return self.ir.push_expr(Expr::StripNil(expr_id));
-                } else if let Some(rhs_id) = self.get_field_assignment_narrow_rhs(sym_idx, &chain, scope_idx) {
-                    return self.ir.push_expr(Expr::AssignNarrow { inner: expr_id, rhs: rhs_id });
-                }
+                return self.narrow_field_read(expr_id, sym_idx, chain, scope_idx);
             }
             expr_id
         } else {
             base_expr_id
         }
+    }
+
+    /// The read `expr` of the field `chain` of `sym_idx`, as the guards and writes in
+    /// effect at `scope_idx` narrow it.
+    fn narrow_field_read(&mut self, expr: ExprId, sym_idx: SymbolIndex, chain: Vec<String>, scope_idx: ScopeIndex) -> ExprId {
+        let narrowed = if let Some(guard_vt) = self.get_field_type_narrowing(sym_idx, &chain, scope_idx).cloned() {
+            self.ir.push_expr(Expr::TypeFilter(expr, guard_vt))
+        } else if let Some(strip_vt) = self.get_field_type_stripping(sym_idx, &chain, scope_idx).cloned() {
+            let stripped = self.ir.push_expr(Expr::CastRemove(expr, strip_vt));
+            // Also apply falsy/nil narrowing if both are active (e.g. elseif chain
+            // strips literals AND the final branch has a truthiness guard).
+            if self.is_field_falsy_narrowed(sym_idx, &chain, scope_idx) {
+                self.ir.push_expr(Expr::StripFalsy(stripped))
+            } else if self.is_field_chain_narrowed(sym_idx, &chain, scope_idx) {
+                self.ir.push_expr(Expr::StripNil(stripped))
+            } else {
+                stripped
+            }
+        } else if self.is_field_falsy_narrowed(sym_idx, &chain, scope_idx) {
+            self.ir.push_expr(Expr::StripFalsy(expr))
+        } else if self.is_field_chain_narrowed(sym_idx, &chain, scope_idx) {
+            self.ir.push_expr(Expr::StripNil(expr))
+        } else if let Some(rhs) = self.get_field_assignment_narrow_rhs(sym_idx, &chain, scope_idx) {
+            self.ir.push_expr(Expr::AssignNarrow { inner: expr, rhs })
+        } else {
+            return expr;
+        };
+        if self.is_outside_fact(&NarrowTarget::Field(sym_idx, chain), scope_idx) {
+            self.ir.outside_facts.insert(expr);
+        }
+        narrowed
     }
 
     /// Check if a syntax node is a NameRef for `_G`.
@@ -1107,7 +1123,7 @@ impl<'a> Analysis<'a> {
         if let Some(g_sym) = self.get_symbol(&SymbolIdentifier::Name("_G".to_string()), scope_idx) {
             self.referenced_symbols.insert(g_sym);
         }
-        if let Some(symbol_idx) = self.get_symbol(&SymbolIdentifier::Name(name.to_string()), scope_idx) {
+        if let Some(symbol_idx) = self.ir.g_field_symbol(name, scope_idx, &self.explicit_globals) {
             self.referenced_symbols.insert(symbol_idx);
             let version_idx = self.ir.version_for_scope(symbol_idx, scope_idx);
             self.symbol_version_at.insert(name_token_start, version_idx);
@@ -1195,24 +1211,7 @@ impl<'a> Analysis<'a> {
         if let Some(ref field_name) = narrowing_field_name
             && let Some((sym_idx, mut chain)) = self.ir.extract_field_chain(base) {
                 chain.push(field_name.clone());
-                if let Some(guard_vt) = self.get_field_type_narrowing(sym_idx, &chain, scope_idx).cloned() {
-                    return self.ir.push_expr(Expr::TypeFilter(bracket_expr, guard_vt));
-                } else if let Some(strip_vt) = self.get_field_type_stripping(sym_idx, &chain, scope_idx).cloned() {
-                    let stripped = self.ir.push_expr(Expr::CastRemove(bracket_expr, strip_vt));
-                    if self.is_field_falsy_narrowed(sym_idx, &chain, scope_idx) {
-                        return self.ir.push_expr(Expr::StripFalsy(stripped));
-                    } else if self.is_field_chain_narrowed(sym_idx, &chain, scope_idx) {
-                        return self.ir.push_expr(Expr::StripNil(stripped));
-                    }
-                    return stripped;
-                } else if self.is_field_falsy_narrowed(sym_idx, &chain, scope_idx) {
-                    return self.ir.push_expr(Expr::StripFalsy(bracket_expr));
-                } else if self.is_field_chain_narrowed(sym_idx, &chain, scope_idx) {
-                    return self.ir.push_expr(Expr::StripNil(bracket_expr));
-                } else if let Some(rhs_id) = self.get_field_assignment_narrow_rhs(sym_idx, &chain, scope_idx) {
-                    return self.ir.push_expr(Expr::AssignNarrow { inner: bracket_expr, rhs: rhs_id });
-                }
-                return bracket_expr;
+                return self.narrow_field_read(bracket_expr, sym_idx, chain, scope_idx);
             }
         bracket_expr
     }

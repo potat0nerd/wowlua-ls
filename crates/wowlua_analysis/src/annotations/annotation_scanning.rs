@@ -483,6 +483,13 @@ pub struct ExternalGlobal {
     /// class (`settle_call_classes`). Runtime only — `#[serde(skip)]`.
     #[serde(skip)]
     pub through_callee: Option<String>,
+    /// For a global assigned a call naming a class by its argument (`X =
+    /// DefineClass("Name")`), or a local such a call initializes (`local lib, old =
+    /// LibStub:NewLibrary("Name", 1)`, `_G.X = lib`): that class, which the global is
+    /// where `through_callee`'s declaration says the call names one
+    /// (`settle_call_globals`). Runtime only — `#[serde(skip)]`.
+    #[serde(skip)]
+    pub call_class: Option<String>,
     /// A function defined through a local holding the global (`local A = _G.X`,
     /// `function A:m()`): says the global has it, not what the global is, where a
     /// file assigns that another value (`X = ns`). Runtime only — `#[serde(skip)]`.
@@ -643,6 +650,7 @@ impl ExternalGlobal {
             assigned_call_local: None,
             through_local: None,
             through_callee: None,
+            call_class: None,
             through_alias: false,
             moved_from_local: false,
             enum_members: false,
@@ -663,6 +671,11 @@ impl ExternalGlobal {
             inferred_guard: None,
             filled_params: Vec::new(),
         }
+    }
+
+    /// Whether this global is assigned its addon's namespace (`Addon = ns`).
+    pub fn holds_addon_namespace(&self) -> bool {
+        matches!(&self.kind, ExternalGlobalKind::Variable(FieldValueKind::FieldRef(names)) if names[..] == [ADDON_NS_NAME])
     }
 
     /// The name `unused-function` reports a method by (`NS:Method`, `NS.Sub.f`, an
@@ -707,32 +720,38 @@ pub fn is_select_varargs(expr: &Expression<'_>) -> Option<usize> {
     None
 }
 
-/// Detect the addon-namespace local alias in a file's top-level statements:
-/// `local _, ADDON = ...` (second vararg) or `local ADDON = select(2, ...)`.
-/// Shared between scan-time collection and query-time canonicalization so the
-/// canonical keys agree across both. Mirrors the inline detection in
-/// `scan_file_globals_with_synth`.
+/// The local a file binds its addon's namespace table to: the second value of the
+/// file's `...`. Shared between scan-time collection and query-time
+/// canonicalization so the canonical keys agree across both.
 pub fn detect_addon_ns_var(root: SyntaxNode<'_>) -> Option<String> {
-    let block = Block::cast(root)?;
-    for stmt in block.statements() {
-        if let Statement::LocalAssign(assign) = &stmt
-            && let (Some(name_list), Some(expr_list)) = (assign.name_list(), assign.expression_list())
-        {
-            let names = name_list.names();
-            let exprs = expr_list.expressions();
-            if names.len() >= 2 && exprs.len() == 1 && matches!(exprs[0], Expression::VarArgs(_)) {
-                return Some(names[1].clone());
-            }
-            if !names.is_empty()
-                && exprs.len() == 1
-                && let Some(n) = is_select_varargs(&exprs[0])
-                && n == 2
-            {
-                return Some(names[0].clone());
-            }
-        }
-    }
-    None
+    file_vararg_local(&Block::cast(root)?, 1)
+}
+
+/// The local a file binds its addon's name to: the first value of the file's `...`.
+pub fn file_addon_name_local(block: &Block<'_>) -> Option<String> {
+    file_vararg_local(block, 0)
+}
+
+/// The name one of a file's top-level `local`s gives the value at `slot` of the
+/// file's `...`, in which the game passes the addon's name and its namespace table:
+/// `local addonName, ns = ...`, `local api, _, ns = {}, ...`,
+/// `local ns = select(2, ...)`.
+fn file_vararg_local(block: &Block<'_>, slot: usize) -> Option<String> {
+    block.statements().into_iter().find_map(|stmt| {
+        let Statement::LocalAssign(assign) = stmt else { return None };
+        let names = assign.name_list()?.names();
+        let exprs = assign.expression_list()?.expressions();
+        exprs.iter().enumerate().find_map(|(at, expr)| {
+            let name_at = match expr {
+                // The last value fills every name from its own on; an earlier one is
+                // cut to the first.
+                Expression::VarArgs(_) if slot == 0 || at + 1 == exprs.len() => at + slot,
+                _ if is_select_varargs(expr) == Some(slot + 1) => at,
+                _ => return None,
+            };
+            names.get(name_at).cloned()
+        })
+    })
 }
 
 /// Canonicalize a dotted member name chain to a stable cross-file key. The
@@ -1760,6 +1779,7 @@ pub fn scan_method_funcall_self_fields(
             assigned_call_local: None,
             through_local: None,
             through_callee: None,
+            call_class: None,
             through_alias: false,
             moved_from_local: false,
             enum_members: false,

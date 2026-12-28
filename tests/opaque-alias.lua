@@ -196,3 +196,28 @@ local function useWorldPos(p) end
 
 useWorldPos(sp)
 --          ^ diag: type-mismatch
+
+-- ── A class that is only a primitive names values of it, as an opaque alias ──
+
+---@class QuestID : number
+---@class RegionName : string the name of a region
+
+---@type QuestID
+--       ^ hover: (alias) QuestID = number
+local quest = 5
+--    ^ hover: (local) quest: QuestID
+local nextQuest = quest + 1
+--    ^ hover: (local) nextQuest: number
+useNumber(quest)
+
+---@param id QuestID
+---@param region? RegionName
+local function showQuest(id, region) return id, region and region:upper() end
+showQuest(5, "north")
+showQuest(quest)
+showQuest(pid)
+--        ^ diag: type-mismatch
+showQuest("5")
+--        ^ diag: type-mismatch
+showQuest(5, 6)
+--           ^ diag: type-mismatch

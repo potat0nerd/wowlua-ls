@@ -65,3 +65,18 @@ overridden.SetRowData = function() end
 local other = CreateFrame("Frame")
 other:SetRowData()
 --    ^ diag: undefined-field
+
+-- A frame a builder returns carries what the builder writes on it, in the table the
+-- addon exports the builder in too.
+local tools = {}
+ns.Tools = tools
+function tools:CreateOptions(name, parent)
+    local options = CreateFrame("Frame")
+    options.name, options.parent = name, parent
+    options.heading = options:CreateFontString(nil, "OVERLAY")
+    options.OpenPanel = function(_) return 1 end
+    return options
+end
+function tools:CreatePlain()
+    return CreateFrame("Frame")
+end

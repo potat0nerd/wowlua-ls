@@ -1,4 +1,5 @@
 use crate::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::ast::*;
 use crate::types::*;
@@ -15,6 +16,21 @@ fn apply_strip(base: Option<ValueType>, strip_fn: fn(&ValueType) -> ValueType) -
     match base.map(|vt| strip_fn(&vt)) {
         Some(ValueType::Union(ref m)) if m.is_empty() => None,
         other => other,
+    }
+}
+
+/// The strings a bracket key may be (`Analysis::literal_keys`).
+struct LiteralKeys {
+    names: Vec<String>,
+    /// All of them are written out in the key (`"Show"`, `on and "Show" or "Hide"`),
+    /// none known only by its type.
+    written_out: bool,
+}
+
+impl LiteralKeys {
+    /// Whether the key names an entry, as `t.name` does.
+    fn name_an_entry(&self) -> bool {
+        self.written_out && !self.names.is_empty()
     }
 }
 
@@ -112,6 +128,8 @@ impl<'a> Analysis<'a> {
         if super::deferred::harvesting() {
             self.ir.own_definitions = Some(self.ir.own_function_definitions());
         }
+        // The expressions the fixpoint adds don't raise it.
+        self.resolve_work_limit = Self::MAX_RESOLVE_WORK.max(self.ir.exprs.len().saturating_mul(Self::RESOLVE_WORK_PER_EXPR));
         self.fill_class_others();
         self.fill_slot_others();
         // Pre-size the expression cache and cycle-detection bitmap as dense Vecs.
@@ -201,7 +219,7 @@ impl<'a> Analysis<'a> {
                 ));
                 break;
             }
-            if self.resolve_work_count >= Self::MAX_RESOLVE_WORK {
+            if self.resolve_work_spent() {
                 break;
             }
             let prev_sym_len = pending.len();
@@ -219,11 +237,12 @@ impl<'a> Analysis<'a> {
             // (where symbol A depends on symbol B later in the list) from O(N) outer
             // iterations into a single outer iteration.
             loop {
+                self.resolve_pass += 1;
                 let inner_total = pending.len() + pending_calls.len() + pending_field_exprs.len();
 
                 // Check work limit before each inner iteration — the retain
                 // passes call resolve_expr which increments the counter.
-                if self.resolve_work_count >= Self::MAX_RESOLVE_WORK {
+                if self.resolve_work_spent() {
                     break;
                 }
 
@@ -547,6 +566,7 @@ impl<'a> Analysis<'a> {
         if self.type_unresolved_writes_as_declared() {
             self.reresolve_unresolved_after_deferred();
         }
+        self.resolve_write_bases();
         self.warm_unresolved_field_reads();
         self.warm_slot_write_targets();
         self.warm_class_ctor_entries();
@@ -558,6 +578,8 @@ impl<'a> Analysis<'a> {
 
     /// Forget every expression's type, for another pass to work out again.
     pub(super) fn clear_expr_cache(&mut self) {
+        self.unlike_records.clear();
+        self.placed_writes = Default::default();
         for (i, ty) in self.resolved_expr_cache.iter_mut().enumerate() {
             if ty.take().is_some() {
                 self.dropped_reads.insert(ExprId(i));
@@ -575,6 +597,22 @@ impl<'a> Analysis<'a> {
         dropped.sort_unstable_by_key(|id| id.val());
         for id in dropped {
             self.resolve_expr(id);
+        }
+    }
+
+    /// Type what each assignment writes through (`t.x` in `t.x.y = v`), which nothing
+    /// else resolves, for the checks on it: as the file's reads of it are, with the
+    /// members its writes give it.
+    fn resolve_write_bases(&mut self) {
+        if super::deferred::harvesting() {
+            return;
+        }
+        let bases: Vec<ExprId> = self.ir.access_sites.iter()
+            .filter(|site| site.in_target)
+            .map(|site| site.receiver)
+            .collect();
+        for base in bases {
+            self.resolve_expr(base);
         }
     }
 
@@ -777,7 +815,7 @@ impl<'a> Analysis<'a> {
                         *slot = None;
                     }
                     let fresh = self.resolve_expr(ts).map(|t| self.written_version_type(SymbolIndex(si), vi, t));
-                    if self.resolve_work_count >= Self::MAX_RESOLVE_WORK {
+                    if self.resolve_work_spent() {
                         self.any_branches_settled = false;
                         return;
                     }
@@ -880,6 +918,7 @@ impl<'a> Analysis<'a> {
     fn reresolve_unresolved_after_deferred(&mut self) {
         const MAX_PASSES: usize = 8;
         for _ in 0..MAX_PASSES {
+            self.resolve_pass += 1;
             let pending: Vec<(SymbolIndex, usize)> = self.ir.symbols.iter().enumerate()
                 .flat_map(|(si, sym)| {
                     sym.versions.iter().enumerate()
@@ -1009,13 +1048,28 @@ impl<'a> Analysis<'a> {
                 {
                     return false;
                 }
-                let containers = [
-                    (ta.key_type.clone(), tb.key_type.clone()),
-                    (ta.value_type.clone(), tb.value_type.clone()),
-                ];
+                let (ka, va, aa) = (ta.key_type.clone(), ta.value_type.clone(), ta.array_fields.clone());
+                let (kb, vb, ab) = (tb.key_type.clone(), tb.value_type.clone(), tb.array_fields.clone());
                 let field_pairs: Vec<_> = ta.fields.iter()
                     .map(|(k, fa)| (fa.expr, tb.fields[k].expr))
                     .collect();
+                // An array constructor whose `value_type` waits for
+                // `infer_bracket_field_types` holds its elements in `array_fields`.
+                let Some(va) = (match va {
+                    Some(v) => Some(Some(v)),
+                    None if aa.is_empty() => Some(None),
+                    None => self.positional_element_type(&aa).map(Some),
+                }) else {
+                    return false;
+                };
+                let Some(vb) = (match vb {
+                    Some(v) => Some(Some(v)),
+                    None if ab.is_empty() => Some(None),
+                    None => self.positional_element_type(&ab).map(Some),
+                }) else {
+                    return false;
+                };
+                let containers = [(ka, kb), (va, vb)];
                 // Resolve all field expressions first (needs &mut self),
                 // then compare — recursing for nested table types.
                 let resolved: Vec<_> = field_pairs.into_iter()
@@ -1294,19 +1348,6 @@ impl<'a> Analysis<'a> {
             self.ir.keyed_write_tables.insert(table_idx);
         }
         held
-    }
-
-    /// Whether this file writes elements by a variable key through a local of type `record`.
-    fn is_written_elements(&mut self, record: &ValueType) -> bool {
-        for (table, key, value) in self.ir.deferred_element_writes.clone() {
-            if matches!(self.expr(value), Expr::Literal(ValueType::Nil)) || self.ir.string_literals.contains_key(&key) {
-                continue;
-            }
-            if self.resolve_expr(table).as_ref() == Some(record) {
-                return true;
-            }
-        }
-        false
     }
 
     /// Strip specific literal values from a type, keeping only the broad category.
@@ -4491,8 +4532,30 @@ impl<'a> Analysis<'a> {
     /// Maximum number of `resolve_expr` calls per analysis. Pathological inputs
     /// (e.g. deeply nested braces with repeated function patterns from fuzzing)
     /// can cause exponential re-resolution even within the depth and iteration
-    /// limits. This cap ensures analysis terminates in bounded time.
+    /// limits. This cap ensures analysis terminates in bounded time. A file whose
+    /// size alone comes near it has [`Self::RESOLVE_WORK_PER_EXPR`] instead.
     const MAX_RESOLVE_WORK: usize = 2_000_000;
+
+    /// The `resolve_expr` calls each of a big file's expressions may take: a pass over
+    /// all of them takes two or three each, and the fixpoint starts over several times.
+    const RESOLVE_WORK_PER_EXPR: usize = 40;
+
+    /// Whether the analysis has made as many `resolve_expr` calls as it may.
+    fn resolve_work_spent(&self) -> bool {
+        self.resolve_work_count >= self.resolve_work_limit
+    }
+
+    /// [`Self::resolve_work_spent`], reported as `safety-limit`.
+    fn hits_resolve_work_limit(&mut self) -> bool {
+        let spent = self.resolve_work_spent();
+        if spent && self.safety_limit_hit.is_none() {
+            self.safety_limit_hit = Some(format!(
+                "expression resolution exceeded work limit ({} resolve_expr calls)",
+                self.resolve_work_limit
+            ));
+        }
+        spent
+    }
 
     /// Minimum chain length (in expression nodes) to trigger iterative resolution.
     /// Each method call contributes 2 nodes (FunctionCall + FieldAccess), so this
@@ -4542,13 +4605,7 @@ impl<'a> Analysis<'a> {
         let mut last_result = None;
         for &expr_id in chain {
             self.resolve_work_count += 1;
-            if self.resolve_work_count >= Self::MAX_RESOLVE_WORK {
-                if self.safety_limit_hit.is_none() {
-                    self.safety_limit_hit = Some(format!(
-                        "expression resolution exceeded work limit ({} resolve_expr calls)",
-                        Self::MAX_RESOLVE_WORK
-                    ));
-                }
+            if self.hits_resolve_work_limit() {
                 return None;
             }
             if let Some(cached) = self.resolved_expr_cache.get(expr_id.val()).and_then(|v| v.as_ref()) {
@@ -4560,6 +4617,7 @@ impl<'a> Analysis<'a> {
                 *slot = true;
             }
             self.resolve_depth += 1;
+            let cuts = self.element_cycle_cuts;
             let result = ensure_sufficient_stack(|| self.resolve_expr_inner(expr_id));
             self.resolve_depth -= 1;
             if let Some(slot) = self.resolving_exprs.get_mut(expr_id.val()) {
@@ -4568,6 +4626,7 @@ impl<'a> Analysis<'a> {
             // Only cache successful resolutions — None means "not yet resolvable,
             // retry next fixpoint iteration", matching resolve_expr() semantics.
             if let Some(ref res) = result
+                && self.element_cycle_cuts == cuts
                 && let Some(slot) = self.resolved_expr_cache.get_mut(expr_id.val()) {
                 *slot = Some(res.clone());
             }
@@ -4603,6 +4662,38 @@ impl<'a> Analysis<'a> {
         }
     }
 
+    /// The strings `key` may be, where they're all known, else none.
+    fn literal_keys(&mut self, key: ExprId) -> LiteralKeys {
+        let mut keys = LiteralKeys { names: Vec::new(), written_out: true };
+        if !self.collect_literal_keys(key, &mut keys) {
+            keys.names.clear();
+        }
+        keys
+    }
+
+    /// Add the strings `key` may be to `out`. Whether they're all known.
+    fn collect_literal_keys(&mut self, key: ExprId, out: &mut LiteralKeys) -> bool {
+        let key = self.ir.ungrouped(key);
+        let operands = match *self.ir.expr(key) {
+            // What the left side is where it's falsy is no key.
+            Expr::BinaryOp { op: Operator::And, rhs, .. } => vec![rhs],
+            Expr::BinaryOp { op: Operator::Or, lhs, rhs } => vec![lhs, rhs],
+            _ => Vec::new(),
+        };
+        if !operands.is_empty() {
+            return operands.into_iter().all(|operand| ensure_sufficient_stack(|| self.collect_literal_keys(operand, out)));
+        }
+        if let Some(written) = self.ir.string_literals.get(&key) {
+            out.names.push(written.clone());
+            return true;
+        }
+        let named = self.resolve_expr(key).map(|ty| Self::extract_string_literals(&ty)).unwrap_or_default();
+        let known = !named.is_empty();
+        out.names.extend(named);
+        out.written_out = false;
+        known
+    }
+
     /// Check if two types are equivalent for union deduplication purposes.
     /// Unlike `PartialEq`, this considers two `Table(Some(idx))` values equivalent
     /// when they have the same class name and key/value types (even if their indices differ).
@@ -4635,13 +4726,7 @@ impl<'a> Analysis<'a> {
 
     pub(super) fn resolve_expr(&mut self, expr_id: ExprId) -> Option<ValueType> {
         self.resolve_work_count += 1;
-        if self.resolve_work_count >= Self::MAX_RESOLVE_WORK {
-            if self.safety_limit_hit.is_none() {
-                self.safety_limit_hit = Some(format!(
-                    "expression resolution exceeded work limit ({} resolve_expr calls)",
-                    Self::MAX_RESOLVE_WORK
-                ));
-            }
+        if self.hits_resolve_work_limit() {
             return None;
         }
         // Ultra-fast path for leaf expressions that never recurse:
@@ -4708,6 +4793,7 @@ impl<'a> Analysis<'a> {
         }
         self.resolve_depth += 1;
         let waits = self.placeholder_waits;
+        let cuts = self.element_cycle_cuts;
         let result = ensure_sufficient_stack(|| self.resolve_expr_inner(expr_id));
         self.resolve_depth -= 1;
         if let Some(slot) = self.resolving_exprs.get_mut(expr_id.val()) {
@@ -4719,10 +4805,12 @@ impl<'a> Analysis<'a> {
         // Skip caching `Any` — it may improve as symbol types converge during
         // the fixpoint (e.g. a FieldAccess on a not-yet-resolved narrowing wrapper
         // produces `Any` initially but should refine to a concrete type later) —
-        // and a value read through a scan placeholder waiting on a local.
+        // a value read through a scan placeholder waiting on a local, and one read
+        // through elements still being collected (`closes_element_cycle`).
         if let Some(ref res) = result
             && !matches!(res, ValueType::Any)
             && self.placeholder_waits == waits
+            && self.element_cycle_cuts == cuts
             && let Some(slot) = self.resolved_expr_cache.get_mut(expr_id.val()) {
             *slot = Some(res.clone());
         }
@@ -5968,31 +6056,29 @@ impl<'a> Analysis<'a> {
                     }
                 // No explicit value_type — try key-aware lookup, then field inference.
                 if vt.is_none() {
-                    // If the key resolves to a string literal or string literal
-                    // union, look up only the matching fields. This avoids unioning
-                    // all field values (which produces redundant `table | table | ...`)
-                    // and works correctly for named classes where all-field union is
-                    // nonsensical.
-                    let key_expr = key;
-                    let key_literals = self.resolve_expr(key_expr)
-                        .map(|kt| Self::extract_string_literals(&kt))
-                        .unwrap_or_default();
-                    if !key_literals.is_empty() {
-                        // Key is a string literal union (not bare `string`), so
-                        // assume the table is designed for these keys — access is
-                        // non-nil.
-                        let mut field_types: Vec<ValueType> = Vec::new();
-                        for lit in &key_literals {
-                            if let Some(fi) = self.get_field(*idx, lit).cloned()
-                                && let Some(vt) = fi.annotation.or_else(|| self.resolve_expr(fi.expr))
-                                && !self.is_structurally_duplicate_type(&field_types, &vt)
-                            {
-                                field_types.push(vt);
-                            }
+                    // If the key can only be certain strings, look up only the
+                    // matching fields. This avoids unioning all field values (which
+                    // produces redundant `table | table | ...`) and works correctly
+                    // for named classes where all-field union is nonsensical.
+                    let literals = self.literal_keys(key);
+                    // The table is taken to be designed for these keys — access is
+                    // non-nil.
+                    let mut field_types: Vec<ValueType> = Vec::new();
+                    let mut names_field = false;
+                    for lit in &literals.names {
+                        if idx.is_external() {
+                            self.fetch_cross_file_field(*idx, lit);
                         }
-                        if !field_types.is_empty() {
-                            return Some(ValueType::make_union(field_types));
+                        let Some(fi) = self.get_field(*idx, lit).cloned() else { continue };
+                        names_field = true;
+                        if let Some(vt) = fi.annotation.or_else(|| self.resolve_expr(fi.expr))
+                            && !self.is_structurally_duplicate_type(&field_types, &vt)
+                        {
+                            field_types.push(vt);
                         }
+                    }
+                    if names_field {
+                        return (!field_types.is_empty()).then(|| ValueType::make_union(field_types));
                     }
                     // A key the table lacks goes to its metatable's `__index`
                     // function, whose result depends on the key: unknown here, not
@@ -6017,6 +6103,9 @@ impl<'a> Analysis<'a> {
                     // table of elements alone waits for the pass. Once settled,
                     // elements nothing typed (`t[k] = fill(t[k] or {})`) hold
                     // anything, whatever the named fields do.
+                    if !self.table(*idx).fields.is_empty() && self.closes_element_cycle(*idx) {
+                        return None;
+                    }
                     if !self.table(*idx).fields.is_empty() && self.has_element_writes(*idx) {
                         if self.elements_settled {
                             return Some(ValueType::Any);
@@ -6038,8 +6127,16 @@ impl<'a> Analysis<'a> {
                             return Some(vt);
                         }
                     }
-                    if !self.table(*idx).fields.is_empty() && self.holds_unknown_elements(*idx) {
+                    if self.unlike_records.contains(idx) {
+                        return Some(ValueType::Any);
+                    }
+                    if !self.table(*idx).fields.is_empty() && self.ir.keyed_write_tables.contains(idx) {
                         return self.elements_settled.then_some(ValueType::Any);
+                    }
+                    // An entry this file doesn't see under the name written out
+                    // (`handlers["Register"]`) isn't one of the others.
+                    if literals.name_an_entry() && !self.table(*idx).fields.is_empty() {
+                        return Some(ValueType::Any);
                     }
                     let names: Vec<String> = {
                         let t = self.table(*idx);
@@ -6056,22 +6153,24 @@ impl<'a> Analysis<'a> {
                             field_data.push((fi.expr, fi.annotation.clone()));
                         }
                     }
-                    if !field_data.is_empty() {
-                        let mut inferred: Vec<ValueType> = Vec::new();
-                        for (expr, ann) in field_data {
-                            if let Some(field_vt) = ann.or_else(|| self.resolve_expr(expr))
-                                && !field_vt.contains_type_variable()
-                                && !self.is_structurally_duplicate_type(&inferred, &field_vt) {
-                                    inferred.push(field_vt);
-                                }
-                        }
-                        if Self::are_unlike(&inferred) {
-                            return Some(ValueType::Any);
-                        }
-                        if !inferred.is_empty() {
-                            inferred.push(ValueType::Nil);
-                            return Some(ValueType::make_union(inferred));
-                        }
+                    let mut inferred: Vec<ValueType> = Vec::new();
+                    for (expr, ann) in field_data {
+                        if let Some(field_vt) = ann.or_else(|| self.resolve_expr(expr))
+                            && !field_vt.contains_type_variable()
+                            && !self.is_structurally_duplicate_type(&inferred, &field_vt) {
+                                inferred.push(field_vt);
+                            }
+                    }
+                    if Self::are_unlike(&inferred) {
+                        self.unlike_records.insert(*idx);
+                        return Some(ValueType::Any);
+                    }
+                    if !self.table(*idx).fields.is_empty() && self.holds_unknown_elements(*idx) {
+                        return self.elements_settled.then_some(ValueType::Any);
+                    }
+                    if !inferred.is_empty() {
+                        inferred.push(ValueType::Nil);
+                        return Some(ValueType::make_union(inferred));
                     }
                 }
                 vt.or_else(|| (self.elements_settled && self.ir.unknown_element_tables.contains(idx)).then_some(ValueType::Any))
@@ -6153,14 +6252,12 @@ impl<'a> Analysis<'a> {
 
     /// A closed record shape (`TableShape::closed`) read through a key naming none
     /// of its fields, as the table it was lifted from reads (the record case of
-    /// `Table` above): the fields the key's string literals name, else any field's
-    /// type or nil.
-    fn shape_record_read(&mut self, shape: &crate::types::TableShape, key: ExprId) -> Option<ValueType> {
-        let key_literals = self.resolve_expr(key)
-            .map(|kt| Self::extract_string_literals(&kt))
-            .unwrap_or_default();
+    /// `Table` above): the fields the key's string literals name, `any` when one written
+    /// out names none, and through any other key any field's type or nil.
+    fn shape_record_read(&mut self, shape: &Arc<crate::types::TableShape>, key: ExprId) -> Option<ValueType> {
+        let literals = self.literal_keys(key);
         let mut types: Vec<ValueType> = Vec::new();
-        for vt in key_literals.iter().filter_map(|lit| shape.field(lit)) {
+        for vt in literals.names.iter().filter_map(|lit| shape.field(lit)) {
             if !types.iter().any(|existing| self.types_equivalent(existing, vt)) {
                 types.push(vt.clone());
             }
@@ -6168,7 +6265,7 @@ impl<'a> Analysis<'a> {
         if !types.is_empty() {
             return Some(ValueType::make_union(types));
         }
-        if self.is_written_elements(&ValueType::TableShape(Box::new(shape.clone()))) {
+        if literals.name_an_entry() {
             return Some(ValueType::Any);
         }
         for (_, vt) in &shape.fields {
@@ -6176,11 +6273,11 @@ impl<'a> Analysis<'a> {
                 types.push(vt.clone());
             }
         }
+        if Self::are_unlike(&types) || self.is_written_elements(&ValueType::TableShape(Arc::clone(shape))) {
+            return Some(ValueType::Any);
+        }
         if types.is_empty() {
             return None;
-        }
-        if Self::are_unlike(&types) {
-            return Some(ValueType::Any);
         }
         types.push(ValueType::Nil);
         Some(ValueType::make_union(types))
@@ -6815,5 +6912,23 @@ mod tests {
         analysis.resolve_types();
         let diags = analysis.into_result().run_diagnostics(&tree);
         assert!(diags.iter().any(|d| d.code == "safety-limit"));
+    }
+
+    /// A file of so many expressions that a few passes over them take more than the cap
+    /// gets a higher one.
+    #[test]
+    fn resolve_work_limit_grows_with_the_file() {
+        let limit_of = |src: &str| {
+            let tree = crate::syntax::parser::parse(src);
+            let pre_globals = std::sync::Arc::new(crate::pre_globals::PreResolvedGlobals::empty());
+            let mut analysis = Analysis::new_with_tree(&tree, pre_globals, crate::analysis::AnalysisConfig::default());
+            let exprs = analysis.ir.exprs.len();
+            analysis.resolve_types();
+            (analysis.resolve_work_limit, exprs)
+        };
+        assert_eq!(limit_of("local a = 1\nlocal b = a + 1\n").0, Analysis::MAX_RESOLVE_WORK);
+        let (limit, exprs) = limit_of(&format!("local t = {{ {} }}\n", "1, ".repeat(60_000)));
+        assert_eq!(limit, exprs * Analysis::RESOLVE_WORK_PER_EXPR);
+        assert!(limit > Analysis::MAX_RESOLVE_WORK);
     }
 }

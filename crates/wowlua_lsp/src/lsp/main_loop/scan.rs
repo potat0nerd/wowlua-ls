@@ -464,7 +464,7 @@ pub(super) fn mark_meta_globals(globals: &mut [ExternalGlobal], has_meta: bool) 
     }
 }
 
-pub(super) fn scan_lua_file(path: &Path, text: &str, correlated_returns: CorrelatedReturns, protected_prefix: ProtectedPrefix, creates_global_specs: &crate::annotations::CreatesGlobalMap) -> Option<LuaFileScanResult> {
+pub(super) fn scan_lua_file(path: &Path, text: &str, correlated_returns: CorrelatedReturns, protected_prefix: ProtectedPrefix, creates_global_specs: &crate::annotations::CreatesGlobalMap, addon_name: Option<&str>) -> Option<LuaFileScanResult> {
     if crate::has_shebang(text) { return None; }
     let tree = crate::syntax::parser::parse(text);
     let root = crate::syntax::SyntaxNode::new_root(&tree);
@@ -484,7 +484,7 @@ pub(super) fn scan_lua_file(path: &Path, text: &str, correlated_returns: Correla
             event.def_path = Some(path.to_path_buf());
         }
     }
-    let (mut file_globals, addon_ns_class) = crate::annotations::scan_file_globals_with_synth(root, Some(path), correlated_returns, protected_prefix, creates_global_specs);
+    let (mut file_globals, addon_ns_class) = crate::annotations::scan_file_globals_with_synth(root, Some(path), correlated_returns, protected_prefix, creates_global_specs, addon_name);
     mark_meta_globals(&mut file_globals, scan.has_meta);
     let dynamic_global_prefixes = crate::annotations::scan_dynamic_global_prefixes(root);
     Some(LuaFileScanResult { scan, file_globals, addon_ns_class, dynamic_global_prefixes })
@@ -508,7 +508,8 @@ pub fn scan_paths_with_overrides(
             let is_override = override_paths.contains(p);
             let synth = CorrelatedReturns::from_enabled(configs.map(|c| c.correlated_return_overloads_for(p)).unwrap_or(true));
             let ipp = ProtectedPrefix::from_enabled(configs.map(|c| c.implicit_protected_prefix_for(p)).unwrap_or(false));
-            scan_lua_file(p, &text, synth, ipp, creates_global_specs).map(|mut r| {
+            let addon_name = configs.and_then(|c| c.addon_name_for(p));
+            scan_lua_file(p, &text, synth, ipp, creates_global_specs, addon_name.as_deref()).map(|mut r| {
                 if is_override {
                     for g in &mut r.file_globals {
                         g.is_override = true;
@@ -578,7 +579,12 @@ pub fn scan_paths_with_overrides(
                 .collect();
             if !defclass_classes.is_empty() {
                 log::debug!("defclass scan: {} classes discovered", defclass_classes.len());
+                let annotated: HashSet<String> = classes.iter().map(|c| c.name.clone()).collect();
+                for (file, class) in crate::annotations::namespace_objects(&defclass_classes) {
+                    addon_ns_class_files.entry(file).or_insert(class);
+                }
                 classes.extend(defclass_classes);
+                crate::annotations::settle_call_objects(&mut classes, &annotated, &globals);
             }
         }
 
@@ -895,7 +901,7 @@ pub fn scan_workspace_with_stubs(
 
 /// Scan a Lua file's text, keeping the text alongside the scan results for the
 /// stub-dependent scans of pass 2 ([`complete_directory_scan`]).
-pub(super) fn scan_lua_file_cached(path: &Path, text: Cow<'_, str>, correlated_returns: CorrelatedReturns, protected_prefix: ProtectedPrefix) -> Option<CachedFileScan> {
+pub(super) fn scan_lua_file_cached(path: &Path, text: Cow<'_, str>, correlated_returns: CorrelatedReturns, protected_prefix: ProtectedPrefix, addon_name: Option<&str>) -> Option<CachedFileScan> {
     if crate::has_shebang(&text) { return None; }
     let tree = crate::syntax::parser::parse(&text);
     let root = crate::syntax::SyntaxNode::new_root(&tree);
@@ -918,7 +924,7 @@ pub(super) fn scan_lua_file_cached(path: &Path, text: Cow<'_, str>, correlated_r
     // Pass 1 runs without stubs (overlapped with stub loading), so the
     // `@creates-global` spec map is empty here; those named globals are detected
     // later in `complete_directory_scan` (pass 2) where stubs are available.
-    let (mut file_globals, addon_ns_class) = crate::annotations::scan_file_globals_with_synth(root, Some(path), correlated_returns, protected_prefix, &crate::annotations::CreatesGlobalMap::default());
+    let (mut file_globals, addon_ns_class) = crate::annotations::scan_file_globals_with_synth(root, Some(path), correlated_returns, protected_prefix, &crate::annotations::CreatesGlobalMap::default(), addon_name);
     mark_meta_globals(&mut file_globals, scan.has_meta);
     let dynamic_global_prefixes = crate::annotations::scan_dynamic_global_prefixes(root);
     Some(CachedFileScan { text: text.into_owned(), scan, file_globals, addon_ns_class, dynamic_global_prefixes })
@@ -985,7 +991,8 @@ pub(super) fn scan_directory_pass1(
             };
             let synth = CorrelatedReturns::from_enabled(configs_ref.correlated_return_overloads_for(p));
             let ipp = ProtectedPrefix::from_enabled(configs_ref.implicit_protected_prefix_for(p));
-            contain(Some(p), Task::Scan, || scan_lua_file_cached(p, text, synth, ipp)).flatten().map(|r| Ok((p.clone(), r)))
+            let addon_name = configs_ref.addon_name_for(p);
+            contain(Some(p), Task::Scan, || scan_lua_file_cached(p, text, synth, ipp, addon_name.as_deref())).flatten().map(|r| Ok((p.clone(), r)))
         })
         .collect();
     let results = split_reads(reads, &mut unreadable);

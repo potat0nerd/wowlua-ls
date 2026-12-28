@@ -81,7 +81,12 @@ function Picker:Setup(callback) self.callback = callback end
 function Picker:Clear() self.callback = nil end
 function Picker:Pick() self.callback(1) end
 
+-- One only cleared holds what something out of sight gave it, as a function removed
+-- after its one call does.
 local Cleared = {}
 function Cleared:Clear() self.callback = nil end
 function Cleared:Pick() self.callback(1) end
---                           ^ diag: cannot-call
+
+local unset = nil
+unset(1)
+-- ^ diag: cannot-call

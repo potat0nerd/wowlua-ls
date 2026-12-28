@@ -1,4 +1,5 @@
 use crate::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::types::*;
 use super::Analysis;
@@ -21,6 +22,20 @@ enum GenericReturn {
     Fallthrough,
 }
 
+/// Non-primary call targets of a union callee: arena functions and inline
+/// cross-file function/callable-table shapes.
+#[derive(Default)]
+struct UnionAlts {
+    funcs: Vec<FunctionIndex>,
+    inline: Vec<Arc<FunctionShape>>,
+}
+
+impl UnionAlts {
+    fn is_empty(&self) -> bool {
+        self.funcs.is_empty() && self.inline.is_empty()
+    }
+}
+
 /// Outcome of resolving a call's callee expression (see `resolve_callee`).
 enum CalleeResolution {
     /// The call result is already determined without an arena function: an inline
@@ -33,7 +48,7 @@ enum CalleeResolution {
         constructor_table_idx: Option<TableIndex>,
         call_func_table_idx: Option<TableIndex>,
         call_func_is_metamethod: bool,
-        union_alt_func_indices: Vec<FunctionIndex>,
+        union_alts: UnionAlts,
     },
 }
 
@@ -178,13 +193,13 @@ impl<'a> Analysis<'a> {
         // substitution, projections) bypass the merge via early returns. This
         // is acceptable: those features are class-specific and unlikely to
         // coexist across union members with the same method name.
-        let mut union_alt_func_indices: Vec<FunctionIndex> = Vec::new();
+        let mut union_alts = UnionAlts::default();
         let func_idx = match func_type {
             ValueType::Function(Some(idx)) => idx,
-            ValueType::FunctionSig(ref shape) => {
+            ValueType::FunctionSig(_) | ValueType::TableShape(_) => {
                 // Inline cross-file function signature — no arena entry, so bypass
                 // the full machinery and return the return type directly from the shape.
-                return CalleeResolution::Done(shape.returns.get(*ret_index).cloned());
+                return CalleeResolution::Done(func_type.inline_call().and_then(|call| call.returns.get(*ret_index).cloned()));
             }
             ValueType::Table(Some(table_idx)) => {
                 if let Some(fi) = self.table(table_idx).call_func {
@@ -195,8 +210,13 @@ impl<'a> Analysis<'a> {
                     // @constructor: use the named method for arg checking
                     constructor_table_idx = Some(table_idx);
                     fi
+                } else if let Some(fi) = self.unseen_metatable_call(table_idx) {
+                    call_func_table_idx = Some(table_idx);
+                    call_func_is_metamethod = true;
+                    fi
                 } else {
-                    return CalleeResolution::Done(None);
+                    let call = self.ir.resolve_workspace_table_call(table_idx);
+                    return CalleeResolution::Done(call.and_then(|call| call.returns.get(*ret_index).cloned()));
                 }
             }
             ValueType::Union(ref types) | ValueType::Intersection(ref types) => {
@@ -205,21 +225,31 @@ impl<'a> Analysis<'a> {
                     _ => None,
                 }).collect();
                 if all_funcs.is_empty() {
-                    // No Function(Some(idx)) members — check for inline FunctionSig members
+                    // No Function(Some(idx)) members — check for inline signatures
                     // (e.g. `fun(a: string)?` is `FunctionSig | nil` after narrowing strips nil).
-                    let sig_rets: Vec<ValueType> = types.iter().filter_map(|t| match t {
-                        ValueType::FunctionSig(shape) => shape.returns.get(*ret_index).cloned(),
-                        _ => None,
-                    }).collect();
-                    return CalleeResolution::Done(match sig_rets.len() {
-                        0 => None,
-                        1 => Some(sig_rets.into_iter().next().unwrap()),
-                        _ => Some(ValueType::Union(sig_rets)),
-                    });
+                    let calls: Vec<&Arc<FunctionShape>> = types.iter().filter_map(ValueType::inline_call).collect();
+                    if calls.is_empty() {
+                        // The one table among them that can be called: a class beside
+                        // the fields an object of it was given (`Class & { … }`).
+                        let mut tables = types.iter().filter(|t| matches!(t, ValueType::Table(Some(idx)) if self.is_callable_table(*idx)));
+                        return match (tables.next().cloned(), tables.next()) {
+                            (Some(table), None) => self.resolve_callee(table, ret_index),
+                            _ => CalleeResolution::Done(None),
+                        };
+                    }
+                    if calls.iter().all(|call| call.returns.get(*ret_index).is_none()) {
+                        return CalleeResolution::Done(None);
+                    }
+                    let sig_rets: Vec<ValueType> = calls.into_iter()
+                        .filter(|call| !(call.is_vararg && call.returns.is_empty()))
+                        .map(|call| call.returns.get(*ret_index).cloned().unwrap_or(ValueType::Nil))
+                        .collect();
+                    return CalleeResolution::Done((!sig_rets.is_empty()).then(|| self.ir.dedupe_union_tables(ValueType::make_union(sig_rets))));
                 }
                 if all_funcs.len() > 1 {
-                    union_alt_func_indices = all_funcs[1..].to_vec();
+                    union_alts.funcs = all_funcs[1..].to_vec();
                 }
+                union_alts.inline = types.iter().filter_map(ValueType::inline_call).cloned().collect();
                 all_funcs[0]
             }
             _ => return CalleeResolution::Done(None),
@@ -229,7 +259,30 @@ impl<'a> Analysis<'a> {
             constructor_table_idx,
             call_func_table_idx,
             call_func_is_metamethod,
-            union_alt_func_indices,
+            union_alts,
+        }
+    }
+
+    /// Whether calling the table `idx` runs something: see [`Self::resolve_callee`].
+    fn is_callable_table(&mut self, idx: TableIndex) -> bool {
+        self.table(idx).call_func.is_some()
+            || self.resolve_constructor_func(idx).is_some()
+            || self.unseen_metatable_call(idx).is_some()
+            || self.ir.resolve_workspace_table_call(idx).is_some()
+    }
+
+    /// The function calling the table `idx` runs where no `setmetatable` this file
+    /// builds the table with says: the `__call` of a metatable it is given here, or
+    /// the one its class has (its parents' included), which the class's instances and
+    /// the classes made from it are called through.
+    fn unseen_metatable_call(&mut self, idx: TableIndex) -> Option<FunctionIndex> {
+        if let Some(&func) = self.ir.metatable_calls.get(&self.ir.called_as(idx)) {
+            return Some(func);
+        }
+        let expr = self.ir.call_field(idx)?.expr;
+        match self.resolve_expr(expr)?.into_strip_opaque() {
+            ValueType::Function(Some(func)) => Some(func),
+            _ => None,
         }
     }
 
@@ -256,12 +309,30 @@ impl<'a> Analysis<'a> {
         {
             return args.get(arg).and_then(|&a| self.resolve_expr(a));
         }
-        let result = result?;
+        let result = self.as_called_class(*func, result?);
         let call_offset = match self.expr(expr_id) {
             Expr::FunctionCall { call_range, .. } => call_range.0,
             _ => 0,
         };
         Some(self.apply_call_secrecy(*func, args, is_method_call, call_offset, result))
+    }
+
+    /// `result`, what a call through `func` gives, where that calls a class through
+    /// the `__call` of one it derives from: the instance of the declaring class that
+    /// function makes (`setmetatable({}, self)`) is one of the class called.
+    fn as_called_class(&mut self, func: ExprId, result: ValueType) -> ValueType {
+        let ValueType::Table(Some(made)) = result else { return result };
+        if self.table(made).class_name.is_none() {
+            return result;
+        }
+        match self.resolve_expr(func).map(ValueType::into_strip_opaque) {
+            Some(ValueType::Table(Some(called)))
+                if self.table(called).call_func.is_none()
+                    && self.ir.is_subclass_of(called, made)
+                    && self.resolve_constructor_func(called).is_none()
+                    && self.ir.call_field(called).is_some() => ValueType::Table(Some(called)),
+            _ => result,
+        }
     }
 
     /// Whether the statement call `expr_id`, which the build gave a narrowing of
@@ -386,7 +457,7 @@ impl<'a> Analysis<'a> {
         let func_type = self.resolve_expr(func_expr_id)?;
         // Unwrap opaque aliases — calling an opaque-wrapped function works on the inner type
         let func_type = func_type.into_strip_opaque();
-        let (func_idx, constructor_table_idx, call_func_table_idx, call_func_is_metamethod, union_alt_func_indices) =
+        let (func_idx, constructor_table_idx, call_func_table_idx, call_func_is_metamethod, union_alts) =
             match self.resolve_callee(func_type, ret_index) {
                 CalleeResolution::Done(v) => return v,
                 CalleeResolution::Func {
@@ -394,8 +465,8 @@ impl<'a> Analysis<'a> {
                     constructor_table_idx,
                     call_func_table_idx,
                     call_func_is_metamethod,
-                    union_alt_func_indices,
-                } => (func_idx, constructor_table_idx, call_func_table_idx, call_func_is_metamethod, union_alt_func_indices),
+                    union_alts,
+                } => (func_idx, constructor_table_idx, call_func_table_idx, call_func_is_metamethod, union_alts),
             };
         // A function of this file's own, in a harvest analysis, is its definition here.
         let func_idx = self.ir.own_definition(func_idx).unwrap_or(func_idx);
@@ -705,7 +776,7 @@ impl<'a> Analysis<'a> {
         // can return nothing/nil via the return-only overload path).
         let return_overloads_may_nil = self.func(func_idx).return_overload_may_nil(ret_index);
 
-        if let Some(rt) = self.try_overload_return_types(matching_overload, ret_index, &union_alt_func_indices, ambiguous_overload_ret_type, return_overloads_may_nil, &generic_subs) {
+        if let Some(rt) = self.try_overload_return_types(matching_overload, ret_index, &union_alts, ambiguous_overload_ret_type, return_overloads_may_nil, &generic_subs) {
             // When the matched overload's return is a parameterized class
             // (e.g. `@overload fun(...): FramePool<T, Tp>`), the resolved `rt`
             // is just the bare class table — the `<T, Tp>` args are dropped.
@@ -723,7 +794,7 @@ impl<'a> Analysis<'a> {
             return Some(rt);
         }
 
-        if union_alt_func_indices.is_empty() {
+        if union_alts.is_empty() {
             match self.try_case_return_type(func_idx, slot, &generic_subs, key_arguments.as_ref(), expr_id) {
                 GenericReturn::Value(vt) => return Some(vt),
                 GenericReturn::Deferred => return None,
@@ -740,7 +811,7 @@ impl<'a> Analysis<'a> {
             }
         }
 
-        self.finalize_call_return_type(func_idx, func, ret_index, expr_id, args, &generics, &generic_subs, return_overloads_may_nil, &union_alt_func_indices)
+        self.finalize_call_return_type(func_idx, func, ret_index, expr_id, args, &generics, &generic_subs, return_overloads_may_nil, &union_alts)
     }
 
 
@@ -1299,7 +1370,7 @@ impl<'a> Analysis<'a> {
                             let shape_returns: Vec<ValueType> = sig.returns.iter()
                                 .filter_map(|r| self.resolve_annotation_type_gen(r, generics))
                                 .collect();
-                            Some(ValueType::FunctionSig(Box::new(FunctionShape {
+                            Some(ValueType::FunctionSig(Arc::new(FunctionShape {
                                 params: shape_params,
                                 returns: shape_returns,
                                 is_vararg: sig.is_vararg,
@@ -2034,7 +2105,7 @@ impl<'a> Analysis<'a> {
         &mut self,
         matching_overload: Option<&ResolvedOverload>,
         ret_index: usize,
-        union_alt_func_indices: &[FunctionIndex],
+        union_alts: &UnionAlts,
         ambiguous_overload_ret_type: Option<ValueType>,
         return_overloads_may_nil: bool,
         generic_subs: &HashMap<String, ValueType>,
@@ -2049,8 +2120,8 @@ impl<'a> Analysis<'a> {
                 }
             });
         if let Some(rt) = return_type {
-            if !union_alt_func_indices.is_empty() {
-                return Some(self.merge_union_alt_returns(rt, union_alt_func_indices, ret_index));
+            if !union_alts.is_empty() {
+                return self.merge_union_alt_returns(rt, union_alts, ret_index);
             }
             return Some(rt);
         }
@@ -2233,7 +2304,7 @@ impl<'a> Analysis<'a> {
         generics: &[(String, Option<ValueType>)],
         generic_subs: &HashMap<String, ValueType>,
         return_overloads_may_nil: bool,
-        union_alt_func_indices: &[FunctionIndex],
+        union_alts: &UnionAlts,
     ) -> Option<ValueType> {
         // For non-generic functions returning parameterized types (e.g.
         // `@return IteratorObject<fun(): number, string>`), populate
@@ -2424,6 +2495,13 @@ impl<'a> Analysis<'a> {
         } else {
             ret_type
         };
+        // One of several functions the call may reach gives `nil` past its last value,
+        // where the others may give one.
+        let ret_type = if ret_type.is_none() && !union_alts.is_empty() && self.returns_nothing_at(func_idx, ret_index) {
+            Some(ValueType::Nil)
+        } else {
+            ret_type
+        };
         // If we still have no ret_type, there's no meaningful inference to make.
         ret_type.as_ref()?;
         // Inferred return (no `@return` annotation): propagate the type
@@ -2539,14 +2617,11 @@ impl<'a> Analysis<'a> {
         // When the callee expression was a union of functions (e.g. method
         // call on `A | B`), union the primary return type with the return
         // types from the alternative functions.
-        if !union_alt_func_indices.is_empty() {
-            if let Some(primary) = ret_type {
-                Some(self.merge_union_alt_returns(primary, union_alt_func_indices, ret_index))
-            } else {
-                ret_type
+        match ret_type {
+            Some(primary) if !union_alts.is_empty() => {
+                self.merge_union_alt_returns(primary, union_alts, ret_index)
             }
-        } else {
-            ret_type
+            _ => ret_type,
         }
     }
     /// Resolve method-call receiver info: the `params<F>` projected function index
@@ -3090,7 +3165,7 @@ impl<'a> Analysis<'a> {
                 .filter(|o| {
                     let off = ovl_self_off(o);
                     let non_self_params = &o.params[off..];
-                    let required = non_self_params.iter().filter(|p| !p.optional).count();
+                    let required = self.required_overload_args(primary.0, non_self_params);
                     let total = non_self_params.len();
                     n_args >= required && (o.is_vararg || n_args <= total)
                 })
@@ -3264,6 +3339,14 @@ impl<'a> Analysis<'a> {
         (matching_overload, overload_self_offset, ambiguous_overload_ret_type)
     }
 
+    /// How many arguments a call of `func_idx` through the overload taking `params` has
+    /// to give: all up to the last it can't leave out.
+    fn required_overload_args(&self, func_idx: FunctionIndex, params: &[ResolvedOverloadParam]) -> usize {
+        params.iter()
+            .rposition(|p| !p.optional && !p.typ.as_ref().is_some_and(|t| self.ir.takes_missing_argument(func_idx, t)))
+            .map_or(0, |last| last + 1)
+    }
+
     /// How the call's argument types fit overload `o`, whose params start past
     /// an explicit `self` at `self_off`. An unresolved argument or an untyped
     /// param fits.
@@ -3364,7 +3447,7 @@ impl<'a> Analysis<'a> {
         let mut values: Vec<ExprId> = Vec::new();
         let mut undecided_or_storing = Vec::with_capacity(calls.len());
         for (call, pos) in calls {
-            let writes = self.call_element_writes_at(call, pos);
+            let writes = self.collecting_elements(table_idx, |this| this.call_element_writes_at(call, pos));
             // Drop a call settled as storing nothing, so reads don't revisit it.
             if !writes.is_empty() || !self.call_element_write_memo.contains_key(&(call, pos)) {
                 undecided_or_storing.push((call, pos));
@@ -3585,22 +3668,68 @@ impl<'a> Analysis<'a> {
         }
     }
 
-    /// Merge a primary return type with the `@return` annotations from
-    /// alternative union-member functions at the given `ret_index`.
+    /// Merge a primary return type with what the alternative union-member functions
+    /// return at the given `ret_index`: their `@return`s, or what their bodies do.
+    /// `None` while the fixpoint hasn't typed a `return` of theirs: the call waits for
+    /// it, as for one of the primary's.
     fn merge_union_alt_returns(
-        &self, primary: ValueType, alt_indices: &[FunctionIndex], ret_index: usize,
-    ) -> ValueType {
+        &mut self, primary: ValueType, alts: &UnionAlts, ret_index: usize,
+    ) -> Option<ValueType> {
         let mut parts = vec![primary];
-        for &alt_idx in alt_indices {
-            let alt_anns = &self.func(alt_idx).return_annotations;
-            let has_vararg = self.func(alt_idx).has_vararg_return;
-            if let Some(vt) = alt_anns.get(ret_index).cloned()
-                .or_else(|| if has_vararg { alt_anns.last().cloned() } else { None })
-            {
-                parts.push(vt);
+        for &alt_idx in &alts.funcs {
+            self.ir.ensure_overlay(alt_idx);
+            let alt = self.func(alt_idx);
+            if !alt.return_annotations.is_empty() || alt_idx.is_external() {
+                let annotated = alt.return_annotations.get(ret_index)
+                    .or_else(|| alt.return_annotations.last().filter(|_| alt.has_vararg_return));
+                parts.push(annotated.cloned().unwrap_or(ValueType::Nil));
+                continue;
             }
+            let cases: Vec<ValueType> = alt.overloads.iter()
+                .filter(|o| o.is_return_only)
+                .map(|o| o.return_type_at(ret_index))
+                .collect();
+            if !cases.is_empty() {
+                parts.extend(cases);
+                continue;
+            }
+            if !self.elements_settled && super::queries::return_slot_partly_typed(&self.ir, &alt.rets, ret_index) {
+                return None;
+            }
+            let implicit_nil = alt.implicit_nil_return;
+            let returned = super::queries::return_type_at_slot(&self.ir, &alt.rets, ret_index)
+                .or_else(|| self.tail_call_passthrough_return(alt_idx, ret_index));
+            if implicit_nil || (returned.is_none() && self.returns_nothing_at(alt_idx, ret_index)) {
+                parts.push(ValueType::Nil);
+            }
+            // A generic only its own call would bind says nothing here.
+            parts.extend(returned.filter(|t| !t.contains_type_variable()));
         }
-        ValueType::make_union(parts)
+        for call in &alts.inline {
+            parts.push(call.returns.get(ret_index).cloned().unwrap_or(ValueType::Nil));
+        }
+        Some(self.ir.dedupe_union_tables(ValueType::make_union(parts)))
+    }
+
+    /// Whether `func_idx` definitely returns no value at `slot`: its declared
+    /// `@return`s end before `slot` (with no vararg or overloads), or every
+    /// `return` in its unannotated local body ends before `slot` without a
+    /// trailing call or `...` that may give more.
+    fn returns_nothing_at(&self, func_idx: FunctionIndex, slot: usize) -> bool {
+        let func = self.func(func_idx);
+        if func.has_vararg_return || func.open_returns || !func.overloads.is_empty() {
+            return false;
+        }
+        if !func.return_annotations.is_empty() {
+            return slot >= func.return_annotations.len();
+        }
+        !func_idx.is_external()
+            && func.rets.iter().all(|&sym| {
+                let sym = self.sym(sym);
+                matches!(sym.id, SymbolIdentifier::FunctionRet(_, ret_slot) if ret_slot < slot)
+                    && sym.versions.first().and_then(|v| v.type_source)
+                        .is_some_and(|value| !matches!(self.expr(value), Expr::FunctionCall { .. } | Expr::VarArgs(..)))
+            })
     }
 
     // ── Metatable helpers ─────────────────────────────────────────────────────
@@ -3627,14 +3756,8 @@ impl<'a> Analysis<'a> {
         if tbl_indices.is_empty() { return None; }
 
         // Filter to non-external (local) tables
-        let local_indices: Vec<TableIndex> = tbl_indices.iter()
-            .copied()
-            .filter(|idx| !idx.is_external())
-            .collect();
-
-        if local_indices.is_empty() {
-            return tbl_type;
-        }
+        let (external_indices, local_indices): (Vec<TableIndex>, Vec<TableIndex>) =
+            tbl_indices.iter().copied().partition(|idx| idx.is_external());
 
         // No metatable arg → return the table as-is
         let mt_expr = match args.get(1) {
@@ -3651,6 +3774,16 @@ impl<'a> Analysis<'a> {
                 return tbl_type;
             }
         };
+
+        if !external_indices.is_empty() && let Some(func_idx) = self.resolve_metatable_call_func(mt_idx) {
+            for idx in external_indices {
+                self.ir.metatable_calls.entry(idx).or_insert(func_idx);
+                self.type_call_receiver(func_idx, idx);
+            }
+        }
+        if local_indices.is_empty() {
+            return tbl_type;
+        }
 
         // Resolve __index once and share across all loop iterations — the
         // metatable is the same for every table member in the union, so
@@ -3726,15 +3859,25 @@ impl<'a> Analysis<'a> {
             && let Some(func_idx) = self.resolve_metatable_call_func(mt_idx) {
                 self.ir.tables[tbl_idx.val()].call_func = Some(func_idx);
                 self.ir.tables[tbl_idx.val()].call_func_is_metamethod = true;
-                if let Some(&self_sym) = self.func(func_idx).args.first()
-                    && !self_sym.is_external()
-                    && self.sym(self_sym).versions.first()
-                        .is_some_and(|v| v.resolved_type.is_none())
-                {
-                    self.ir.symbols[self_sym.val()].versions[0].resolved_type =
-                        Some(ValueType::Table(Some(tbl_idx)));
+                self.type_call_receiver(func_idx, tbl_idx);
+                // An instance's class: the instances the file reaches through it
+                // (a function declared to return the class) are called the same way.
+                let class = self.ir.called_as(tbl_idx);
+                if class != tbl_idx {
+                    self.ir.metatable_calls.entry(class).or_insert(func_idx);
                 }
             }
+    }
+
+    /// Type the first parameter of `call`, the `__call` of the metatable given to
+    /// `table`, by that table, unless something else has typed it.
+    fn type_call_receiver(&mut self, call: FunctionIndex, table: TableIndex) {
+        if let Some(&receiver) = self.func(call).args.first()
+            && !receiver.is_external()
+            && self.sym(receiver).versions.first().is_some_and(|v| v.resolved_type.is_none())
+        {
+            self.ir.symbols[receiver.val()].versions[0].resolved_type = Some(ValueType::Table(Some(table)));
+        }
     }
 
     /// Type the fields a `setmetatable` instance holds itself (`self.items = {}` on
@@ -4726,6 +4869,7 @@ impl<'a> Analysis<'a> {
                     narrows_arg: None,
                     stores_into: None,
                     element_returns: Vec::new(),
+                    open_returns: false,
                     requires_constraints: Vec::new(),
                     returns_self_type_args: None,
                     inferred_guard: None,
@@ -4809,7 +4953,7 @@ impl<'a> Analysis<'a> {
                 let new_returns = shape.returns.iter()
                     .map(|r| self.substitute_generics_within(r, subs, keys, in_progress))
                     .collect();
-                ValueType::FunctionSig(Box::new(FunctionShape {
+                ValueType::FunctionSig(Arc::new(FunctionShape {
                     params: new_params,
                     returns: new_returns,
                     is_vararg: shape.is_vararg,
@@ -4862,12 +5006,17 @@ impl<'a> Analysis<'a> {
                 // Callers passing disjoint types leave the param untyped, as a type
                 // the body's uses infer would reject one of them — but where they pass
                 // tables of one type it takes (`Frame`, `table`): frames an XML
-                // template declares of several templates.
+                // template declares of several templates. One that has a type from an
+                // earlier round, before a caller's was known, keeps it, tightened by
+                // the uses typed since: the body's uses all hold.
+                let current = self.ir.symbols[sym_idx.val()].versions.first()
+                    .and_then(|v| v.resolved_type.clone());
                 if !self.caller_types_mutually_compatible(&sym_hints.caller)
                     && (inferred.contains_any()
                         || !matches!(inferred.strip_nil(), ValueType::Table(_))
                         || !sym_hints.caller.iter().all(|c| matches!(c.strip_nil(), ValueType::Table(Some(_)) | ValueType::Intersection(_))
                             && self.is_table_subtype(c, &inferred)))
+                    && !current.as_ref().is_some_and(|current| inferred.is_assignable_to(current))
                 {
                     continue;
                 }
@@ -4903,8 +5052,6 @@ impl<'a> Analysis<'a> {
                 } else {
                     inferred
                 };
-                let current = self.ir.symbols[sym_idx.val()].versions.first()
-                    .and_then(|v| v.resolved_type.clone());
                 if current.as_ref() == Some(&inferred) { continue; }
                 if let Some(ver) = self.ir.symbols[sym_idx.val()].versions.first_mut() {
                     ver.resolved_type = Some(inferred);
@@ -5664,7 +5811,7 @@ impl<'a> Analysis<'a> {
             if overload.is_return_only { continue; }
             let off = if overload.params.first().is_some_and(|p| p.name == "self") { 1 } else { 0 };
             let non_self_params = &overload.params[off..];
-            let required = non_self_params.iter().filter(|p| !p.optional).count();
+            let required = self.required_overload_args(func_idx, non_self_params);
             let total = non_self_params.len();
             if n_args < required || n_args > total { continue; }
             let params: Vec<Option<BackwardInferenceSigParam>> = non_self_params.iter().enumerate().map(|(i, p)| {

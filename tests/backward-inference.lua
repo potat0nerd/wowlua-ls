@@ -1385,3 +1385,35 @@ local function setWatches(watches, old)
 end
 setWatches(nil, 1)
 setWatches({ 1 }, 2)
+
+-- ── A body-typed parameter tightens across rounds even with an untyped caller ──
+---@class BiIconHub
+---@field objects table<string, BiWidget>
+---@field pending table
+local BiIconHub = {}
+---@param key string
+function BiIconHub:Get(key) return self.objects[key] end
+
+---@param t table
+---@return fun(t: table): any
+local function iconKeys(t) return nil --[[@as any]] end
+
+local function buildIcon(name)
+--                       ^ hover: (param) name: string
+    local _label = "Icon_" .. name
+    BiIconHub:Reset(name)
+end
+
+function BiIconHub:Register(name)
+    if self:Get(name) then return end
+    buildIcon(name)
+end
+
+function BiIconHub:Reset(name)
+--                       ^ hover: (param) name: string
+    local _icon = self:Get(name)
+    for pending in iconKeys(self.pending) do
+        buildIcon(pending)
+    end
+end
+BiIconHub:Register("minimap")

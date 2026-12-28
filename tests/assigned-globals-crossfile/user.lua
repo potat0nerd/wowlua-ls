@@ -10,7 +10,7 @@ local row = RowFrame
 RowFrame:SetRowData()
 --       ^ hover: (method) function AssignedRowTemplate:SetRowData()
 local name = MainFrameName
---    ^ hover: (local) name: string
+--    ^ hover: (local) name: string?
 local count = ParsedCount
 --    ^ hover: (local) count: number?
 

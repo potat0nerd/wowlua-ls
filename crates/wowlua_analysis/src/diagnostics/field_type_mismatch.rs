@@ -25,6 +25,7 @@ impl DiagnosticPass for FieldTypeMismatch {
             let Some(ref expected) = field_info.annotation else { continue };
             let Some(actual) = analysis.resolve_expr_type(fa.actual_expr) else { continue };
             let actual = super::literal_checked_type(analysis, fa.actual_expr, actual, expected);
+            let mut checked = actual.clone();
             // A `from_scan` field carries an inferred type from the workspace
             // self-field/global scan, not an author annotation — so a `table` it
             // fabricated is never authoritative for an actual write type.
@@ -42,9 +43,13 @@ impl DiagnosticPass for FieldTypeMismatch {
                 }
                 // A scan-inferred type is not a non-nil contract, so clearing the
                 // field (`self.fade = true` … `self.fade = nil`) is idiomatic, not a
-                // mismatch.
+                // mismatch, and neither is a value that may be missing
+                // (`ns.lib = LibStub:NewLibrary("Lib-1.0", 1)`).
                 if matches!(actual, ValueType::Nil) {
                     continue;
+                }
+                if field_info.annotation_text.is_none() {
+                    checked = checked.strip_nil();
                 }
                 // Scan-inferred *structural* table (a constructor shape captured
                 // from the field's initial assignment). Later field additions can
@@ -70,7 +75,7 @@ impl DiagnosticPass for FieldTypeMismatch {
             // harvest types too — so an explicit `@field T & U` stays strict.)
             if let ValueType::Intersection(members) = expected
                 && (field_info.from_scan || analysis.ir.narrowed_fields.contains(&(fa.table_idx, fa.field_name.clone())))
-                && members.iter().any(|m| actual.is_assignable_to(m) || analysis.is_table_subtype(&actual, m))
+                && members.iter().any(|m| checked.is_assignable_to(m) || analysis.is_table_subtype(&checked, m))
             {
                 continue;
             }
@@ -80,11 +85,11 @@ impl DiagnosticPass for FieldTypeMismatch {
                 if stripped.is_assignable_to(expected) { continue; }
                 if analysis.is_table_subtype(&stripped, expected) { continue; }
             }
-            if actual.is_assignable_to(expected) {
+            if checked.is_assignable_to(expected) {
                 continue;
             }
-            if analysis.is_table_subtype(&actual, expected) {
-                analysis.check_excess_structural_fields(excess_inject, &actual, expected, fa.expr_start as usize, fa.expr_end as usize);
+            if analysis.is_table_subtype(&checked, expected) {
+                analysis.check_excess_structural_fields(excess_inject, &checked, expected, fa.expr_start as usize, fa.expr_end as usize);
                 continue;
             }
             let expected_str = analysis.format_value_type_depth(expected, 1);

@@ -163,6 +163,7 @@ impl DiagnosticPass for CallArity {
 
             // Missing parameter check
             if actual_count < expected_count && !last_is_multi {
+                let omittable = |ty: &ValueType| analysis.ir.takes_missing_argument(func_idx, ty);
                 let required_count = {
                     let mut count = expected_count;
                     for i in (self_offset..func.args.len()).rev() {
@@ -171,8 +172,8 @@ impl DiagnosticPass for CallArity {
                             .is_none_or(|a| matches!(a, crate::annotations::AnnotationType::Simple(s) if s.is_empty()));
                         let is_ann_nullable = func.param_annotations.get(i)
                             .is_some_and(crate::annotations::annotation_type_is_nullable)
-                            // An alias whose type allows `nil`.
-                            || analysis.ir.param_decl_type(func, i).is_some_and(ValueType::contains_nil);
+                            // `any`, or an alias whose type allows `nil`.
+                            || analysis.ir.param_decl_type(func, i).is_some_and(omittable);
                         if is_optional || is_unannotated || is_ann_nullable {
                             count -= 1;
                         } else {
@@ -186,7 +187,7 @@ impl DiagnosticPass for CallArity {
                         if o.is_return_only { return false; }
                         let o_self = if o.params.first().is_some_and(|p| p.name == "self") { 1 } else { 0 };
                         let required = o.params.iter().skip(o_self)
-                            .rev().take_while(|p| p.optional).count();
+                            .rev().take_while(|p| p.optional || p.typ.as_ref().is_some_and(omittable)).count();
                         actual_count >= o.params.len() - o_self - required
                     });
                     if !overload_satisfied {

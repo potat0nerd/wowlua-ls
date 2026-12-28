@@ -1788,12 +1788,21 @@ impl AnalysisResult {
         self.format_type_depth(&unified, depth + 1)
     }
 
+    /// The function calling the table `idx` runs through its metatable: one the table
+    /// is built with, or one this file gives a table built elsewhere
+    /// (`Ir::metatable_calls`).
+    fn metatable_call_func(&self, idx: TableIndex) -> Option<FunctionIndex> {
+        let table = self.table(idx);
+        match table.call_func {
+            Some(func) => table.call_func_is_metamethod.then_some(func),
+            None => self.ir.metatable_calls.get(&self.ir.called_as(idx)).copied(),
+        }
+    }
+
     /// Format the `__call` metamethod signature for a callable table.
-    /// Returns `None` if the table has no metamethod-based `call_func`.
+    /// Returns `None` if the table has none (`Self::metatable_call_func`).
     pub(super) fn format_call_signature(&self, table_idx: TableIndex) -> Option<String> {
-        let table = self.table(table_idx);
-        let func_idx = table.call_func?;
-        if !table.call_func_is_metamethod { return None; }
+        let func_idx = self.metatable_call_func(table_idx)?;
         let func = self.func(func_idx);
         // The first parameter of a __call metamethod always receives the table
         // being called (the implicit receiver), regardless of its name — skip it
@@ -1849,17 +1858,34 @@ impl AnalysisResult {
         }
     }
 
-    /// Append `__call` signature to `type_str` and merge `__call` doc with existing doc.
-    pub(super) fn append_call_hover(&self, table_idx: TableIndex, type_str: &mut String, base_doc: Option<HoverDoc>) -> Option<HoverDoc> {
+    /// Append the `__call` signature of a value of type `ty`, a callable table, to
+    /// `type_str` and merge `__call` doc with existing doc.
+    pub(super) fn append_call_hover(&self, ty: &ValueType, type_str: &mut String, base_doc: Option<HoverDoc>) -> Option<HoverDoc> {
+        let table_idx = match ty {
+            ValueType::Table(Some(idx)) => *idx,
+            ValueType::TableShape(shape) => {
+                if let Some(call) = &shape.call {
+                    *type_str = format!("{}\n\n__call{}", type_str, self.format_shape_signature(call, 0, false));
+                }
+                return base_doc;
+            }
+            _ => return base_doc,
+        };
         if let Some(call_sig) = self.format_call_signature(table_idx) {
             *type_str = format!("{}\n\n{}", type_str, call_sig);
+        } else if let Some(call) = self.workspace_table_call(table_idx) {
+            *type_str = format!("{}\n\n__call{}", type_str, self.format_shape_signature(call, 0, false));
         }
-        let table = self.table(table_idx);
-        if let Some(func_idx) = table.call_func.filter(|_| table.call_func_is_metamethod) {
+        if let Some(func_idx) = self.metatable_call_func(table_idx) {
             HoverDoc::join(base_doc.into_iter().chain(self.format_function_doc(func_idx)), "\n\n")
         } else {
             base_doc
         }
+    }
+
+    /// What calling the table `idx` runs, where the analysis asked another file.
+    fn workspace_table_call(&self, idx: TableIndex) -> Option<&crate::types::FunctionShape> {
+        self.ir.workspace_table_calls.get(&self.ir.workspace_table(idx)?)?.as_deref()
     }
 
     pub fn format_value_type_depth(&self, vt: &ValueType, depth: usize) -> String {
@@ -2205,8 +2231,17 @@ impl AnalysisResult {
     /// `format_function_value` but reads the self-contained shape instead of an
     /// arena `Function`.
     pub(super) fn format_function_shape(&self, shape: &crate::types::FunctionShape, depth: usize) -> String {
+        format!("fun{}", self.format_shape_signature(shape, depth, true))
+    }
+
+    /// The `(params): returns` of an inline signature; a parameter of type `any` shows
+    /// that only with `spell_any`, as its file does for one nothing types.
+    fn format_shape_signature(&self, shape: &crate::types::FunctionShape, depth: usize, spell_any: bool) -> String {
         let mut all_args: Vec<String> = shape.params.iter().map(|p| {
             let suffix = if p.optional { "?" } else { "" };
+            if !spell_any && p.ty == ValueType::Any {
+                return format!("{}{}", p.name, suffix);
+            }
             // A receiver collapses as its definition shows it (`format_function_value`).
             let param_depth = if p.name == "self" && depth > 0 { depth.max(5) } else { depth + 1 };
             let type_str = self.format_value_type_depth(&p.ty, param_depth);
@@ -2219,11 +2254,11 @@ impl AnalysisResult {
             .map(|vt| self.format_value_type_depth(vt, depth + 1))
             .collect();
         if rets.is_empty() {
-            format!("fun({})", all_args.join(", "))
+            format!("({})", all_args.join(", "))
         } else if rets.len() == 1 {
-            format!("fun({}): {}", all_args.join(", "), rets[0])
+            format!("({}): {}", all_args.join(", "), rets[0])
         } else {
-            format!("fun({}): {}", all_args.join(", "), join_returns(&rets))
+            format!("({}): {}", all_args.join(", "), join_returns(&rets))
         }
     }
 
@@ -3188,14 +3223,14 @@ mod container_shape_tests {
     fn container_shape_renders_as_array_and_map() {
         let ar = empty_result();
         // No key → array display, matching a real `Table` array.
-        let arr = ValueType::TableShape(Box::new(TableShape::new_container(
+        let arr = ValueType::TableShape(Arc::new(TableShape::new_container(
             vec![],
             None,
             ValueType::String(None),
         )));
         assert_eq!(ar.format_value_type_depth(&arr, 0), "string[]");
         // Key present → map display.
-        let map = ValueType::TableShape(Box::new(TableShape::new_container(
+        let map = ValueType::TableShape(Arc::new(TableShape::new_container(
             vec![],
             Some(ValueType::Number),
             ValueType::String(None),
@@ -3207,7 +3242,7 @@ mod container_shape_tests {
     fn array_element_parenthesization_is_structural() {
         let ar = empty_result();
         // Union element → parenthesized (ambiguous otherwise).
-        let arr_union = ValueType::TableShape(Box::new(TableShape::new_container(
+        let arr_union = ValueType::TableShape(Arc::new(TableShape::new_container(
             vec![],
             None,
             ValueType::make_union(vec![ValueType::Number, ValueType::String(None)]),
@@ -3216,12 +3251,12 @@ mod container_shape_tests {
         // Nested map element → NOT parenthesized (structural rule; the old
         // string-based `contains(' ')` heuristic wrongly wrapped it), matching the
         // canonical `Table(idx)` / same-file rendering.
-        let inner_map = ValueType::TableShape(Box::new(TableShape::new_container(
+        let inner_map = ValueType::TableShape(Arc::new(TableShape::new_container(
             vec![],
             Some(ValueType::String(None)),
             ValueType::Number,
         )));
-        let arr_of_maps = ValueType::TableShape(Box::new(TableShape::new_container(
+        let arr_of_maps = ValueType::TableShape(Arc::new(TableShape::new_container(
             vec![],
             None,
             inner_map,

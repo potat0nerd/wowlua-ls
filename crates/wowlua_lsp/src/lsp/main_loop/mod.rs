@@ -2758,6 +2758,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    /// The server follows the libraries and addon objects calls create as the one-shot
+    /// scan `check` and the annotation tests use does: each file of their fixtures has the
+    /// member and argument diagnostics its assertions say.
+    #[test]
+    fn call_objects_are_followed_as_the_one_shot_scan_follows_them() {
+        let Ok(stubs) = load_precomputed_stubs() else { return };
+        let stub_pre_globals = Arc::new(stubs.pre_globals);
+        let mut stub_scan = stubs.scan_index;
+        const CHECKED: [&str; 2] = ["undefined-field", "type-mismatch"];
+        for folder in ["embedded-library", "embedded-namespace"] {
+            let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests").join(folder).canonicalize().unwrap();
+            let mut ws = WorkspaceState::for_test(Some(dir.clone()));
+            ws.stub_pre_globals = Arc::clone(&stub_pre_globals);
+            ws.stub_scan = stub_scan;
+            rescan_workspace_from_disk(&mut HashMap::default(), &mut ws);
+            let mut expected = Vec::new();
+            let mut found = Vec::new();
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                let file = path.file_name().unwrap().to_string_lossy().into_owned();
+                let text = std::fs::read_to_string(&path).unwrap();
+                let mut code_line = 0;
+                for (number, line) in text.lines().enumerate() {
+                    if !line.starts_with("--") {
+                        code_line = number;
+                    } else if let Some((_, code)) = line.split_once("^ diag: ") && CHECKED.contains(&code) {
+                        expected.push((file.clone(), code_line, code.to_string()));
+                    }
+                }
+                let (tree, analysis) = analyze_lua(&abs_path_to_uri(&path).unwrap(), &text, &ws.pre_globals, &ws.configs);
+                found.extend(analysis.run_diagnostics(&tree).into_iter().filter(|d| CHECKED.contains(&d.code)).map(|d| {
+                    (file.clone(), text[..d.start].matches('\n').count(), d.code.to_string())
+                }));
+            }
+            expected.sort();
+            found.sort();
+            assert_eq!(found, expected, "{folder}");
+            stub_scan = ws.stub_scan;
+        }
+    }
+
     /// Call hierarchy from a prepared item: the incoming/outgoing requests find the
     /// function again from the offset the item stores, which was the definition's
     /// start (where nothing resolves), so both always came back empty. An outgoing
@@ -3065,6 +3106,7 @@ mod tests {
                 assigned_call_local: None,
                 through_local: None,
                 through_callee: None,
+                call_class: None,
                 through_alias: false,
                 moved_from_local: false,
                 enum_members: false,
@@ -3481,7 +3523,7 @@ mod tests {
 
         // Pre-populate globals/classes/aliases so only the events path is tested.
         // (Without this, globals_changed is true because the file isn't in the map yet.)
-        let (mut globals, _) = crate::annotations::scan_file_globals_with_synth(root, Some(&file_path), crate::annotations::CorrelatedReturns::Skip, crate::annotations::ProtectedPrefix::Explicit, &crate::annotations::CreatesGlobalMap::default());
+        let (mut globals, _) = crate::annotations::scan_file_globals_with_synth(root, Some(&file_path), crate::annotations::CorrelatedReturns::Skip, crate::annotations::ProtectedPrefix::Explicit, &crate::annotations::CreatesGlobalMap::default(), None);
         let scan_pre = crate::annotations::scan_all_annotations(root);
         super::scan::mark_meta_globals(&mut globals, scan_pre.has_meta);
         ws.ws_file_globals.insert(file_path.clone(), globals);
@@ -3544,7 +3586,7 @@ mod tests {
             let root = crate::syntax::SyntaxNode::new_root(&tree);
             let (globals, _) = crate::annotations::scan_file_globals_with_synth(
                 root, Some(&path), crate::annotations::CorrelatedReturns::Skip,
-                crate::annotations::ProtectedPrefix::Explicit, &crate::annotations::CreatesGlobalMap::default());
+                crate::annotations::ProtectedPrefix::Explicit, &crate::annotations::CreatesGlobalMap::default(), None);
             let mut classes = crate::annotations::scan_all_annotations(root).classes;
             for class in &mut classes {
                 class.def_path = Some(path.clone());
@@ -3624,6 +3666,7 @@ mod tests {
             assigned_call_local: None,
             through_local: None,
             through_callee: None,
+            call_class: None,
             through_alias: false,
             moved_from_local: false,
             enum_members: false,
@@ -5058,7 +5101,7 @@ end
             let root = crate::syntax::SyntaxNode::new_root(&tree);
             let (mut globals, _) = crate::annotations::scan_file_globals_with_synth(
                 root, Some(&path), crate::annotations::CorrelatedReturns::Skip,
-                crate::annotations::ProtectedPrefix::Explicit, &crate::annotations::CreatesGlobalMap::default());
+                crate::annotations::ProtectedPrefix::Explicit, &crate::annotations::CreatesGlobalMap::default(), None);
             let scan = crate::annotations::scan_all_annotations(root);
             super::scan::mark_meta_globals(&mut globals, scan.has_meta);
             ws.ws_file_globals.insert(path.clone(), globals);
@@ -5121,7 +5164,7 @@ end
             let root = crate::syntax::SyntaxNode::new_root(&tree);
             let (mut globals, _) = crate::annotations::scan_file_globals_with_synth(
                 root, Some(&path), crate::annotations::CorrelatedReturns::Skip,
-                crate::annotations::ProtectedPrefix::Explicit, &crate::annotations::CreatesGlobalMap::default());
+                crate::annotations::ProtectedPrefix::Explicit, &crate::annotations::CreatesGlobalMap::default(), None);
             let scan = crate::annotations::scan_all_annotations(root);
             super::scan::mark_meta_globals(&mut globals, scan.has_meta);
             ws.ws_file_globals.insert(path.clone(), globals);

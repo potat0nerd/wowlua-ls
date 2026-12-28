@@ -707,6 +707,19 @@ impl NarrowingState {
             .find_map(|si| self.field_assignment_narrowed.get(&si)?.get(&key).copied())
     }
 
+    /// Whether `scope` itself, not one around it, has a guard's or a write's fact about
+    /// `target`.
+    fn has_fact(&self, scope: ScopeIndex, target: &NarrowTarget) -> bool {
+        self.narrowed.get(&scope).is_some_and(|s| s.contains(target))
+            || self.falsy_narrowed.get(&scope).is_some_and(|s| s.contains(target))
+            || self.type_narrowed.get(&scope).is_some_and(|m| m.contains_key(target))
+            || self.type_stripped.get(&scope).is_some_and(|m| m.contains_key(target))
+            || self.field_assignment_narrowed.get(&scope).is_some_and(|m| m.contains_key(target))
+            || matches!(target, NarrowTarget::Symbol(sym)
+                if self.truthy_narrowed_symbols.get(&scope).is_some_and(|s| s.contains(sym))
+                    || self.type_filtered_symbols.get(&scope).is_some_and(|m| m.contains_key(sym)))
+    }
+
     /// Whether a scope has a fresh narrowing entry for `sym_idx` (a re-narrowing
     /// after a reassignment override). Reads the merged `narrowed`/`falsy_narrowed`
     /// (Symbol entries) and `type_narrowed` (Symbol entries OR any Field rooted at `sym_idx`).
@@ -1050,6 +1063,17 @@ pub struct Ir {
     /// The entry versions through which a function reads a local declared
     /// outside it, keyed by `(symbol, version)` (see `upvalues.rs`).
     pub upvalue_entries: HashMap<(SymbolIndex, usize), upvalues::UpvalueEntry>,
+    /// The parameters and annotated locals a function reads from outside that the file
+    /// writes where the function can't see it coming, by the function's body scope.
+    /// They keep the type of the version visible where the function is defined (a
+    /// plain local gets an entry version instead).
+    pub rewritten_upvalues: HashSet<(ScopeIndex, SymbolIndex)>,
+    /// Reads, in a function, whose type rests on the code around the function: of a
+    /// field a guard or a write there narrows (`self.page = page`, then
+    /// `RunNextFrame(function() … self.page … end)`), and of the
+    /// [`Self::rewritten_upvalues`]. The function may run once that no longer holds, so
+    /// the type doesn't settle a condition (`diagnostics::rests_on_outside_code`).
+    pub outside_facts: HashSet<ExprId>,
     /// The `BranchMerge`s typing `upvalue_entries`: unresolved, not `any`, while
     /// none of their writes has resolved.
     pub upvalue_merges: HashSet<ExprId>,
@@ -1264,6 +1288,13 @@ pub struct Ir {
     /// file are re-analyzed, instead of every open tab. Accumulated during resolve;
     /// nested harvest analyses record into their own (discarded) `Ir`.
     pub deferred_dep_files: crate::collections::HashSet<std::path::PathBuf>,
+    /// The `__call` of the metatable this file gives a table it doesn't build itself
+    /// (`setmetatable(ns.Queue, { __call = … })`, another file's), or an instance of a
+    /// class, by that table or the class (`Self::called_as`).
+    pub metatable_calls: HashMap<TableIndex, FunctionIndex>,
+    /// What calling a workspace table runs, for each this file's analysis asked the
+    /// other files of (`Self::resolve_workspace_table_call`).
+    pub workspace_table_calls: HashMap<TableIndex, Option<Arc<crate::types::FunctionShape>>>,
 }
 
 /// Metadata for a string literal argument annotated as `expression<C, R>`.
@@ -1440,6 +1471,14 @@ impl Ir {
         func_idx.is_external() && func_idx.ext_offset() < self.ext.stub_functions_end
     }
 
+    /// Whether a call may leave out a trailing argument of `func_idx` typed `ty`. A Lua
+    /// function can't tell a missing argument from `nil`, which `any` holds as well as a
+    /// type naming it. The game's own functions can, and some refuse the call
+    /// (`type()`).
+    pub fn takes_missing_argument(&self, func_idx: FunctionIndex, ty: &ValueType) -> bool {
+        ty.contains_nil() || (ty.contains_any() && !self.is_stub_function(func_idx))
+    }
+
     /// Check if a table index represents the `_G` global environment table.
     /// Matches both the external `_G` symbol's table and per-file `@class _G`
     /// overlay tables that shadow it.
@@ -1457,6 +1496,18 @@ impl Ir {
         self.scopes[0].symbols.get(&id).copied()
             .filter(|sym| !self.local_decl_symbols.contains(sym))
             .or_else(|| self.ext.scope0_symbols.get(&id).copied())
+            .or_else(|| self.ext.framexml_scope0_symbols.get(&id).copied().filter(|_| self.framexml_enabled))
+    }
+
+    /// The symbol `_G.name` stands for at `scope_idx`: the global
+    /// ([`Self::global_env_symbol`]), whatever local or parameter of that name is in
+    /// scope there (`_G.time()` in a function taking a `time`). A name the file
+    /// writes through `_G` itself (`_G.Foo = Foo`, in `written_through_g`) is the
+    /// variable in scope, which the write is a version of.
+    pub fn g_field_symbol(&self, name: &str, scope_idx: ScopeIndex, written_through_g: &HashSet<String>) -> Option<SymbolIndex> {
+        written_through_g.contains(name)
+            .then(|| self.get_symbol(&SymbolIdentifier::Name(name.to_string()), scope_idx)).flatten()
+            .or_else(|| self.global_env_symbol(name))
     }
 
     /// Allocate the next creation_order value (monotonically increasing).
@@ -2145,9 +2196,10 @@ impl Ir {
                 format!("I({})", parts.join("&"))
             }
             ValueType::TableShape(shape) => {
-                let parts: Vec<String> = shape.fields.iter()
+                let mut parts: Vec<String> = shape.fields.iter()
                     .map(|(n, t)| format!("{}:{}", n, self.type_sig_str(Some(t), depth + 1)))
                     .collect();
+                parts.extend(shape.call.as_ref().map(|call| self.type_sig_str(Some(&ValueType::FunctionSig(Arc::clone(call))), depth + 1)));
                 format!("S({{{}}})", parts.join(","))
             }
         }
@@ -3137,7 +3189,7 @@ impl Ir {
     pub fn is_generic_table(&self, ty: &ValueType) -> bool {
         match ty {
             ValueType::Table(None) => true,
-            ValueType::TableShape(shape) => shape.fields.is_empty() && shape.value_type.is_none() && shape.key_type.is_none(),
+            ValueType::TableShape(shape) => shape.is_empty(),
             ValueType::Table(Some(idx)) => idx.is_external()
                 && self.table(*idx).is_shapeless()
                 && self.overlay_fields.get(idx).is_none_or(|fields| fields.is_empty()),
@@ -3693,7 +3745,7 @@ impl Ir {
         // whose members didn't cross (`{}` beside a frame the function writes
         // fields on), whose reads stay unchecked.
         let empty_record = |m: &ValueType| {
-            matches!(m, ValueType::TableShape(shape) if shape.fields.is_empty() && shape.value_type.is_none())
+            matches!(m, ValueType::TableShape(shape) if shape.is_empty())
         };
         let stripped = match ty.strip_nil() {
             ValueType::Union(members) => {
@@ -3806,6 +3858,20 @@ impl Ir {
                     .or_else(|| self.table(class).fields.get(field_name)
                         .filter(|fi| !self.is_xml_array(class, field_name, fi) && !self.is_table_placeholder(fi)))
             })
+    }
+
+    /// The table `Self::metatable_calls` holds the `__call` of the table `idx` by: the
+    /// class it is an instance of, else itself.
+    pub fn called_as(&self, idx: TableIndex) -> TableIndex {
+        self.table(idx).class_name.as_ref().and_then(|name| self.classes.get(name)).copied().unwrap_or(idx)
+    }
+
+    /// The `__call` field of the class `idx`, its parents' included, which its instances
+    /// and the classes made from it are called through.
+    pub fn call_field(&self, idx: TableIndex) -> Option<&FieldInfo> {
+        let table = self.table(idx);
+        table.class_name.as_ref()?;
+        self.get_field(idx, "__call").or_else(|| table.parent_classes.iter().find_map(|&p| self.get_field(p, "__call")))
     }
 
     /// The field `field_name` this file writes on its own table of the workspace
@@ -4515,6 +4581,26 @@ impl Ir {
             if ensure_sufficient_stack(|| self.is_subclass_of_inner(p, parent_idx, visited)) { return true; }
         }
         false
+    }
+
+    /// The class `idx` is another spelling of: one it derives from whose name differs
+    /// only in case. The stubs declare each widget class so (`---@class frame : Frame`),
+    /// since the game reads the type `CreateFrame("frame")` names in any case.
+    fn respelled_class(&self, idx: TableIndex) -> Option<TableIndex> {
+        let table = self.table(idx);
+        let name = table.class_name.as_deref()?;
+        table.parent_classes.iter().copied().find(|&parent| {
+            self.table(parent).class_name.as_deref()
+                .is_some_and(|parent| parent != name && parent.eq_ignore_ascii_case(name))
+        })
+    }
+
+    /// Whether a value of class `actual` is one of class `expected`: of that class, of a
+    /// subclass ([`Self::is_subclass_of`]), or, `expected` being another spelling of a
+    /// class ([`Self::respelled_class`]), of the class it spells.
+    pub fn is_value_of_class(&self, actual: TableIndex, expected: TableIndex) -> bool {
+        self.is_subclass_of(actual, expected)
+            || self.respelled_class(expected).is_some_and(|class| self.is_subclass_of(actual, class))
     }
 
     /// The class whose own table the variable `sym` (named `name`) is: the class a
@@ -5295,6 +5381,8 @@ pub struct Analysis<'a> {
     pub resolving_exprs: Vec<bool>,
     pub resolve_depth: usize,
     pub resolve_work_count: usize,
+    /// How many of those the file may take (`Analysis::MAX_RESOLVE_WORK`).
+    resolve_work_limit: usize,
     /// Dense cache for resolved expression types, indexed by `ExprId.val()`.
     /// Only caches local expressions (< EXT_BASE); external expressions resolve
     /// through fast paths (Literal, FunctionDef) and skip the cache.
@@ -5362,6 +5450,19 @@ pub struct Analysis<'a> {
     /// `call_element_writes` per (call, argument position), kept once the call's
     /// callee and arguments have resolved.
     call_element_write_memo: HashMap<(ExprId, usize), Vec<ExprId>>,
+    /// The tables whose element writes are being collected (`Analysis::collecting_elements`).
+    collecting_tables: Vec<TableIndex>,
+    /// Reads of a table's elements cut while they were being collected
+    /// (`Analysis::closes_element_cycle`): what is resolved through one stays uncached.
+    element_cycle_cuts: usize,
+    /// Where the file's writes under run-time keys land (`Analysis::is_written_elements`).
+    placed_writes: element_writes::PlacedWrites,
+    /// Counts the fixpoint's passes over what has no type yet.
+    resolve_pass: usize,
+    /// The records whose named fields are values of different kinds, which reading
+    /// one under a run-time key found (`Analysis::are_unlike`): such a read is `any`,
+    /// a type `resolve_expr` doesn't cache.
+    unlike_records: HashSet<TableIndex>,
     /// Set once the fixpoint has nothing left to try: reads that waited on
     /// element types that never resolved then take what they can
     /// (`Ir::unknown_element_tables`, a table's named fields).
@@ -5702,6 +5803,8 @@ impl<'a> Analysis<'a> {
                 narrowing_calls: HashMap::default(),
                 narrowing_candidates: HashSet::default(),
                 narrowed_fields: HashSet::default(),
+                rewritten_upvalues: HashSet::default(),
+                outside_facts: HashSet::default(),
                 call_resolutions: HashMap::default(),
                 and_guarded_call_exprs: HashSet::default(),
                 and_guarded_flavor_exprs: HashMap::default(),
@@ -5762,6 +5865,8 @@ impl<'a> Analysis<'a> {
                 own_map_slots: HashMap::default(),
                 own_map_kept: HashSet::default(),
                 deferred_dep_files: crate::collections::HashSet::default(),
+                metatable_calls: HashMap::default(),
+                workspace_table_calls: HashMap::default(),
             },
             deep_field_injections: Vec::new(),
             ctor_twins: HashMap::default(),
@@ -5776,6 +5881,7 @@ impl<'a> Analysis<'a> {
             resolving_exprs: Vec::new(),
             resolve_depth: 0,
             resolve_work_count: 0,
+            resolve_work_limit: usize::MAX,
             resolved_expr_cache: Vec::new(),
             projection_deferred: false,
             builder_call_memo: HashMap::default(),
@@ -5792,6 +5898,11 @@ impl<'a> Analysis<'a> {
             table_arg_calls: HashMap::default(),
             table_fill_calls: HashMap::default(),
             call_element_write_memo: HashMap::default(),
+            collecting_tables: Vec::new(),
+            element_cycle_cuts: 0,
+            placed_writes: element_writes::PlacedWrites::default(),
+            resolve_pass: 0,
+            unlike_records: HashSet::default(),
             elements_settled: false,
             dropped_reads: HashSet::default(),
             own_elements: HashSet::default(),
@@ -6177,7 +6288,7 @@ pub fn is_table_subtype_impl(
         (ValueType::Table(Some(a)), ValueType::String(None)) if ir.table(*a).enum_kind == EnumKind::String => true,
         (ValueType::String(_), ValueType::Table(Some(b))) if ir.table(*b).enum_kind == EnumKind::String => true,
         (ValueType::Table(Some(a)), ValueType::Table(Some(b))) => {
-            if ir.is_subclass_of(*a, *b) { return true; }
+            if ir.is_value_of_class(*a, *b) { return true; }
             let at = ir.table(*a);
             let bt = ir.table(*b);
             // Workspace-scan placeholder tables accept any table value.  These
@@ -6201,7 +6312,7 @@ pub fn is_table_subtype_impl(
             // @class Pool with @field [string] Widget — a Widget would be accepted
             // where a Pool is expected — but this is acceptable since the pattern
             // is almost exclusively used for enum-like types in practice.
-            // Uses is_subclass_of (not recursive is_table_subtype_impl) to avoid
+            // Uses is_value_of_class (not recursive is_table_subtype_impl) to avoid
             // infinite recursion from circular value_type chains.
             if bt.class_name.is_some() {
                 let vt = bt.value_type.as_ref().or_else(|| {
@@ -6210,7 +6321,7 @@ pub fn is_table_subtype_impl(
                 });
                 if let Some(vt) = vt
                     && (actual.is_assignable_to(vt)
-                        || matches!((actual, vt), (ValueType::Table(Some(a_idx)), ValueType::Table(Some(v_idx))) if ir.is_subclass_of(*a_idx, *v_idx)))
+                        || matches!((actual, vt), (ValueType::Table(Some(a_idx)), ValueType::Table(Some(v_idx))) if ir.is_value_of_class(*a_idx, *v_idx)))
                 {
                     return true;
                 }
@@ -6853,4 +6964,3 @@ mod element_write_tests {
         assert!(!written("options"));
     }
 }
-

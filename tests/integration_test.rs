@@ -17,13 +17,15 @@ use wowlua_ls::syntax::SyntaxNode;
 use wowlua_ls::syntax::tree::SyntaxTree;
 use wowlua_ls::types::{self, CodeLensKind, CodeLensTarget, DefinitionResult, DocumentSymbolEntry, DocumentSymbolKind, InlayHintConfig, InlayHintData};
 
-/// Shared PreResolvedGlobals for all --with-stubs tests.
-/// Built exactly once across the entire test suite.
-static STUB_GLOBALS: LazyLock<Arc<PreResolvedGlobals>> = LazyLock::new(|| {
+/// The stubs all --with-stubs tests share: the globals to build on, and what a
+/// workspace scan reads of their declarations. Loaded once across the entire test suite.
+static STUBS: LazyLock<(Arc<PreResolvedGlobals>, annotations::StubScanIndex)> = LazyLock::new(|| {
     let stubs = lsp::load_precomputed_stubs()
         .expect("Precomputed stubs not found — run `cargo run -- regenerate-stubs` first");
-    Arc::new(stubs.pre_globals)
+    (Arc::new(stubs.pre_globals), stubs.scan_index)
 });
+
+static STUB_GLOBALS: LazyLock<Arc<PreResolvedGlobals>> = LazyLock::new(|| STUBS.0.clone());
 
 /// Configuration for running annotation tests on a Lua file.
 struct TestConfig<'a> {
@@ -116,11 +118,9 @@ fn run_annotation_tests_against(config: &TestConfig, globals: Globals) {
         Globals::Stubs => STUB_GLOBALS.clone(),
         Globals::StubWorkspace => {
             let dir = abs_scan_dir.as_ref().expect("a workspace build scans scan_dir");
-            // Pass the stub `@creates-global` specs (but empty stub globals/classes,
-            // to keep defclass/built-name scan behavior unchanged) so that named
-            // globals from e.g. `CreateFrame(type, "Name")` are detected — mirroring
-            // the LSP, which scans with stubs available.
-            let scan = lsp::scan_workspace_with_stubs(std::slice::from_ref(dir), &mut project_configs, &annotations::StubScanIndex::default(), STUB_GLOBALS.creates_global_specs());
+            // With the stubs' declarations, as the LSP scans: the classes and globals
+            // their functions create (`NewAddon("Name")`, `CreateFrame(type, "Name")`).
+            let scan = lsp::scan_workspace_with_stubs(std::slice::from_ref(dir), &mut project_configs, &STUBS.1, STUB_GLOBALS.creates_global_specs());
             let (sc, mut sa, sg, ans, se, ws_callable) = (scan.classes, scan.aliases, scan.globals, scan.addon_ns_class_files, scan.events, scan.callable_classes);
             wowlua_ls::annotations::register_event_type_aliases(&mut sa, &se);
             let stub_pre = &*STUB_GLOBALS;
@@ -2944,6 +2944,8 @@ fn slot_frames_crossfile() {
         "tests/slot-frames/castbar_user.lua",
         "tests/slot-frames/options_main.lua",
         "tests/slot-frames/options_user.lua",
+        "tests/slot-frames/hub_panel.lua",
+        "tests/slot-frames/hub_user.lua",
     ] {
         run_annotation_tests(&TestConfig {
             lua_file,
@@ -2968,6 +2970,23 @@ fn slot_frames_crossfile() {
     let hovers = String::from_utf8_lossy(&output.stdout);
     let hover = hovers.lines().find(|l| l.starts_with("options_main.lua:2:16 ")).unwrap_or_default();
     assert_eq!(hover.matches("LoadAndShow(").count(), 1, "{hover}");
+}
+
+// Tables made callable with `setmetatable(t, { __call = … })` are called from other
+// files as from their own. They need the stubs' `setmetatable`.
+#[test]
+fn callable_tables_crossfile() {
+    for lua_file in [
+        "tests/callable-tables/core.lua",
+        "tests/callable-tables/parts.lua",
+        "tests/callable-tables/user.lua",
+    ] {
+        run_annotation_tests(&TestConfig {
+            lua_file,
+            with_stubs: true,
+            scan_dir: Some("tests/callable-tables"),
+        });
+    }
 }
 
 // Functions defined through a file-level local alias of a global table, of the addon
@@ -10477,11 +10496,25 @@ fn untyped_addon() {
     });
 }
 
+/// Libraries and addon objects a call creates, by the ways their files and others
+/// define functions on them.
 #[test]
 fn embedded_library() {
-    run_annotation_tests(&TestConfig {
-        lua_file: "tests/embedded-library/test.lua",
-        with_stubs: true,
-        scan_dir: Some("tests/embedded-library"),
-    });
+    for file in [
+        "test", "user", "global", "global_parts", "annotated", "cast", "cast_parts", "handed_out",
+        "fallback", "fallback_two", "fields", "addons", "addons_parts", "addons_user",
+    ] {
+        run_annotation_tests(&TestConfig {
+            lua_file: &format!("tests/embedded-library/{file}.lua"),
+            with_stubs: true,
+            scan_dir: Some("tests/embedded-library"),
+        });
+    }
+    for file in ["main", "user"] {
+        run_annotation_tests(&TestConfig {
+            lua_file: &format!("tests/embedded-namespace/{file}.lua"),
+            with_stubs: true,
+            scan_dir: Some("tests/embedded-namespace"),
+        });
+    }
 }

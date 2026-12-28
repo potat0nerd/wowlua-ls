@@ -9,10 +9,11 @@ use super::{
     extract_annotations, default_visibility_for_name,
 };
 use super::annotation_types::{parse_overload, OverloadSig};
+use super::call_objects::forward_call_locals;
 use super::function_locals::{FunctionBinding, FunctionLocals, is_call_local_key};
 use super::annotation_scanning::{
     ADDON_NS_NAME, CallArgRefs, CtorField, ExternalGlobal, ExternalGlobalKind, FieldValueKind, InferredTypeCategory,
-    is_select_varargs, collect_statements_recursive, infer_type_category, receiver_name,
+    collect_statements_recursive, infer_type_category, receiver_name,
     build_var_to_class, funcall_has_chained_receiver,
 };
 use crate::syntax::stack::ensure_sufficient_stack;
@@ -346,19 +347,25 @@ struct WrittenValue {
 /// (`Base:From("Lib"):IncludeClassType("Name")` — every hop is `:Method("name")`,
 /// so the local genuinely becomes the named class). An instance transform
 /// (`getter():asType("Name")`) has a hop that yields a runtime instance rather
-/// than a named class, so its outer string is just a parameter.
-/// A first argument naming a local the file binds once to a string (`strings`,
-/// `NewLibrary(MAJOR, 1)` after `local MAJOR = "Lib"`) names it too, as the
-/// per-file engine reads a backtick argument through that local.
-fn call_named_class(call: &FunctionCall<'_>, strings: &HashMap<String, String>) -> Option<String> {
-    if funcall_has_chained_receiver(call) && !chain_is_string_keyed_navigation(call) {
+/// than a named class, so its outer string is just a parameter. A library's method
+/// is allowed too (`LibStub("AceAddon-3.0"):NewAddon("Name")`).
+/// A first argument naming a local the file binds once to a string (`NewLibrary(MAJOR,
+/// 1)` after `local MAJOR = "Lib"`) or to its addon's name (`NewAddon(addonName)`)
+/// names it too, as the per-file engine reads a backtick argument through that local.
+/// The name may follow the table the call makes the object (`NewAddon(ns, "Name")`).
+pub(super) fn call_named_class(call: &FunctionCall<'_>, names: &super::scan_defclass::ClassNameArgs<'_>) -> Option<String> {
+    if funcall_has_chained_receiver(call) && !chain_is_string_keyed_navigation(call) && string_keyed_receiver_method(call).is_none() {
         return None;
     }
-    extract_string_arg_from_call_chain(call).or_else(|| extract_first_string_arg(call)).or_else(|| {
-        let arg = call.arguments()?.expressions().into_iter().next()?;
-        let [name]: [String; 1] = named_value(&arg)?.names().try_into().ok()?;
-        strings.get(&name).cloned()
-    })
+    let args = call.arguments().map(|args| args.expressions()).unwrap_or_default();
+    if let [object, name, ..] = args.as_slice()
+        && (matches!(object, Expression::TableConstructor(_)) || names.is_namespace(object))
+    {
+        return string_literal_value(name).or_else(|| names.local_value(name));
+    }
+    extract_string_arg_from_call_chain(call)
+        .or_else(|| extract_first_string_arg(call))
+        .or_else(|| names.local_value(args.first()?))
 }
 
 /// The identifier `expr` is when it names a value — not an element of one (`t[k]`)
@@ -647,15 +654,15 @@ fn collect_global_aliases(stmts: &[Statement<'_>], root: &SyntaxNode<'_>, locals
 
 /// Where a file binds a name ([`name_bindings`]).
 #[derive(Default)]
-struct NameBindings {
+pub(super) struct NameBindings {
     /// How many `local`s, parameters, loop variables and `local function`s declare it.
-    declarations: usize,
+    pub(super) declarations: usize,
     /// The offsets of the assignments of the bare name.
-    assignments: Vec<u32>,
+    pub(super) assignments: Vec<u32>,
 }
 
 /// The bindings of each name anywhere in the file.
-fn name_bindings(root: &SyntaxNode<'_>) -> HashMap<String, NameBindings> {
+pub(super) fn name_bindings(root: &SyntaxNode<'_>) -> HashMap<String, NameBindings> {
     let mut bindings: HashMap<String, NameBindings> = HashMap::default();
     for node in root.descendants() {
         let reassigned: Vec<String> = Assign::cast(node).and_then(|assign| assign.variable_list())
@@ -1362,6 +1369,7 @@ impl CtorEntryScan<'_> {
             assigned_call_local: None,
             through_local: None,
             through_callee: None,
+            call_class: None,
             through_alias: false,
             moved_from_local: false,
             enum_members: false,
@@ -1567,6 +1575,7 @@ fn build_func_external(
         assigned_call_local: None,
         through_local: None,
         through_callee: None,
+        call_class: None,
         through_alias: false,
         moved_from_local: false,
         enum_members: false,
@@ -1809,7 +1818,7 @@ impl ProtectedPrefix {
 }
 
 pub fn scan_file_globals(root: SyntaxNode<'_>, source_path: Option<&Path>) -> Vec<ExternalGlobal> {
-    scan_file_globals_with_synth(root, source_path, CorrelatedReturns::Synthesize, ProtectedPrefix::Explicit, &CreatesGlobalMap::default()).0
+    scan_file_globals_with_synth(root, source_path, CorrelatedReturns::Synthesize, ProtectedPrefix::Explicit, &CreatesGlobalMap::default(), None).0
 }
 
 /// Variant of [`scan_file_globals`] retaining the per-file
@@ -1819,6 +1828,8 @@ pub fn scan_file_globals(root: SyntaxNode<'_>, source_path: Option<&Path>) -> Ve
 /// the per-file harvest (`resolve_deferred_sig`), which reads
 /// `inference.correlated_return_overloads` directly from the file's config. The
 /// parameter is therefore unused here.
+/// `addon_name` is the file's addon folder name, which its first `...` value holds
+/// (`local addonName, ns = ...`).
 /// Returns `(globals, addon_ns_class_name)`.
 /// `addon_ns_class_name` is `Some(class_name)` when the addon namespace variable
 /// (the second value from `...`) also has a `@class` annotation, establishing a
@@ -1829,6 +1840,7 @@ pub fn scan_file_globals_with_synth(
     _correlated_returns: CorrelatedReturns,
     protected_prefix: ProtectedPrefix,
     creates_global_specs: &CreatesGlobalMap,
+    addon_name: Option<&str>,
 ) -> (Vec<ExternalGlobal>, Option<String>) {
     // `protected_prefix` travels as part of the swap-prone pair down to here;
     // below this point it's threaded as a plain `bool` through the per-element
@@ -1837,25 +1849,7 @@ pub fn scan_file_globals_with_synth(
     let owned_path = source_path.map(|p| p.to_path_buf());
     let Some(block) = Block::cast(root) else { return (Vec::new(), None); };
 
-    let mut addon_ns_var: Option<String> = None;
-    for stmt in block.statements() {
-        if let Statement::LocalAssign(assign) = &stmt
-            && let (Some(name_list), Some(expr_list)) = (assign.name_list(), assign.expression_list()) {
-                let names = name_list.names();
-                let exprs = expr_list.expressions();
-                if names.len() >= 2 && exprs.len() == 1 && matches!(exprs[0], Expression::VarArgs(_)) {
-                    addon_ns_var = Some(names[1].clone());
-                    break;
-                }
-                // local ns = select(2, ...)
-                if !names.is_empty() && exprs.len() == 1
-                    && let Some(n) = is_select_varargs(&exprs[0])
-                        && n == 2 {
-                            addon_ns_var = Some(names[0].clone());
-                            break;
-                        }
-            }
-    }
+    let addon_ns_var = super::detect_addon_ns_var(root);
 
     let mut all_stmts = Vec::new();
     collect_statements_recursive(&block, &mut all_stmts);
@@ -1901,7 +1895,13 @@ pub fn scan_file_globals_with_synth(
     // The `class_vars` locals whose call names their class by a string argument
     // (`local X = DefineClass("Name")`, below).
     let mut call_classes: HashSet<String> = HashSet::default();
-    let string_locals = super::scan_defclass::file_string_locals(&block);
+    let addon_name_local = super::file_addon_name_local(&block);
+    let class_name_args = super::scan_defclass::ClassNameArgs {
+        local: addon_name_local.as_deref(),
+        name: addon_name,
+        namespace: addon_ns_var.as_deref(),
+        strings: super::scan_defclass::file_string_locals(&block),
+    };
     // The function each of them calls (`ExternalGlobal::through_callee`).
     let mut through_callees: HashMap<String, String> = HashMap::default();
     // Where the call initializing each unannotated local declared and assigned once
@@ -2009,7 +2009,7 @@ pub fn scan_file_globals_with_synth(
                     && let Expression::FunctionCall(call) = &exprs[0]
                     && let Some(first) = names.first()
                     && (names.len() == 1 || !class_vars.contains_key(first))
-                    && let Some(cn) = call_named_class(call, &string_locals)
+                    && let Some(cn) = call_named_class(call, &class_name_args)
                 {
                     class_vars.insert(first.clone(), cn);
                     call_classes.insert(first.clone());
@@ -2073,6 +2073,30 @@ pub fn scan_file_globals_with_synth(
                     }
                 }
             }
+    }
+
+    // A local declared without a value and given one by a call naming a class (`local
+    // lib`, then `if LibStub then lib = LibStub:NewLibrary("Name", 1) else lib = {} end`)
+    // is that class from its declaration on, like one the call initializes: a local of
+    // the file, and no global.
+    let forward_calls = forward_call_locals(&all_stmts, &root);
+    for (name, local) in &forward_calls {
+        if !class_vars.contains_key(name) {
+            if let Some(class) = local.declared_class() {
+                class_vars.insert(name.clone(), class);
+            } else if let Some(class) = call_named_class(&local.call, &class_name_args) {
+                class_vars.insert(name.clone(), class);
+                call_classes.insert(name.clone());
+                if let Some(callee) = local.call.identifier().and_then(|ident| ident.names().pop()) {
+                    through_callees.insert(name.clone(), callee);
+                }
+                call_offsets.insert(name.clone(), u32::from(local.call.syntax().text_range().start()));
+            } else {
+                continue;
+            }
+        }
+        local_vars.insert(name.clone());
+        first_local_offset.entry(name.clone()).or_insert_with(|| u32::from(local.declaration.syntax().text_range().start()));
     }
 
     // A `@class`/`@type` local's export crosses files as its type instead.
@@ -2148,48 +2172,41 @@ pub fn scan_file_globals_with_synth(
     // resolve the return type.
     let mut local_call_origins: HashMap<String, FieldValueKind> = HashMap::default();
     let mut local_call_roots: HashMap<String, String> = HashMap::default();
-    for stmt in &all_stmts {
-        if let Statement::LocalAssign(assign) = stmt
-            && let (Some(name_list), Some(expr_list)) = (assign.name_list(), assign.expression_list()) {
-                let names = name_list.names();
-                let exprs = expr_list.expressions();
-                if names.len() == 1 && exprs.len() == 1
-                    && let Expression::FunctionCall(call) = &exprs[0]
-                    && let Some(call_ident) = call.identifier() {
-                        let call_names = call_ident.names();
-                        // A `@class` local is exported as its class. Its call is still
-                        // recorded when every argument is a string literal, as a call
-                        // class's always is (`F("Name", ...)` may return an instance of
-                        // `Name`, or a `@returns-enum` table, `apply_enum_call_globals`).
-                        let literal_args = literal_call_args(call);
-                        let class_typed = class_vars.contains_key(&names[0]) && !call_classes.contains(&names[0]);
-                        if !call_names.is_empty() && (!class_typed || !literal_args.is_empty()) {
-                            let func_key = call_names.join(".");
-                            if !class_vars.contains_key(&names[0]) && let Some(ret_type) = func_return_types.get(&func_key) {
-                                local_return_types.insert(names[0].clone(), ret_type.clone());
-                            } else {
-                                // Return type not known from same-file definitions; store the
-                                // call origin so build_on_stubs can resolve it. `scan_funcall_callee`
-                                // empties the chain (and drops the string-arg hint) for a chained
-                                // receiver (`local x = LibStub("X"):M()`) so the forwarded origin
-                                // can't mis-resolve as a same-named global.
-                                let (callee_chain, first_string_arg) = scan_funcall_callee(call, &file_names);
-                                if !funcall_has_chained_receiver(call) {
-                                    local_call_roots.insert(names[0].clone(), call_names[0].clone());
-                                }
-                                local_call_origins.insert(
-                                    names[0].clone(),
-                                    FieldValueKind::FunctionCall {
-                                        callee: callee_chain,
-                                        first_string_arg,
-                                        literal_args,
-                                        arg_refs: file_names.arg_refs(call),
-                                    },
-                                );
-                            }
-                        }
-                    }
-            }
+    let initialized_calls = all_stmts.iter().filter_map(|stmt| {
+        let Statement::LocalAssign(assign) = stmt else { return None };
+        match (assign.name_list()?.names().as_slice(), assign.expression_list()?.expressions().as_slice()) {
+            ([name], [Expression::FunctionCall(call)]) => Some((name.clone(), *call)),
+            _ => None,
+        }
+    });
+    let forward_class_calls = forward_calls.iter()
+        .filter(|(name, _)| call_classes.contains(*name))
+        .map(|(name, local)| (name.clone(), local.call));
+    for (name, call) in initialized_calls.chain(forward_class_calls) {
+        let Some(call_ident) = call.identifier() else { continue };
+        let call_names = call_ident.names();
+        // A `@class` local is exported as its class. Its call is still
+        // recorded when every argument is a string literal, as a call
+        // class's always is (`F("Name", ...)` may return an instance of
+        // `Name`, or a `@returns-enum` table, `apply_enum_call_globals`).
+        let literal_args = literal_call_args(&call);
+        let class_typed = class_vars.contains_key(&name) && !call_classes.contains(&name);
+        if call_names.is_empty() || (class_typed && literal_args.is_empty()) { continue; }
+        if !class_vars.contains_key(&name) && let Some(ret_type) = func_return_types.get(&call_names.join(".")) {
+            local_return_types.insert(name, ret_type.clone());
+            continue;
+        }
+        // Return type not known from same-file definitions; store the
+        // call origin so build_on_stubs can resolve it. `scan_funcall_callee`
+        // empties the chain (and drops the string-arg hint) for a chained
+        // receiver (`local x = LibStub("X"):M()`) so the forwarded origin
+        // can't mis-resolve as a same-named global.
+        let (callee_chain, first_string_arg) = scan_funcall_callee(&call, &file_names);
+        if !funcall_has_chained_receiver(&call) {
+            local_call_roots.insert(name.clone(), call_names[0].clone());
+        }
+        let arg_refs = file_names.arg_refs(&call);
+        local_call_origins.insert(name, FieldValueKind::FunctionCall { callee: callee_chain, first_string_arg, literal_args, arg_refs });
     }
 
     let callee_scope = CalleeScope {
@@ -2327,6 +2344,20 @@ pub fn scan_file_globals_with_synth(
     };
     let unrouted_local = |root: &str, offset: u32| {
         loop_bound(root, offset) || (local_at(root, offset) && !local_tables.contains(root) && !renamed_local(root))
+    };
+    // The class a value assigned at `offset` may be the object of, with the function
+    // whose declaration says so (`ExternalGlobal::call_class`, `through_callee`): a call
+    // naming it, or a local such a call initializes.
+    let object_class = |value: &Expression<'_>, offset: u32| -> Option<(String, String)> {
+        if let Expression::FunctionCall(call) = value {
+            return call_named_class(call, &class_name_args).zip(call.identifier().and_then(|ident| ident.names().pop()));
+        }
+        match named_value(value)?.names().as_slice() {
+            [local] if call_classes.contains(local) && local_at(local, offset) => {
+                class_vars.get(local).cloned().zip(through_callees.get(local).cloned())
+            }
+            _ => None,
+        }
     };
 
     // Where the entries the statement being scanned writes through a call-class local
@@ -2504,11 +2535,12 @@ pub fn scan_file_globals_with_synth(
                                 }
                                 Expression::Identifier(ident) => {
                                     let mut rhs_names = ident.names();
-                                    // Canonicalize the root of a field reference (e.g. Enum.BagIndex.Backpack)
-                                    if rhs_names.len() >= 2 {
-                                        if addon_ns_var.as_deref() == Some(rhs_names[0].as_str()) {
-                                            rhs_names[0] = ADDON_NS_NAME.to_string();
-                                        } else if let Some(cn) = class_vars.get(&rhs_names[0]) {
+                                    // Canonicalize the root of a field reference (e.g. Enum.BagIndex.Backpack),
+                                    // and the addon's namespace itself (`Addon = ns`).
+                                    if rhs_names.first().is_some_and(|root| addon_ns_var.as_ref() == Some(root)) {
+                                        rhs_names[0] = ADDON_NS_NAME.to_string();
+                                    } else if rhs_names.len() >= 2 {
+                                        if let Some(cn) = class_vars.get(&rhs_names[0]) {
                                             rhs_names[0] = cn.clone();
                                         } else if let Some(type_name) = local_type_vars.get(&rhs_names[0]) {
                                             rhs_names[0] = type_name.clone();
@@ -2582,6 +2614,9 @@ pub fn scan_file_globals_with_synth(
                                 }
                                 _ => assigned_call_local.as_ref().and_then(|local| call_offsets.get(local)).copied(),
                             };
+                            let (call_class, through_callee) = returns.is_empty()
+                                .then(|| object_class(&effective, u32::from(range.start())))
+                                .flatten().unzip();
                             let ctor_fields = match (&effective, &exported) {
                                 (Expression::TableConstructor(tc), _) => extract_ctor_fields(tc, &callee_scope),
                                 (_, Some(local)) => local_values.table_fields(local),
@@ -2636,7 +2671,8 @@ pub fn scan_file_globals_with_synth(
                                 extra_call_offsets: Vec::new(),
                                 assigned_call_local,
                                 through_local: None,
-                                through_callee: None,
+                                through_callee,
+                                call_class,
                                 through_alias: false,
                                 moved_from_local: false,
                                 enum_members: false,
@@ -2811,6 +2847,9 @@ pub fn scan_file_globals_with_synth(
                                 }
                                 _ => assigned_call_local.as_ref().and_then(|local| call_offsets.get(local)).copied(),
                             };
+                            let (call_class, through_callee) = returns.is_empty()
+                                .then(|| object_class(&effective, assign_offset))
+                                .flatten().unzip();
                             // A field of a plain local table, which only the table's
                             // exports carry (`ns.M = M`): a function written to it is a
                             // method of the table, as one defined `function M.f()` is.
@@ -2892,7 +2931,8 @@ pub fn scan_file_globals_with_synth(
                                 extra_call_offsets: Vec::new(),
                                 assigned_call_local,
                                 through_local: None,
-                                through_callee: None,
+                                through_callee,
+                                call_class,
                                 through_alias: false,
                                 moved_from_local: false,
                                 enum_members: false,
@@ -3218,6 +3258,7 @@ pub fn scan_file_globals_with_synth(
                     assigned_call_local: None,
                     through_local: None,
                     through_callee: None,
+                    call_class: None,
                     through_alias: false,
                     moved_from_local: false,
                     enum_members: false,
@@ -3447,6 +3488,7 @@ pub fn scan_file_globals_with_synth(
                 assigned_call_local,
                 through_local,
                 through_callee: None,
+                call_class: None,
                 through_alias: false,
                 moved_from_local: false,
                 enum_members: false,
@@ -3939,6 +3981,7 @@ pub fn scan_created_globals(
                 assigned_call_local: None,
                 through_local: None,
                 through_callee: None,
+                call_class: None,
                 through_alias: false,
                 moved_from_local: false,
                 enum_members: false,

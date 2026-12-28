@@ -61,7 +61,7 @@ pub struct StubClass {
 
 /// Whether a scan acts on `g` by one of its annotations: `@defclass`,
 /// `@built-name`, `@builds-field`, `@generates-events`, `@callback-event-arg`,
-/// `@creates-global`, `@returns-enum`, or a `built:` return.
+/// `@creates-global`, `@returns-enum`, `@narrows-arg`, or a `built:` return.
 pub fn read_by_scans(g: &ExternalGlobal) -> bool {
     g.defclass.is_some()
         || g.built_name.is_some()
@@ -70,6 +70,7 @@ pub fn read_by_scans(g: &ExternalGlobal) -> bool {
         || g.callback_event_arg.is_some()
         || g.creates_global.is_some()
         || g.returns_enum
+        || g.narrows_arg.is_some()
         || g.returns.iter().any(|r| matches!(r, AnnotationType::Simple(s) if s.starts_with("built:")))
 }
 

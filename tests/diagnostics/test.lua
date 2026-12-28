@@ -2425,9 +2425,30 @@ _consume(requiresAny(42))
 
 _consume(requiresAny("hi"))
 
--- Omitting the argument is an error: `any` is not optional
+-- Omitting the argument passes `nil`, which `any` accepts.
 _consume(requiresAny())
+
+---@param name string
+---@param extra any
+---@param more any
+local function trailingAny(name, extra, more) return name, extra, more end
+_consume(trailingAny("a"))
+_consume(trailingAny())
 -- ^ diag: missing-parameter
+
+-- One before a required argument can't be left out.
+---@param extra any
+---@param name string
+local function leadingAny(extra, name) return extra, name end
+_consume(leadingAny(1))
+-- ^ diag: missing-parameter
+
+---@overload fun(first: string, extra: any): string
+---@param first number
+---@param second number
+---@param third number
+local function overloadedAny(first, second, third) return first, second, third end
+_consume(overloadedAny("a"))
 
 -- `any?` makes the parameter optional — omitting is fine
 ---@param x? any

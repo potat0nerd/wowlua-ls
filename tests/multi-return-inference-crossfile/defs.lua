@@ -60,3 +60,33 @@ function XfRun(fn) return fn() end
 function XfTryLoad() return false, "not ready" end
 
 function XfLoad() return XfRun(XfTryLoad) end
+
+-- What a protected call of a method gives isn't known here: the caller may take
+-- more than the success flag.
+function M:Read(id)
+  if id then return self.reader(id) end
+  return nil
+end
+function M:SafeRead(id) return pcall(self.Read, self, id) end
+
+-- One passing on a known number of values gives that many.
+function M:Passed() return GetTriple() end
+
+-- Defined in each branch: another file sees the first, which returns fewer values
+-- and takes fewer arguments.
+if math.random() > 0.5 then
+  function XfPerBranch(a) return a end
+  function M:PerBranch() return 1 end
+else
+  function XfPerBranch(a, b) return a, b end
+  function M:PerBranch() return 1, "two" end
+end
+
+-- Shared table mixing an external function (2 returns) and a lifted local
+-- function (`FunctionSig`, 3 returns): callers may destructure all 3 values.
+function XfTwo() return 1, "a" end
+local function xfThreeLocal() return 1, "b", true end
+XfMixedRows = {
+  { fn = XfTwo },
+  { fn = xfThreeLocal },
+}

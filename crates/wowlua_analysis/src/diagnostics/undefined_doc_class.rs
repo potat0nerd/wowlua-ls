@@ -86,7 +86,7 @@ impl DiagnosticPass for UndefinedDocClass {
                     {
                         super::INVALID_CLASS_PARENT.emit(
                             diags,
-                            format!("cannot inherit from non-class type '{}' (resolves to `{}`)", parent_name, analysis.format_type(vt)),
+                            format!("cannot inherit from non-class type '{}' (resolves to `{}`)", parent_name, analysis.format_type(vt.strip_opaque())),
                             start as usize, end as usize,
                         );
                     }
@@ -129,6 +129,12 @@ impl DiagnosticPass for UndefinedDocClass {
             let parents_of = |name: &str| -> Vec<String> {
                 if let Some(p) = scan_parent_map.get(name) {
                     return (*p).clone();
+                }
+                // A library's class inherits the one its variable is declared, which may
+                // inherit it in turn (`---@class Lib : Lib-1.0` on `local Lib =
+                // LibStub:NewLibrary("Lib-1.0", 1)`): the two are one object.
+                if analysis.ir.ext.call_made_classes.contains(name) {
+                    return Vec::new();
                 }
                 if let Some(&ti) = analysis.ir.classes.get(name) {
                     return analysis.ir.table(ti).parent_classes.iter()

@@ -37,3 +37,12 @@ local heading = ns.List.First.owner.heading
 ns.List.Second.owner:Show()
 local labelText = FactoryGlobalClass.Labeled.label
 --    ^ hover: (local) labelText: string
+
+local options = ns.Tools:CreateOptions("Items")
+local optionsHeading = options.heading
+--    ^ hover: (local) optionsHeading: FontString {
+local opened = options:OpenPanel()
+--    ^ hover: (local) opened: number
+options:Show()
+local plainHeading = ns.Tools:CreatePlain().heading
+--                                          ^ diag: undefined-field

@@ -621,6 +621,7 @@ mod tests {
             narrows_arg: None,
             stores_into: None,
             element_returns: Vec::new(),
+            open_returns: false,
             requires_constraints: Vec::new(),
             returns_self_type_args: None,
             inferred_guard: None,

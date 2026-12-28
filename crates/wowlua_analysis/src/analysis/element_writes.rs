@@ -5,6 +5,7 @@
 
 use crate::ast::*;
 use crate::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use crate::syntax::SyntaxKind;
 use crate::types::*;
 use super::{Analysis, Ir};
@@ -107,7 +108,54 @@ impl ElementWrite {
     }
 }
 
+/// The tables this file writes elements into under run-time keys through locals and
+/// fields (`Ir::deferred_element_writes`), as far as those have types.
+#[derive(Debug, Default)]
+pub struct PlacedWrites {
+    /// The writes whose table hasn't resolved to one; `None` until the first lookup.
+    waiting: Option<Vec<WaitingWrite>>,
+    tables: HashSet<TableIndex>,
+    shapes: Vec<Arc<TableShape>>,
+    /// Set while the waiting ones are resolved.
+    placing: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WaitingWrite {
+    /// The table written into.
+    table: ExprId,
+    /// The local it is read through, while that has no type.
+    untyped_root: Option<(SymbolIndex, usize)>,
+    /// The pass (`Analysis::resolve_pass`) it was last resolved in.
+    tried_in: Option<usize>,
+}
+
+impl PlacedWrites {
+    fn holds(&self, record: &ValueType) -> bool {
+        match record {
+            ValueType::Table(Some(idx)) => self.tables.contains(idx),
+            ValueType::TableShape(shape) => self.shapes.contains(shape),
+            _ => false,
+        }
+    }
+}
+
 impl Ir {
+    /// The version of a local `expr` reads its value through, while that has no type.
+    fn untyped_root(&self, mut expr: ExprId) -> Option<(SymbolIndex, usize)> {
+        loop {
+            match self.expr(expr) {
+                Expr::FieldAccess { table, .. } | Expr::BracketIndex { table, .. } => expr = *table,
+                Expr::Grouped(inner) | Expr::StripNil(inner) | Expr::StripFalsy(inner)
+                | Expr::AssignNarrow { inner, .. } => expr = *inner,
+                Expr::SymbolRef(sym, ver) => {
+                    return self.sym(*sym).versions[*ver].resolved_type.is_none().then_some((*sym, *ver));
+                }
+                _ => return None,
+            }
+        }
+    }
+
     /// The kinds of key a value of type `ty` is.
     pub fn key_kinds(&self, ty: &ValueType) -> KeyKinds {
         match ty {
@@ -217,9 +265,35 @@ impl Ir {
 }
 
 impl Analysis<'_> {
+    /// Run `collect`, which works out what is written into table `idx`. The values
+    /// written, and the callees that may store some, can read the table's own elements
+    /// (`t[name](t)`): those reads are cut (`closes_element_cycle`), or each would work
+    /// out all of the others again.
+    pub(super) fn collecting_elements<R>(&mut self, idx: TableIndex, collect: impl FnOnce(&mut Self) -> R) -> R {
+        let cuts = self.element_cycle_cuts;
+        self.collecting_tables.push(idx);
+        let collected = collect(self);
+        self.collecting_tables.pop();
+        self.element_cycle_cuts = cuts;
+        collected
+    }
+
+    /// Whether reading the elements of table `idx` now closes a cycle: they are being
+    /// collected further up. The read then has no type yet, like that of an expression
+    /// still being resolved.
+    pub(super) fn closes_element_cycle(&mut self, idx: TableIndex) -> bool {
+        let closes = self.collecting_tables.contains(&idx);
+        self.element_cycle_cuts += usize::from(closes);
+        closes
+    }
+
     /// The elements this file writes into table `idx`, in order. With `exact`, a
     /// written value keeps its literal type; a stored one never does.
     fn element_writes(&mut self, idx: TableIndex, exact: bool) -> Vec<ElementWrite> {
+        self.collecting_elements(idx, |this| this.collect_element_writes(idx, exact))
+    }
+
+    fn collect_element_writes(&mut self, idx: TableIndex, exact: bool) -> Vec<ElementWrite> {
         let brackets = self.ir.bracket_key_fields.get(&idx).cloned().unwrap_or_default();
         let from_constructor = self.ir.table(idx).constructor_bracket_count;
         let mut writes = Vec::with_capacity(brackets.len());
@@ -348,6 +422,54 @@ impl Analysis<'_> {
         (!matches!(&vt, ValueType::Union(members) if members.is_empty())).then_some(vt)
     }
 
+    /// Whether this file writes elements under a run-time key into `record`, reaching it
+    /// through a local or a field. A write whose table has no type yet is looked up again
+    /// once the local it goes through does, and otherwise once a pass: a big file reads
+    /// thousands of records so, and writes through as many. A table written into can
+    /// itself be read off a record (`db[a][b] = v`): asked of that one meanwhile, the
+    /// answer isn't known, and what is resolved through it stays uncached
+    /// (`element_cycle_cuts`).
+    pub(super) fn is_written_elements(&mut self, record: &ValueType) -> bool {
+        if self.placed_writes.placing {
+            let held = self.placed_writes.holds(record);
+            self.element_cycle_cuts += usize::from(!held);
+            return held;
+        }
+        let mut waiting = self.placed_writes.waiting.take().unwrap_or_else(|| {
+            self.ir.deferred_element_writes.iter()
+                .filter(|&&(_, key, value)| !matches!(self.expr(value), Expr::Literal(ValueType::Nil))
+                    && !self.ir.string_literals.contains_key(&key))
+                .map(|&(table, ..)| WaitingWrite { table, untyped_root: None, tried_in: None })
+                .collect()
+        });
+        self.placed_writes.placing = true;
+        let cuts = self.element_cycle_cuts;
+        waiting.retain_mut(|write| {
+            let typed = |(sym, ver): (SymbolIndex, usize)| self.ir.sym(sym).versions[ver].resolved_type.is_some();
+            if write.tried_in == Some(self.resolve_pass) && !write.untyped_root.is_some_and(typed) {
+                return true;
+            }
+            match self.resolve_expr(write.table) {
+                Some(ValueType::Table(Some(idx))) => { self.placed_writes.tables.insert(idx); }
+                Some(ValueType::TableShape(shape)) => {
+                    if !self.placed_writes.shapes.contains(&shape) {
+                        self.placed_writes.shapes.push(shape);
+                    }
+                }
+                _ => {
+                    write.untyped_root = self.ir.untyped_root(write.table);
+                    write.tried_in = Some(self.resolve_pass);
+                    return true;
+                }
+            }
+            false
+        });
+        self.element_cycle_cuts = cuts;
+        self.placed_writes.placing = false;
+        self.placed_writes.waiting = Some(waiting);
+        self.placed_writes.holds(record)
+    }
+
     /// Whether elements are written into table `idx`.
     pub(super) fn has_element_writes(&mut self, idx: TableIndex) -> bool {
         self.ir.bracket_key_fields.contains_key(&idx) || !self.call_element_writes(idx).is_empty()
@@ -358,6 +480,9 @@ impl Analysis<'_> {
     /// unresolved (a write of unknown type leaves the elements unknown rather than
     /// the other writes' union), `Some(None)` when they put nothing there.
     pub(super) fn written_element_type(&mut self, idx: TableIndex, exact: bool, kinds: KeyKinds) -> Option<Option<ValueType>> {
+        if self.closes_element_cycle(idx) {
+            return None;
+        }
         let writes = self.element_writes(idx, exact);
         if writes.iter().any(ElementWrite::unresolved) {
             return None;
@@ -491,6 +616,7 @@ impl Analysis<'_> {
         !self.elements_settled
             && self.table(idx).value_type.is_none()
             && (self.ir.bracket_key_fields.get(&idx).is_some_and(|writes| !writes.is_empty())
+                || self.closes_element_cycle(idx)
                 || !self.call_element_writes(idx).is_empty())
     }
 
@@ -789,6 +915,51 @@ mod tests {
         // taken to be written into.
         run_time.push_str("local function set(id, k, v) D[id][k] = v end\n");
         assert_eq!(analyze(&run_time), (false, 1000));
+    }
+
+    fn resolve_work(src: &str) -> usize {
+        let tree = crate::syntax::parser::parse(src);
+        let ext = std::sync::Arc::new(crate::pre_globals::PreResolvedGlobals::empty());
+        let mut analysis = Analysis::new_with_tree(&tree, ext, crate::analysis::AnalysisConfig::default());
+        analysis.resolve_types();
+        assert_eq!(analysis.safety_limit_hit, None);
+        analysis.resolve_work_count
+    }
+
+    /// Each call through a run-time name (`self[name](self)`) may be of a method storing
+    /// into the table, which takes the table's elements, which takes the other calls: the
+    /// work grows with the number of calls, not exponentially.
+    #[test]
+    fn methods_called_by_a_run_time_name_take_little_work() {
+        use std::fmt::Write;
+        let handlers = |count: usize, extra: &str| {
+            let mut src = String::from("local t = {}\nfunction t:Stop() self.stopped = true end\n");
+            for i in 0..count {
+                writeln!(src, "function t:Handle{i}(func, id) local name = self:GetName(id); {extra} self[func](self, id, name) end").unwrap();
+            }
+            src
+        };
+        for extra in ["", "self[#self + 1] = self[func](self, id)", "self[name] = self[func](self)"] {
+            let (few, many) = (resolve_work(&handlers(10, extra)), resolve_work(&handlers(40, extra)));
+            assert!(many < few * 32, "{extra:?}: {few} for 10 methods, {many} for 40");
+        }
+    }
+
+    /// Where the file's writes under run-time keys land is looked up once, not at every
+    /// read of a record under one.
+    #[test]
+    fn reads_of_records_do_not_look_up_every_write_again() {
+        use std::fmt::Write;
+        let source = |count: usize| {
+            let mut src = String::from("local db = Unknown()\nlocal function f(key)\n");
+            for i in 0..count {
+                writeln!(src, "local r{i} = {{ a = {i}, b = 2 }}; db.r{i}[key] = 1; Use(r{i}[key])").unwrap();
+            }
+            src + "end\n"
+        };
+        // The locals of one function are limited to 200.
+        let (few, many) = (resolve_work(&source(15)), resolve_work(&source(150)));
+        assert!(many < few * 20, "{few} for 15 records, {many} for 150");
     }
 
     #[test]

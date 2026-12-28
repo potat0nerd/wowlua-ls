@@ -202,10 +202,12 @@ pub fn resolve_primitive_type_name(name: &str) -> Option<ValueType> {
 ///   identity-forward the child's own params. Renamed/reordered/concrete args
 ///   link too; soundness of type-arg comparisons is provided by the recorded
 ///   `parent_type_bindings` rather than positional name matching.
-/// - `table<K, V>` parents return `None` (handled separately via key/value types).
+/// - `table<K, V>` parents return `None` (handled separately via key/value types),
+///   and so does a bare `table`: it is the primitive every class is, not the global
+///   `table` library's class, whose functions a class doesn't have.
 pub fn parent_link_with_bindings(parent_name: &str) -> Option<(String, Vec<AnnotationType>)> {
     if !parent_name.contains('<') {
-        return Some((parent_name.to_string(), Vec::new()));
+        return (parent_name != "table").then(|| (parent_name.to_string(), Vec::new()));
     }
     match parse_type(parent_name) {
         AnnotationType::Parameterized(base, _) if base == "table" => None,
@@ -515,6 +517,37 @@ pub fn is_cast_comment(text: &str) -> bool {
     }
 }
 
+/// The `@cast` comments before a statement, each as its text and start offset.
+/// Walks backward from the statement's first token to the code before it. A cast
+/// applies where it's written, so unlike an annotation block
+/// ([`extract_annotations`]) a blank line doesn't end the walk.
+pub fn leading_cast_comments(node: SyntaxNode<'_>) -> Vec<(String, u32)> {
+    let mut casts = Vec::new();
+    let mut tok = node.first_token().and_then(|first| first.prev_token());
+    while let Some(token) = tok {
+        match token.kind() {
+            SyntaxKind::Whitespace | SyntaxKind::Newline => {}
+            SyntaxKind::Comment => {
+                // A comment on the line of the code before it isn't the statement's.
+                let mut before = token.prev_token();
+                while before.is_some_and(|t| t.kind() == SyntaxKind::Whitespace) {
+                    before = before.and_then(|t| t.prev_token());
+                }
+                if before.is_some_and(|t| t.kind() != SyntaxKind::Newline) {
+                    break;
+                }
+                if is_cast_comment(token.text()) {
+                    casts.push((token.text().to_string(), u32::from(token.text_range().start())));
+                }
+            }
+            _ => break,
+        }
+        tok = token.prev_token();
+    }
+    casts.reverse();
+    casts
+}
+
 /// A `@class`/`@enum` assignment whose value is a call passing only string
 /// literals (`---@enum State` over `local State = EnumUtil.MakeEnum("A", "B")`).
 /// The annotation scan can't see whether the callee is `@returns-enum`, so it
@@ -644,6 +677,10 @@ pub struct ClassDecl {
     /// the stub blob).
     #[serde(skip)]
     pub onload: OnLoadScripts,
+    /// The object of the `@defclass` call creating the class; `None` for a class no
+    /// call creates. Workspace-only (not in the stub blob).
+    #[serde(skip)]
+    pub call_object: Option<CallObject>,
 }
 
 /// What an XML frame's `<OnLoad>` handler does that its markup can't declare: the
@@ -757,6 +794,7 @@ impl ClassDecl {
             enum_call: None,
             secret_when: Vec::new(),
             onload: OnLoadScripts::default(),
+            call_object: None,
         }
     }
 
@@ -1478,8 +1516,73 @@ pub fn scan_all_annotations(root: SyntaxNode<'_>) -> ScanResult {
 
     enrich_classes_with_constructor_fields(root, &mut result);
     detect_setmetatable_call(root, &mut result);
+    name_primitive_classes(root, &mut result);
 
     result
+}
+
+/// The primitive types a `---@class` can stand for, as its one parent.
+pub const PRIMITIVE_PARENTS: [&str; 6] = ["number", "integer", "string", "boolean", "function", "thread"];
+
+/// A class extending a primitive (`---@class SpellId : number`) is a name for values of
+/// it, as LuaLS reads one: what `---@alias (opaque) SpellId number` declares here, which
+/// the declaration becomes. Not one with members, or declared on a table, which stays a
+/// class: a primitive is no parent for it (`invalid-class-parent`).
+fn name_primitive_classes(root: SyntaxNode<'_>, result: &mut ScanResult) {
+    let ScanResult { classes, aliases, .. } = result;
+    classes.retain(|class| {
+        let [parent] = class.parents.as_slice() else { return true };
+        if !PRIMITIVE_PARENTS.contains(&parent.as_str())
+            || class.is_enum
+            || !class.fields.is_empty()
+            || !class.accessors.is_empty()
+            || !class.overloads.is_empty()
+            || !class.type_params.is_empty()
+            || class.def_range.is_none_or(|(start, _)| declares_table(root, start))
+        {
+            return true;
+        }
+        aliases.push(AliasDecl {
+            name: class.name.clone(),
+            type_params: Vec::new(),
+            type_param_constraints: Vec::new(),
+            typ: AnnotationType::Simple(parent.clone()),
+            def_range: class.def_range,
+            def_path: None,
+            is_opaque: true,
+            is_case_insensitive: false,
+        });
+        false
+    });
+}
+
+/// Whether the declaration in the comment at `start` is on a variable assigned a table
+/// or what a call returns.
+fn declares_table(root: SyntaxNode<'_>, start: u32) -> bool {
+    use crate::ast::{Expression, Statement};
+    let mut token = root.token_at_offset(crate::syntax::TextSize::from(start)).right_biased().and_then(|t| t.next_token());
+    let mut after_newline = false;
+    while let Some(tok) = token {
+        match tok.kind() {
+            // A blank line ends the declaration's comments.
+            SyntaxKind::Newline if after_newline => return false,
+            SyntaxKind::Newline => after_newline = true,
+            SyntaxKind::Comment => after_newline = false,
+            SyntaxKind::Whitespace => {}
+            _ => {
+                let values = match tok.ancestors().find_map(Statement::cast) {
+                    Some(Statement::LocalAssign(local)) => local.expression_list(),
+                    Some(Statement::Assign(assign)) => assign.expression_list(),
+                    _ => None,
+                };
+                return values.is_some_and(|list| {
+                    matches!(list.expressions().first(), Some(Expression::TableConstructor(_) | Expression::FunctionCall(_)))
+                });
+            }
+        }
+        token = tok.next_token();
+    }
+    false
 }
 
 /// After scanning annotations, walk statements to find table constructor fields
@@ -1865,7 +1968,7 @@ fn flush_group(
         let is_enum = block.is_enum || class_name.starts_with("Enum.");
         let is_key_enum = block.is_key_enum;
         let declared_field_names: HashSet<String> = block.fields.iter().map(|(name, _, _)| name.clone()).collect();
-        result.classes.push(ClassDecl { name: class_name, type_params: block.class_type_params, type_param_constraints: block.class_type_param_constraints, parents: block.class_parents, fields: block.fields, accessors: block.accessors, overloads, generics: block.generics, constructor_methods: block.constructor_methods, constraint_type_arg_subs: Vec::new(), field_built_names: HashMap::default(), is_enum, is_key_enum, correlated_groups: block.correlated_groups, def_range: class_range, def_path: None, field_ranges, field_paths: HashMap::default(), see: block.see.clone(), declared_field_names, field_literals: HashMap::default(), field_descriptions: block.field_descriptions, doc: block.doc.clone(), bare_inferred_field_names: HashSet::default(), typed_ctor_entries: HashSet::default(), ctor_function_entries: HashSet::default(), untyped_ctor_entries: HashSet::default(), inferred_ctor_entries: HashSet::default(), inferred_field_types: Default::default(), deferred_field_call_ranges: HashMap::default(), enum_call: None, secret_when: block.secret.when.iter().map(|p| p.name.clone()).collect(), onload: Default::default() });
+        result.classes.push(ClassDecl { name: class_name, type_params: block.class_type_params, type_param_constraints: block.class_type_param_constraints, parents: block.class_parents, fields: block.fields, accessors: block.accessors, overloads, generics: block.generics, constructor_methods: block.constructor_methods, constraint_type_arg_subs: Vec::new(), field_built_names: HashMap::default(), is_enum, is_key_enum, correlated_groups: block.correlated_groups, def_range: class_range, def_path: None, field_ranges, field_paths: HashMap::default(), see: block.see.clone(), declared_field_names, field_literals: HashMap::default(), field_descriptions: block.field_descriptions, doc: block.doc.clone(), bare_inferred_field_names: HashSet::default(), typed_ctor_entries: HashSet::default(), ctor_function_entries: HashSet::default(), untyped_ctor_entries: HashSet::default(), inferred_ctor_entries: HashSet::default(), inferred_field_types: Default::default(), deferred_field_call_ranges: HashMap::default(), enum_call: None, secret_when: block.secret.when.iter().map(|p| p.name.clone()).collect(), onload: Default::default(), call_object: None });
     }
     if let Some((name, typ)) = block.alias {
         let typ = if block.alias_continuations.is_empty() {
@@ -2683,6 +2786,7 @@ pub mod annotation_types;
 pub mod annotation_scanning;
 pub mod scan_globals;
 pub mod function_locals;
+pub mod call_objects;
 pub mod scan_defclass;
 pub mod scan_built_name;
 pub mod scan_callback;
@@ -2709,7 +2813,7 @@ pub use annotation_scanning::{
 };
 pub use annotation_scanning::{
     ADDON_NS_NAME, STRING_INDEX_ENTRY, ANY_INDEX_ENTRY, apply_index_entry, is_index_entry,
-    detect_addon_ns_var, canonicalize_member_path, scope_addon_ns_path,
+    detect_addon_ns_var, file_addon_name_local, canonicalize_member_path, scope_addon_ns_path,
     extract_inline_class,
     extract_inline_class_with_offset,
     scan_method_typed_self_fields,
@@ -2728,6 +2832,7 @@ pub use scan_globals::scan_file_globals_with_synth;
 pub use scan_globals::{CorrelatedReturns, ProtectedPrefix};
 pub use scan_globals::{CreatesGlobalMap, build_creates_global_map, build_returns_enum_paths, apply_enum_call_globals, settle_call_classes, class_naming_functions, signature_names_class};
 pub use scan_globals::scan_created_globals;
+pub use call_objects::{CallObject, Kept, namespace_objects, settle_call_objects, settle_call_slots};
 pub use scan_defclass::scan_defclass_calls;
 pub use scan_defclass::{DefclassContext, scan_defclass_calls_with_context};
 pub use scan_built_name::scan_built_name_calls;

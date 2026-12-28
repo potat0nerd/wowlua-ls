@@ -1214,12 +1214,14 @@ impl<'a> Analysis<'a> {
 
         // Also handle dotted paths: local X = tbl.func("ClassName"), ADDON.X = tbl.func("ClassName"):method(),
         // or bare tbl.func("ClassName") / tbl:func("ClassName") statements.
-        let addon_name_local = crate::annotations::scan_defclass::file_addon_name_local(&block);
+        let addon_name_local = crate::annotations::file_addon_name_local(&block);
+        let namespace_local = crate::annotations::detect_addon_ns_var(self.root());
         let addon_name = self.ir.addon_folder_name.clone();
         let addon_name_arg = crate::annotations::scan_defclass::ClassNameArgs {
             local: addon_name_local.as_deref(),
             name: addon_name.as_deref(),
             strings: crate::annotations::scan_defclass::file_string_locals(&block),
+            namespace: namespace_local.as_deref(),
         };
         for stmt in block.statements() {
             let (var_name, call) = match &stmt {
@@ -2231,6 +2233,7 @@ impl<'a> Analysis<'a> {
             narrows_arg: None,
             stores_into: None,
             element_returns: Vec::new(),
+            open_returns: false,
             requires_constraints: Vec::new(),
             returns_self_type_args: None,
             inferred_guard: None,
@@ -2602,7 +2605,7 @@ impl<'a> Analysis<'a> {
 
     /// The union of a constructor's positional elements, once each table among them has
     /// its own elements typed: until then two different lists look alike.
-    fn positional_element_type(&mut self, array_fields: &[ExprId]) -> Option<ValueType> {
+    pub(super) fn positional_element_type(&mut self, array_fields: &[ExprId]) -> Option<ValueType> {
         if array_fields.len() > 1
             && array_fields.iter().any(|&e| matches!(self.resolve_expr(e), Some(ValueType::Table(Some(idx))) if self.awaits_elements(idx)))
         {
@@ -2623,6 +2626,26 @@ impl<'a> Analysis<'a> {
                 }
         }
         types
+    }
+
+    /// List element type of table `idx`: its constructor's positional elements,
+    /// its resolved `value_type` under list keys, or the values bracket/call writes
+    /// store into it before `infer_bracket_field_types` settles `value_type`.
+    fn table_list_element_type(&mut self, idx: TableIndex) -> Option<ValueType> {
+        let array_fields: Vec<ExprId> = self.ir.table(idx).array_fields.clone();
+        if !array_fields.is_empty() {
+            return self.positional_element_type(&array_fields);
+        }
+        if let Some(vt) = self.ir.element_under(idx, KeyKinds::LIST) {
+            return Some(vt);
+        }
+        // Table written by bracket assignments or element-storing calls
+        // whose value_type hasn't been set yet (infer_bracket_field_types
+        // runs later in the fixpoint loop): read the written values now,
+        // so generic binding (e.g. table<T,R> overload params) can extract
+        // the value type. Bracket values keep their exact type — generic
+        // binding benefits from exact types rather than broadened categories.
+        self.written_element_type(idx, true, KeyKinds::LIST).flatten()
     }
 
     pub(super) fn infer_array_element_type(&mut self, expr_id: ExprId) -> Option<ValueType> {
@@ -2648,22 +2671,7 @@ impl<'a> Analysis<'a> {
         }
         // Resolve expression type for annotated variables and field accesses
         match self.resolve_expr(expr_id)? {
-            ValueType::Table(Some(idx)) => {
-                let array_fields: Vec<ExprId> = self.ir.table(idx).array_fields.clone();
-                if !array_fields.is_empty() {
-                    return self.positional_element_type(&array_fields);
-                }
-                if let Some(vt) = self.ir.element_under(idx, KeyKinds::LIST) {
-                    return Some(vt);
-                }
-                // Table written by bracket assignments or element-storing calls
-                // whose value_type hasn't been set yet (infer_bracket_field_types
-                // runs later in the fixpoint loop): read the written values now,
-                // so generic binding (e.g. table<T,R> overload params) can extract
-                // the value type. Bracket values keep their exact type — generic
-                // binding benefits from exact types rather than broadened categories.
-                self.written_element_type(idx, true, KeyKinds::LIST)?
-            }
+            ValueType::Table(Some(idx)) => self.table_list_element_type(idx),
             ValueType::Table(None) => Some(ValueType::Any),
             // A list carried across files inline (`TableShape` container).
             ValueType::TableShape(shape) => shape.element_under(KeyKinds::LIST),
@@ -2673,7 +2681,7 @@ impl<'a> Analysis<'a> {
                 let mut elem_types: Vec<ValueType> = Vec::new();
                 for member in &members {
                     let vt = match member {
-                        ValueType::Table(Some(idx)) if !self.table(*idx).is_explicit_map => self.ir.element_under(*idx, KeyKinds::LIST),
+                        ValueType::Table(Some(idx)) if !self.table(*idx).is_explicit_map => self.table_list_element_type(*idx),
                         ValueType::TableShape(shape) if !shape.is_map() || shape.elements_by_key.is_some() => shape.element_under(KeyKinds::LIST),
                         _ => None,
                     };
@@ -2754,8 +2762,9 @@ impl<'a> Analysis<'a> {
     /// [`Self::map_facet_table_indices`] for the containers carried across
     /// files inline (`TableShape`): their (key, value) types.
     fn map_facet_shape_types(arg_type: &ValueType) -> Vec<(ValueType, ValueType)> {
+        // A bare `table` says nothing of its keys: a frame or a table can be one, too.
         if matches!(arg_type, ValueType::Table(None)) {
-            return vec![(ValueType::Union(vec![ValueType::Number, ValueType::String(None)]), ValueType::Any)];
+            return vec![(ValueType::Any, ValueType::Any)];
         }
         let mut shapes = Vec::new();
         arg_type.collect_shape_containers(&mut shapes);

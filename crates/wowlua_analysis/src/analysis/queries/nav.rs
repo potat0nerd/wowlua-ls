@@ -82,6 +82,10 @@ impl AnalysisResult {
         let token_start = u32::from(token.text_range().start());
         let name = token.text().to_string();
         let scope_idx = self.scope_at_offset(text_size)?;
+        // `_G.name` is the global, not a local of that name in scope.
+        if Self::is_field_position(tree, offset) && self.is_g_dot_field(tree, offset) {
+            return Some((self.ir.g_field_symbol(&name, scope_idx, &self.explicit_globals)?, name, token_start));
+        }
         // Position-aware: a name read *before* a same-name local declaration
         // resolves to the outer/global binding (or nothing), not the later local.
         let symbol_idx = self.get_symbol_at(&SymbolIdentifier::Name(name.clone()), scope_idx, token_start)?;

@@ -71,6 +71,22 @@ local function ambiguity(a, b)
     local compared = a == b or false
     local ternary = a and b or 0 + b
     local label = a and "none" or "(" .. b .. ")"
+    -- A literal that does nothing in the operation is the default meant.
+    local joined = a or "" .. b
+    --             ^ diag: ambiguity-1
+    local percent = a or 0 .. "%"
+    --              ^ diag: ambiguity-1
+    local scaled = a or 1 * b
+    --             ^ diag: ambiguity-1
+    local chained = a or b or 0 + 20
+    --              ^ diag: ambiguity-1
+    -- One that does something reads as it parses.
+    local spell = a or "Spell " .. b
+    local period = a or 1 / 5
+    local minutes = a or 5 * 60
+    -- What the `or` chooses by has no default.
+    local tested = a == b or 0 + b
+    local negated = not a or 0 + b
 end
 
 -- ── cast-type-mismatch ───────────────────────────────────────────────────────

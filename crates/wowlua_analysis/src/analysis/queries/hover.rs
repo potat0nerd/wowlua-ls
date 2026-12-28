@@ -162,11 +162,7 @@ impl AnalysisResult {
                 let label = if is_g_env { "global" } else { "field" };
                 let mut type_str = format!("({}) {}: {}", label, field_name, formatted);
                 let doc = self.doc_for_type(&resolved);
-                let doc = if let ValueType::Table(Some(table_idx)) = &resolved {
-                    self.append_call_hover(*table_idx, &mut type_str, doc)
-                } else {
-                    doc
-                };
+                let doc = self.append_call_hover(&resolved, &mut type_str, doc);
                 return Some(HoverResult { type_str, doc });
             }
         }
@@ -339,11 +335,7 @@ impl AnalysisResult {
                         self.append_type_args_to_class(&f, type_to_format, &type_args)
                     });
                 let mut type_str = format!("({}) {}: {}{}{}", kind, name, formatted, optional_suffix, value_suffix);
-                let doc = if let ValueType::Table(Some(table_idx)) = type_to_format {
-                    self.append_call_hover(*table_idx, &mut type_str, doc)
-                } else {
-                    doc
-                };
+                let doc = self.append_call_hover(type_to_format, &mut type_str, doc);
                 return Some(HoverResult { type_str, doc });
             }
             return Some(HoverResult { type_str: format!("({}) {}: ?", kind, name), doc: None });
@@ -499,10 +491,9 @@ impl AnalysisResult {
         }
         // The field's own `@field` description first, then its type's doc.
         let doc = join_docs(self.field_doc(table_idx, field_name), effective_type.as_ref().and_then(|r| self.doc_for_type(r)));
-        let doc = if let Some(ValueType::Table(Some(table_idx))) = &effective_type {
-            self.append_call_hover(*table_idx, &mut type_str, doc)
-        } else {
-            doc
+        let doc = match &effective_type {
+            Some(ty) => self.append_call_hover(ty, &mut type_str, doc),
+            None => doc,
         };
         Some(HoverResult { type_str, doc })
     }
@@ -538,7 +529,11 @@ impl AnalysisResult {
             let body = self.ir.alias_fun_types.get(word)
                 .or_else(|| self.ir.ext.alias_fun_types.get(word))
                 .and_then(|raw| self.expand_alias_fun_signature(raw))
-                .unwrap_or_else(|| self.format_type(vt));
+                .unwrap_or_else(|| self.format_type(match vt {
+                    // An opaque alias is written by its name everywhere else.
+                    ValueType::OpaqueAlias(name, inner) if name == word => inner,
+                    _ => vt,
+                }));
             let type_str = format!("(alias) {} = {}", word, body);
             return Some(HoverResult { type_str, doc: None });
         }
@@ -706,7 +701,7 @@ impl AnalysisResult {
         let formatted = self.format_type_accessible(&table_type, &[enclosing_class]);
         let mut type_str = format!("({}) {}: {}", kind, token.text(), formatted);
         let doc = self.doc_for_type(&table_type);
-        let doc = self.append_call_hover(table_idx, &mut type_str, doc);
+        let doc = self.append_call_hover(&table_type, &mut type_str, doc);
         Some(HoverResult { type_str, doc })
     }
 

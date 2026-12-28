@@ -244,8 +244,15 @@ for regKey, regVal in pairs(reg) do
     --            ^ hover: (local) regVal: number
 end
 
--- A primitive parent is still rejected, description or not
+-- A class naming a primitive ends before its description too
 ---@class Weight : number -- in grams
+---@type Weight
+local crateWeight = 5
+print(crateWeight)
+--    ^ hover: (local) crateWeight: Weight
+
+-- A literal parent is still rejected, description or not
+---@class Dozen : 12 -- a dozen
 -- ^ diag: invalid-class-parent
 
 -- ── @field / @param: `fun(...) : R` with a space before the colon ──────────

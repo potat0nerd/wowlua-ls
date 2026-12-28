@@ -39,31 +39,39 @@ _consume(_orderedTable)
 
 -- ── Primitive types as @class parents ────────────────────────────────
 
+-- A class that is only a primitive names values of it (tests/opaque-alias.lua).
 ---@class PrimNum : number
--- ^ diag: invalid-class-parent
 
 ---@class PrimStr : string
--- ^ diag: invalid-class-parent
 
 ---@class PrimBool : boolean
+
+---@class PrimFun : function
+
+---@class PrimThread : thread
+
+---@class PrimInt : integer
+
+-- One with fields, or on a table, isn't a number.
+---@class NumWithField : number
+-- ^ diag: invalid-class-parent
+---@field size number
+
+---@class NumTable : number
+-- ^ diag: invalid-class-parent
+local NumTable = {}
+_consume(NumTable)
+
+---@class NumAndClass : number, KnownClass
 -- ^ diag: invalid-class-parent
 
 ---@class PrimNil : nil
--- ^ diag: invalid-class-parent
-
----@class PrimFun : function
 -- ^ diag: invalid-class-parent
 
 ---@class PrimTrue : true
 -- ^ diag: invalid-class-parent
 
 ---@class PrimFalse : false
--- ^ diag: invalid-class-parent
-
----@class PrimThread : thread
--- ^ diag: invalid-class-parent
-
----@class PrimInt : integer
 -- ^ diag: invalid-class-parent
 
 ---@class PrimBool2 : bool
@@ -116,5 +124,5 @@ _consume(_orderedTable)
 ---@diagnostic enable: undefined-doc-class
 
 ---@diagnostic disable: invalid-class-parent
----@class SuppressedPrim : number
+---@class SuppressedPrim : nil
 ---@diagnostic enable: invalid-class-parent

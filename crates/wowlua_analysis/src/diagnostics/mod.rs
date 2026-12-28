@@ -12,6 +12,8 @@ mod destructure_arity;
 mod discard_returns;
 mod doc_field_no_class;
 mod doc_func_no_function;
+#[cfg(test)]
+mod doc_tests;
 mod duplicate_index;
 mod duplicate_set_field;
 mod field_type_mismatch;
@@ -66,6 +68,7 @@ mod wrong_flavor_api;
 mod callback_events;
 
 pub use lua_strings::unescape as unescape_string;
+pub use destructure_arity::body_return_count;
 
 use lsp_types::DiagnosticSeverity;
 
@@ -948,6 +951,8 @@ pub fn unwrap_to_inner_expr(ir: &crate::analysis::Ir, mut id: ExprId) -> ExprId 
 /// - **uninitialized upvalues**: a `local x` declared without a value, read in
 ///   another function, is typed by the values the file assigns it but is nil
 ///   until one of them runs.
+/// - **facts of the code around a function**: a guard or write there may no longer
+///   hold when the function runs ([`rests_on_outside_code`]).
 /// - **locals assigned from uncertain sources**: a local whose defining
 ///   expression is itself uncertain (e.g. `local x = self.lateinit_field`)
 ///   inherits that uncertainty (single-level only).
@@ -980,6 +985,7 @@ impl TruthinessUncertainty {
         || calls_element_getter(analysis, expr_id, 0)
         || is_unannotated_param_ref(analysis, expr_id)
         || is_uninitialized_upvalue_ref(analysis, expr_id)
+        || rests_on_outside_code(analysis, expr_id)
         || is_symbol_from_uncertain_source(analysis, expr_id)
         || self.may_miss_element(analysis, expr_id, 0)
         || is_flavor_restricted_global(analysis, expr_id)
@@ -1171,6 +1177,25 @@ fn is_uninitialized_upvalue_ref(analysis: &AnalysisResult, expr_id: ExprId) -> b
     let id = unwrap_to_inner_expr(&analysis.ir, expr_id);
     let Expr::SymbolRef(sym_idx, ver) = analysis.expr(id) else { return false };
     analysis.ir.upvalue_entries.get(&(*sym_idx, *ver)).is_some_and(|e| e.uninitialized)
+}
+
+/// A read in a function whose type rests on the code around it (`Ir::outside_facts`)
+/// and may be another once the function runs, as in a callback (`self.page = page`, then
+/// `RunNextFrame(function() if self.page then … end end)`): a field that holds other
+/// values too, or a variable the file writes other values to.
+fn rests_on_outside_code(analysis: &AnalysisResult, expr_id: ExprId) -> bool {
+    let ir = &analysis.ir;
+    let mut read = unwrap_to_inner_expr(ir, expr_id);
+    while let Expr::TypeFilter(inner, _) | Expr::CastRemove(inner, _) = ir.expr(read) {
+        read = unwrap_to_inner_expr(ir, *inner);
+    }
+    if !ir.outside_facts.contains(&read) { return false; }
+    let ty = analysis.resolve_expr_type(expr_id);
+    if let Expr::SymbolRef(sym, _) = *ir.expr(read) {
+        return ir.sym(sym).versions.iter().enumerate()
+            .any(|(ver, version)| ir.is_write_version(sym, ver) && version.resolved_type != ty);
+    }
+    analysis.resolve_expr_type(read) != ty
 }
 
 /// `_G.Shared`: reading a global through the environment asks whether it's there

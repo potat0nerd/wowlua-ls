@@ -131,3 +131,86 @@ local function dynLeadTypedTail()
 end
 local lt1, lt2, lt3, lt4 = dynLeadTypedTail()
 -- ^ diag: unbalanced-assignments
+
+-- Any `return` passing on a call's values leaves the count open, not only the one
+-- with the most slots.
+---@param deep boolean
+local function tailInOneBranch(deep)
+  if deep then return triple() end
+  return 1, 2
+end
+local tb1, tb2, tb3 = tailInOneBranch(true)
+
+-- ── A function defined per branch ────────────────────────────────────────────
+-- A call may reach any of them: it gives as many values as the one returning the
+-- most, each of the types they give there.
+local cond = single() > 1
+local pick
+if cond then
+  function pick() return 1, 2 end
+else
+  function pick() return 1, "b", true end
+end
+local pb1, pb2, pb3 = pick()
+--         ^ hover: (local) pb2: number | string
+local _ = pb3
+--        ^ hover: (local) pb3: true?
+local pb4, pb5, pb6, pb7 = pick()
+-- ^ diag: unbalanced-assignments
+
+local assigned
+if cond then
+  assigned = function() return 1 end
+else
+  assigned = function() return triple() end
+end
+local as1, as2, as3, as4 = assigned()
+
+local chosen = cond and single or triple
+local ch1, ch2, ch3 = chosen()
+--              ^ hover: (local) ch3: number?
+local ch4, ch5, ch6, ch7 = chosen()
+-- ^ diag: unbalanced-assignments
+
+-- A field's definitions, likewise.
+local Lib = {}
+if cond then
+  function Lib:Get() return 1 end
+  Lib.Info = function(x) return x, 1 end
+else
+  function Lib:Get() return "s", 2 end
+  Lib.Info = function(x) return x, 1, "z" end
+end
+local ge1, ge2 = Lib:Get()
+local in1, in2, in3 = Lib.Info(5)
+local ge3, ge4, ge5 = Lib:Get()
+-- ^ diag: unbalanced-assignments
+local in4, in5, in6, in7 = Lib.Info(5)
+-- ^ diag: unbalanced-assignments
+
+-- Nested array tables whose elements hold functions of differing return arity
+-- keep every section's rows distinct through generic list iteration.
+---@generic V
+---@param list V[]
+---@return fun(t: V[], i?: number): number, V
+local function each(list) return nil --[[@as any]] end
+
+local sections = {
+  { key = "a", rows = { { fn = single } } },
+  { key = "b", rows = { { fn = triple } } },
+}
+local byKey = {}
+for _, sec in each(sections) do
+  byKey[sec.key] = sec
+end
+for _, sec in each(sections) do
+  local found = byKey[sec.key]
+  if found then
+    for _, row in each(found.rows) do
+      local r1, r2, r3 = row.fn()
+      --             ^ hover: (local) r3: number?
+      local r4, r5, r6, r7 = row.fn()
+      -- ^ diag: unbalanced-assignments
+    end
+  end
+end

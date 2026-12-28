@@ -1256,6 +1256,7 @@ fn build_mixin_augment(mixin_name: &str, ctx: &FrameContext, path: &Path) -> Cla
         enum_call: None,
         secret_when: Vec::new(),
         onload: Default::default(),
+        call_object: None,
     }
 }
 
@@ -1347,6 +1348,7 @@ fn finalize_frame(mut ctx: FrameContext, path: &Path, scan: &mut ScanContext) {
         enum_call: None,
         secret_when: Vec::new(),
         onload: ctx.onload,
+        call_object: None,
     };
     scan.classes.push(class_decl);
 
@@ -1402,6 +1404,7 @@ fn finalize_frame(mut ctx: FrameContext, path: &Path, scan: &mut ScanContext) {
             assigned_call_local: None,
             through_local: None,
             through_callee: None,
+            call_class: None,
             through_alias: false,
             moved_from_local: false,
             enum_members: false,
@@ -1474,6 +1477,7 @@ fn finalize_frame(mut ctx: FrameContext, path: &Path, scan: &mut ScanContext) {
             assigned_call_local: None,
             through_local: None,
             through_callee: None,
+            call_class: None,
             through_alias: false,
             moved_from_local: false,
             enum_members: false,

@@ -292,6 +292,11 @@ pub struct PreResolvedGlobals {
     /// declarations. Computed at runtime from stub and workspace globals.
     #[serde(skip)]
     pub returns_enum_paths: HashSet<Vec<String>>,
+    /// The workspace's classes only a call creates (`LibStub:NewLibrary("Lib-1.0", 1)`;
+    /// see [`crate::annotations::call_objects`]): what they inherit is what the call and
+    /// its variable say, not a `---@class` line's parents. Set per workspace build.
+    #[serde(skip)]
+    pub call_made_classes: HashSet<String>,
     pub scope0_symbols: HashMap<SymbolIdentifier, SymbolIndex>,
     pub framexml_scope0_symbols: HashMap<SymbolIdentifier, SymbolIndex>,
     pub symbol_locations: SharedMap<SymbolIndex, ExternalLocation>,
@@ -470,6 +475,11 @@ pub struct PreResolvedGlobals {
     /// Recomputed per-workspace at build time — `#[serde(skip)]`, no blob impact.
     #[serde(skip)]
     pub conflicting_arity_funcs: HashSet<FunctionIndex>,
+    /// Workspace functions with another definition the merge dropped (one in each
+    /// branch of an `if`, or in each flavor's file): it may return more values than
+    /// the one kept, so `unbalanced-assignments` doesn't count a call's.
+    #[serde(skip)]
+    pub redefined_funcs: HashSet<FunctionIndex>,
     /// The deferred harvests (see `analysis/deferred.rs`): for each defining file, the
     /// precise signature bundle (returns + correlated overloads) of every deferred
     /// function, the type of every call-typed global, and the type args of every deferred
@@ -1157,17 +1167,19 @@ fn merge_ctor_fields(g: &crate::annotations::ExternalGlobal, table_idx: TableInd
     merge_table_fields(table_idx, &fields, ctx.tables, ctx.exprs, ctx.number_literals, ctx.string_literals, ctx.ctor_entries, ctx.nested_calls, ctx.type_literals);
 }
 
-/// Flag the class of an XML frame whose `<OnLoad>` runs a global function
-/// (`ClassDecl::onload`) `open_mixin`: the build can't follow the function to the
-/// members it assigns on the frame, so `undefined-field` stays permissive about
-/// them, as for a `CreateFromMixins` class. Shared by both build paths.
-fn mark_scripted_frames_open(
+/// Flag `open_mixin` each class with members the build can't follow: an XML frame's
+/// whose `<OnLoad>` runs a global function (`ClassDecl::onload`), which may assign some,
+/// or one a call creates whose object the scans lose (`loses_object`, see
+/// [`crate::annotations::call_objects`]). `undefined-field` stays permissive about them,
+/// as for a `CreateFromMixins` class. Shared by both build paths.
+fn mark_filled_classes_open(
     tables: &mut LayeredVec<TableInfo>,
     classes: &HashMap<String, TableIndex>,
     class_decls: &[ClassDecl],
+    loses_object: impl Fn(&ClassDecl) -> bool,
 ) {
     for decl in class_decls {
-        if decl.onload.functions.is_empty() { continue; }
+        if decl.onload.functions.is_empty() && !loses_object(decl) { continue; }
         let Some(&idx) = classes.get(&decl.name) else { continue };
         if !tables[idx.ext_offset()].open_mixin {
             tables[idx.ext_offset()].open_mixin = true;
@@ -1570,9 +1582,9 @@ fn settle_instance_tables(
 /// is skipped too: it would put a guessed type on the class's sub-table.
 ///
 /// A deep *method definition* (`function C.sub.f()`) walks into a field the class
-/// has, or one the workspace assigns a table constructor or writes through a local
-/// holding the class's global (`table_writes`); any
-/// other first segment is taken for an `@accessor` (see [`Self::enter_field_path`]).
+/// has, or one the workspace assigns a table constructor or a value the scan doesn't
+/// know (`table_writes`); any other first segment is taken for an `@accessor` (see
+/// [`Self::enter_field_path`]).
 ///
 /// `walked_ctor_tables` holds the constructor entries such a write or definition
 /// walks into, with every class-declaring constructor's entries for each. The
@@ -1638,9 +1650,12 @@ impl<'a> ClassFieldPaths<'a> {
                         walkable.insert(key);
                     }
                 }
-                // Written through a local holding the global (`A.Sub = {}`): the scan
-                // doesn't say what, but a function defined in it says it is a table.
-                ExternalGlobalKind::ForeignField(path, field) if path.is_empty() => {
+                // Given a value the scan doesn't know, or written through a local holding
+                // the global (`A.Sub = {}`), which it doesn't say what with: a function
+                // defined in it says it is a table.
+                ExternalGlobalKind::ForeignField(path, field) | ExternalGlobalKind::TableField(path, field, FieldValueKind::Unknown)
+                    if path.is_empty() =>
+                {
                     table_writes.insert((g.name.as_str(), field.as_str()));
                 }
                 ExternalGlobalKind::Table if g.declares_class => {
@@ -3727,6 +3742,7 @@ impl BuildContext {
             tuple_form_aliases: self.tuple_form_aliases,
             creates_global_specs: HashMap::default(),
             returns_enum_paths: HashSet::default(),
+            call_made_classes: HashSet::default(),
             scope0_symbols: self.scope0_symbols, framexml_scope0_symbols,
             symbol_locations: self.symbol_locations, function_locations: self.function_locations,
             function_names: self.function_names, function_to_field: self.function_to_field,
@@ -3762,6 +3778,7 @@ impl BuildContext {
             addon_ns_methods: self.addon_ns_methods,
             addon_ns_field_tables: HashMap::default(),
             conflicting_arity_funcs: self.conflicting_arity_funcs,
+            redefined_funcs: HashSet::default(),
             deferred_harvests: Default::default(),
             narrowing_methods: Default::default(),
             narrows_arg_names: Default::default(),
@@ -3857,6 +3874,12 @@ impl PreResolvedGlobals {
     #[inline] pub fn try_table(&self, idx: TableIndex) -> Option<&TableInfo> {
         if !idx.is_external() { return None; }
         self.tables.get(idx.ext_offset())
+    }
+
+    /// Whether the built-in stubs define the global `name`.
+    pub fn is_builtin_global(&self, name: &str) -> bool {
+        let id = SymbolIdentifier::Name(name.to_string());
+        self.scope0_symbols.contains_key(&id) || self.framexml_scope0_symbols.contains_key(&id)
     }
 
     /// The names this database's functions are called by whose declarations name a
@@ -4291,6 +4314,7 @@ impl PreResolvedGlobals {
             tuple_form_aliases: HashMap::default(),
             creates_global_specs: HashMap::default(),
             returns_enum_paths: HashSet::default(),
+            call_made_classes: HashSet::default(),
             scope0_symbols,
             framexml_scope0_symbols: HashMap::default(),
             symbol_locations: SharedMap::default(),
@@ -4329,6 +4353,7 @@ impl PreResolvedGlobals {
             deferred_sigs_by_path: HashMap::default(),
             workspace_functions_by_path: HashMap::default(),
             conflicting_arity_funcs: HashSet::default(),
+            redefined_funcs: HashSet::default(),
             deferred_harvests: Default::default(),
             narrowing_methods: Default::default(),
             narrows_arg_names: Default::default(),
@@ -4429,7 +4454,7 @@ impl PreResolvedGlobals {
         shared::drop_untyped_ctor_entries_typed_by_ancestors(
             external_classes, &ctx.classes, &mut ctx.tables, &ctx.declared_class_fields, &mut ctx.field_locations,
         );
-        mark_scripted_frames_open(&mut ctx.tables, &ctx.classes, external_classes);
+        mark_filled_classes_open(&mut ctx.tables, &ctx.classes, external_classes, |_| false);
         ctx.settle_instance_tables();
         ctx.propagate_override_overloads();
         ctx.build_global_entries(globals, &class_field_paths);
@@ -5750,6 +5775,7 @@ impl PreResolvedGlobals {
             narrows_arg: None,
             stores_into: None,
             element_returns: Vec::new(),
+            open_returns: false,
             requires_constraints: Vec::new(),
             returns_self_type_args: None,
             inferred_guard: None,
@@ -6166,6 +6192,7 @@ impl PreResolvedGlobals {
             narrows_arg: narrows_arg_raw,
             stores_into: stores_into_raw,
             element_returns: Vec::new(),
+            open_returns: false,
             requires_constraints: requires_raw,
             returns_self_type_args,
             inferred_guard,
@@ -6216,6 +6243,7 @@ mod tests {
             enum_call: None,
             secret_when: Vec::new(),
             onload: Default::default(),
+            call_object: None,
         }
     }
 

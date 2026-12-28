@@ -10,13 +10,30 @@
 set -euo pipefail
 
 sha=$(git rev-parse --verify "${1:-main}^{commit}")
-root=${WOWLUA_BASELINE_DIR:-/var/tmp/wowlua-baseline}
-bin=$root/bin/$sha/wowlua_ls
+default_root=/var/tmp/wowlua-baseline
+[ -d /var/tmp ] || default_root=${TMPDIR:-/tmp}/wowlua-baseline
+root=${WOWLUA_BASELINE_DIR:-$default_root}
+exe=
+case "${OSTYPE:-}" in msys*|cygwin*|win32*) exe=.exe ;; esac
+bin=$root/bin/$sha/wowlua_ls$exe
 
 if [ ! -x "$bin" ]; then
     mkdir -p "$root/tree"
-    exec 9>"$root/lock"
-    flock 9
+    if command -v flock >/dev/null 2>&1; then
+        exec 9>"$root/lock"
+        flock 9
+    else
+        while ! mkdir "$root/lock.d" 2>/dev/null; do
+            pid=$(cat "$root/lock.d/pid" 2>/dev/null || true)
+            if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+                rm -rf "$root/lock.d"
+                continue
+            fi
+            sleep 1
+        done
+        echo "$$" >"$root/lock.d/pid"
+        trap 'rm -rf "$root/lock.d"' EXIT
+    fi
     if [ ! -x "$bin" ]; then
         # Through a private index, only the files that differ from the last build are
         # rewritten, so only those look changed to cargo. Checkout smudges the LFS stubs.
@@ -29,10 +46,10 @@ if [ ! -x "$bin" ]; then
         env -u RUSTUP_TOOLCHAIN CARGO_TARGET_DIR="$root/target" cargo build --locked \
             --profile local "${profile_def[@]}" --manifest-path "$root/tree/Cargo.toml" >&2
         mkdir -p "${bin%/*}"
-        cp "$root/target/local/wowlua_ls" "$bin.tmp"
+        cp "$root/target/local/wowlua_ls$exe" "$bin.tmp"
         mv "$bin.tmp" "$bin"
         # Drop binaries nobody has asked for in two weeks.
-        find "$root/bin" -name wowlua_ls -mtime +14 -delete
+        find "$root/bin" -name "wowlua_ls$exe" -mtime +14 -delete
         find "$root/bin" -mindepth 1 -type d -empty -delete
     fi
 fi

@@ -1342,7 +1342,6 @@ impl<'a> Analysis<'a> {
 
                     // Give `self` a type pointing to the table
                     if is_method {
-                        let self_sym_idx = self.ir.functions[func_idx.val()].args[0];
                         let ver_idx = self.ir.version_for_scope(root_sym_idx, scope_idx);
                         let mut self_expr = self.ir.push_expr(Expr::SymbolRef(root_sym_idx, ver_idx));
                         // Walk intermediate chain: for `function A.B:C()`,
@@ -1379,7 +1378,8 @@ impl<'a> Analysis<'a> {
                                     .and_then(|f| self.ir.find_written_table(f.expr))
                             });
                         }
-                        self.ir.set_type_source(self_sym_idx, self_expr);
+                        // Not the last `self`: `function A:B(self)` declares another.
+                        self.ir.set_param_type_source(func_idx, 0, self_expr);
                     }
                 }
 
@@ -4053,6 +4053,7 @@ impl<'a> Analysis<'a> {
             narrows_arg: None,
             stores_into: None,
             element_returns: Vec::new(),
+            open_returns: false,
             requires_constraints: Vec::new(),
             returns_self_type_args: None,
             inferred_guard: super::guard_functions::infer_guard(func, inject_self),
@@ -4598,48 +4599,9 @@ impl<'a> Analysis<'a> {
         results
     }
 
-    /// Scan preceding comments for `---@cast` directives and apply type changes.
-    /// Walks backward from a statement's first token to the code before it. A
-    /// cast applies where it's written, so unlike an annotation block
-    /// (extract_annotations) a blank line doesn't end the scan.
+    /// Apply the `---@cast` comments before a statement.
     fn scan_cast_annotations(&mut self, node: SyntaxNode<'_>, scope_idx: ScopeIndex) {
-        let Some(first_token) = node.first_token() else { return };
-        let mut cast_lines = Vec::new();
-        let mut tok = first_token.prev_token();
-        while let Some(token) = tok {
-            let kind = token.kind();
-            if kind == SyntaxKind::Whitespace || kind == SyntaxKind::Newline {
-                tok = token.prev_token();
-                continue;
-            }
-            if kind == SyntaxKind::Comment {
-                // Skip inline trailing comments (on same line as previous code)
-                {
-                    let mut prev = token.prev_token();
-                    let mut is_inline = false;
-                    while let Some(ref p) = prev {
-                        if p.kind() == SyntaxKind::Whitespace {
-                            prev = p.prev_token();
-                            continue;
-                        }
-                        if p.kind() != SyntaxKind::Newline {
-                            is_inline = true;
-                        }
-                        break;
-                    }
-                    if is_inline { break; }
-                }
-                let text = token.text();
-                if crate::annotations::is_cast_comment(text) {
-                    cast_lines.push((text.to_string(), u32::from(token.text_range().start())));
-                }
-                tok = token.prev_token();
-                continue;
-            }
-            break;
-        }
-        cast_lines.reverse();
-        self.apply_cast_lines(&cast_lines, scope_idx);
+        self.apply_cast_lines(&crate::annotations::leading_cast_comments(node), scope_idx);
     }
 
     /// Scan for `---@cast` annotations in comments immediately *following* a

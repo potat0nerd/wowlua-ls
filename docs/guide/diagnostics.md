@@ -95,6 +95,31 @@ In `.wowluarc.json`:
 
 Some LuaLS codes, such as `invisible`, `param-type-mismatch` and `lowercase-global`, work in suppressions too: see [LuaLS compatibility aliases](/reference/diagnostics#luals-compatibility-aliases).
 
+## Syntax diagnostics
+
+### `syntax` <Badge type="danger" text="Error" />
+
+Code the game can't load. Lua stops at the first error, so nothing in the file runs:
+
+```lua
+local slots = { "head" "chest" } -- syntax: expected `,` or `}`
+
+print(#slots)
+```
+
+Syntax from other languages (`!=`, `+=`, `// comment`) has a [quick fix](#quick-fixes).
+
+### `newline-call` <Badge type="danger" text="Error" />
+
+A `(` that starts a line, after a line it could be calling. Lua can't tell the two apart and won't load the file:
+
+```lua
+local frame = CreateFrame("Frame")
+(frame or UIParent):Show() -- newline-call: reads as CreateFrame("Frame")(frame or UIParent)
+```
+
+End the first line with `;`, which is what the quick fix does. If it is a call, put the `(` on the same line.
+
 ## Type safety diagnostics
 
 ### `type-mismatch` <Badge type="warning" text="Warning" />
@@ -246,6 +271,8 @@ function add(a, b) end
 add(1) -- missing-parameter: b
 ```
 
+An argument at the end can be left out when its type allows `nil`, as that of an optional parameter (`b?`) or of `any` does. The game's own functions are the exception for `any`: some raise an error without the argument.
+
 ### `redundant-parameter` <Badge type="warning" text="Warning" />
 
 Extra arguments beyond what the function accepts:
@@ -271,6 +298,8 @@ local n = 5
 n() -- cannot-call
 ```
 
+A table given a metatable with [`__call`](/guide/metatables#call-metamethod) can be called, also when another file sets the metatable.
+
 ### `invalid-op` <Badge type="warning" text="Warning" /> <Badge type="info" text="Off by default" />
 
 Arithmetic, concatenation, or a `<`/`>`/`<=`/`>=` comparison applied to incompatible types, or `#` applied to a value that has no length. Common when `+` is used instead of `..` for string concatenation:
@@ -288,6 +317,76 @@ print(count > "5")
 ```
 
 Enable in `.wowluarc.json`: `"diagnostics": { "enable": ["invalid-op"] }`
+
+### `invalid-format` <Badge type="warning" text="Warning" /> <Badge type="info" text="Off by default" />
+
+A `string.format` format that is malformed, or doesn't fit the values passed with it: there are too few of them, one is never used, or one has the wrong type:
+
+```lua
+local name, count = "Linen Cloth", 3
+
+print(string.format("%s x%d", name)) -- invalid-format: format needs 2 values, but gets 1
+print(string.format("Looted: ", name)) -- invalid-format: format doesn't use this argument
+print(string.format("%s x%d", count, name)) -- invalid-format: '%d' takes a number
+print(string.format("%s x%d", name, count)) -- fine
+```
+
+Only formats written as a string literal are checked.
+
+Enable in `.wowluarc.json`: `"diagnostics": { "enable": ["invalid-format"] }`
+
+### `invalid-pattern` <Badge type="warning" text="Warning" /> <Badge type="info" text="Off by default" />
+
+A malformed pattern passed to `find`, `match`, `gmatch` or `gsub`, or a `gsub` replacement naming a capture the pattern doesn't have. Either is an error when the call runs:
+
+```lua
+local text = "12 (rare)"
+
+print(text:match("(%d+")) -- invalid-pattern: the capture isn't closed
+print(text:gsub("(%d+)", "%2")) -- invalid-pattern: there is no second capture
+print(text:find("(", 1, true)) -- fine: a plain search takes any text
+```
+
+Write `%(` to match a parenthesis. Only patterns written as a string literal are checked.
+
+Enable in `.wowluarc.json`: `"diagnostics": { "enable": ["invalid-pattern"] }`
+
+### `expanded-argument` <Badge type="warning" text="Warning" /> <Badge type="info" text="Off by default" />
+
+A call that returns several values, as the last argument of `table.insert` or `tonumber`. All of its values are passed on, and the second changes what the function does:
+
+```lua
+---@return string name
+---@return string realm
+local function owner()
+    return "Thrall", "Orgrimmar"
+end
+
+local names = {}
+table.insert(names, owner()) -- expanded-argument: "Thrall" is taken as the position
+table.insert(names, (owner())) -- fine: parentheses keep only the first value
+```
+
+Enable in `.wowluarc.json`: `"diagnostics": { "enable": ["expanded-argument"] }`
+
+### `method-without-self` <Badge type="warning" text="Warning" /> <Badge type="info" text="Off by default" />
+
+A method passed as a callback that is called without arguments, so that its `self` is `nil`:
+
+```lua
+local Timer = { ticks = 0 }
+
+function Timer:Tick()
+    self.ticks = self.ticks + 1
+end
+
+C_Timer.After(1, Timer.Tick) -- method-without-self
+C_Timer.After(1, function() Timer:Tick() end) -- fine
+```
+
+`pcall(Timer.Tick)` is reported too. `pcall(Timer.Tick, Timer)` passes the object.
+
+Enable in `.wowluarc.json`: `"diagnostics": { "enable": ["method-without-self"] }`
 
 ## Return diagnostics
 
@@ -460,6 +559,18 @@ function GlobalFunc() end -- create-global
 
 Suppress with `globals.write` in `.wowluarc.json`.
 
+### `overwritten-global` <Badge type="warning" text="Warning" /> <Badge type="info" text="Off by default" />
+
+Assigning to a function or table of the game replaces it for every addon and for the game's own interface:
+
+```lua
+SendChatMessage = function() end -- overwritten-global
+```
+
+If you meant a variable of your own, declare it `local`. To run code whenever the game's function is called, use `hooksecurefunc`. Keeping what is there (`Name = Name or {}`) isn't reported, and neither are the names in `globals.write`.
+
+Enable in `.wowluarc.json`: `"diagnostics": { "enable": ["overwritten-global"] }`
+
 ### `missing-fields` <Badge type="warning" text="Warning" />
 
 Missing required fields when constructing a `@class` table:
@@ -493,12 +604,25 @@ Named keys (`width = …`) and string keys in brackets (`["width"] = …`) are b
 
 ### `invalid-class-parent` <Badge type="warning" text="Warning" />
 
-Inheriting from a primitive or literal type instead of a class:
+Inheriting from something that has no fields to inherit, such as a literal or a union:
 
 ```lua
----@class Nums : number      -- invalid-class-parent
 ---@class Lit : "foo"        -- invalid-class-parent
 ---@class Union : 1 | 2 | 3  -- invalid-class-parent
+
+---@class Size : number      -- invalid-class-parent: a number has no fields
+---@field width number
+```
+
+A class whose only parent is `number`, `string`, `boolean` or another basic type, and which declares nothing else, is a name for that type, like an [opaque alias](/reference/annotations#opaque-aliases). It isn't reported:
+
+```lua
+---@class SpellID : number
+
+---@param spell SpellID
+local function cast(spell) end
+
+cast(1234)
 ```
 
 ### `undefined-doc-class` <Badge type="warning" text="Warning" />
@@ -911,6 +1035,14 @@ local total = count + bonus or 0   -- ambiguity-1: (count + bonus) or 0
 local total = count + (bonus or 0) -- what was meant
 ```
 
+A default in front of an operation becomes its first operand. That's reported when it's a number something is added to, or does nothing there:
+
+```lua
+local width = size or 0 + 20         -- ambiguity-1: size or (0 + 20)
+local label = name or "" .. suffix   -- ambiguity-1: name or ("" .. suffix)
+local spell = name or "Spell " .. id -- fine: the default is "Spell 42"
+```
+
 ### `unnecessary-assert` <Badge type="warning" text="Warning" /> <Badge type="info" text="Off by default" />
 
 `assert` of a value whose type is always truthy, so it never fails.
@@ -924,6 +1056,255 @@ for i = 10, 1 do -- count-down-loop: needs step -1
     print(i)
 end
 ```
+
+### `loop-variable-assignment` <Badge type="warning" text="Warning" /> <Badge type="info" text="Off by default" />
+
+Assigning to the variable of a numeric `for` doesn't change the loop, which counts on from its own copy:
+
+```lua
+for i = 1, 10 do
+    if i == 5 then
+        i = 8 -- loop-variable-assignment: the next pass still has 6
+    end
+    print(i)
+end
+```
+
+To skip ahead, use a `while` loop.
+
+Enable in `.wowluarc.json`: `"diagnostics": { "enable": ["loop-variable-assignment"] }`
+
+### `modified-in-loop` <Badge type="warning" text="Warning" /> <Badge type="info" text="Off by default" />
+
+Removing from, or adding to, the table a loop is going through makes the loop skip elements, repeat them, or never end:
+
+```lua
+local queue = { "a", "b", "c" }
+
+for i, name in ipairs(queue) do
+    if name ~= "c" then
+        table.remove(queue, i) -- modified-in-loop: skips the element after it
+    end
+end
+
+for i = #queue, 1, -1 do -- fine: what moves has been visited
+    if queue[i] ~= "c" then
+        table.remove(queue, i)
+    end
+end
+```
+
+Giving the table a new key during `pairs` is reported too: collect the keys, and add them after the loop. Changing or clearing (`= nil`) the current entry is fine, and so is a change the loop ends right after (`table.remove(queue, i) break`).
+
+Enable in `.wowluarc.json`: `"diagnostics": { "enable": ["modified-in-loop"] }`
+
+### `infinite-loop` <Badge type="warning" text="Warning" /> <Badge type="info" text="Off by default" />
+
+A loop whose condition nothing in the loop changes. Once it repeats it never ends, and the game hangs until it stops the script:
+
+```lua
+local function countDown(seconds)
+    while seconds > 0 do -- infinite-loop: `seconds` never changes
+        print(seconds)
+    end
+end
+
+countDown(3)
+```
+
+`while true do` isn't reported, nor is a loop that is left with `break`, `return` or `error`.
+
+Enable in `.wowluarc.json`: `"diagnostics": { "enable": ["infinite-loop"] }`
+
+### `infinite-recursion` <Badge type="warning" text="Warning" /> <Badge type="info" text="Off by default" />
+
+A function that calls itself before anything could stop it:
+
+```lua
+local Panel = {}
+
+function Panel:Refresh()
+    print("refreshing")
+    self:Refresh() -- infinite-recursion
+end
+
+Panel:Refresh()
+```
+
+Enable in `.wowluarc.json`: `"diagnostics": { "enable": ["infinite-recursion"] }`
+
+### `duplicate-condition` <Badge type="warning" text="Warning" /> <Badge type="info" text="Off by default" />
+
+An `elseif` with the condition of an earlier branch, which never runs, or the same operand twice in one `and` or `or`:
+
+```lua
+local function describe(level)
+    if level == 1 then
+        return "novice"
+    elseif level == 1 then -- duplicate-condition
+        return "expert"
+    elseif level == 2 or level == 2 then -- duplicate-condition
+        return "adept"
+    end
+end
+
+print(describe(2))
+```
+
+Enable in `.wowluarc.json`: `"diagnostics": { "enable": ["duplicate-condition"] }`
+
+### `identical-branches` <Badge type="warning" text="Warning" /> <Badge type="info" text="Off by default" />
+
+An `if` with an `else` where every branch does the same:
+
+```lua
+local function reaction(isEnemy)
+    if isEnemy then -- identical-branches
+        return "hostile"
+    else
+        return "hostile"
+    end
+end
+
+print(reaction(true))
+```
+
+Enable in `.wowluarc.json`: `"diagnostics": { "enable": ["identical-branches"] }`
+
+### `constant-comparison` <Badge type="warning" text="Warning" /> <Badge type="info" text="Off by default" />
+
+An `==` or `~=` between values that can never be equal, such as a number and a string, or anything and a new table:
+
+```lua
+---@param level number
+---@param items table
+local function inspect(level, items)
+    local isMax = level == "max" -- constant-comparison
+    local isEmpty = items == {} -- constant-comparison: use `next(items) == nil`
+    return isMax, isEmpty
+end
+
+print(inspect(80, {}))
+```
+
+In the condition of an `if` or a loop, [`redundant-condition`](#redundant-condition) reports it instead.
+
+Enable in `.wowluarc.json`: `"diagnostics": { "enable": ["constant-comparison"] }`
+
+### `falsy-ternary` <Badge type="warning" text="Warning" /> <Badge type="info" text="Off by default" />
+
+`a and b or c` gives `c` whenever `b` is `nil` or `false`, even if `a` is true:
+
+```lua
+---@param hidden boolean
+local function visibility(hidden)
+    return hidden and false or true -- falsy-ternary: always true
+end
+
+print(visibility(true))
+```
+
+Use an `if`, or turn the test around (`not hidden and true or false`).
+
+Enable in `.wowluarc.json`: `"diagnostics": { "enable": ["falsy-ternary"] }`
+
+### `self-assignment` <Badge type="warning" text="Warning" /> <Badge type="info" text="Off by default" />
+
+A variable assigned to itself, usually a field name left out:
+
+```lua
+local function resize(frame, width, height)
+    frame.width = width
+    height = height -- self-assignment: meant `frame.height`
+end
+
+resize({}, 10, 20)
+```
+
+Enable in `.wowluarc.json`: `"diagnostics": { "enable": ["self-assignment"] }`
+
+### `nil-in-list` <Badge type="warning" text="Warning" /> <Badge type="info" text="Off by default" />
+
+A `nil` between the elements of a table used as a list. `ipairs` stops at it, and `#` may count up to it or past it:
+
+```lua
+local slots = { "head", nil, "chest" } -- nil-in-list
+
+for _, slot in ipairs(slots) do
+    print(slot) -- only "head"
+end
+```
+
+Enable in `.wowluarc.json`: `"diagnostics": { "enable": ["nil-in-list"] }`
+
+### `invalid-sort-comparator` <Badge type="warning" text="Warning" /> <Badge type="info" text="Off by default" />
+
+A `table.sort` comparator that is true for equal elements. Sorting with one can fail with "invalid order function for sorting":
+
+```lua
+local scores = { 3, 1, 3 }
+
+table.sort(scores, function(a, b) return a <= b end) -- invalid-sort-comparator: use '<'
+```
+
+Enable in `.wowluarc.json`: `"diagnostics": { "enable": ["invalid-sort-comparator"] }`
+
+### `discarded-pcall` <Badge type="warning" text="Warning" /> <Badge type="info" text="Off by default" />
+
+A `pcall` whose result isn't used, so an error in the function it calls goes unseen:
+
+```lua
+local function load()
+    error("no settings")
+end
+
+pcall(load) -- discarded-pcall
+
+local ok, message = pcall(load) -- fine
+if not ok then
+    print(message)
+end
+```
+
+Enable in `.wowluarc.json`: `"diagnostics": { "enable": ["discarded-pcall"] }`
+
+### `map-as-list` <Badge type="warning" text="Warning" />
+
+`#` or `ipairs` on a table that has no number keys. The length is always 0, and the loop never runs:
+
+```lua
+---@type table<string, number>
+local prices = { sword = 10, shield = 25 }
+
+print(#prices) -- map-as-list
+for name, price in ipairs(prices) do -- map-as-list
+    print(name, price)
+end
+for name, price in pairs(prices) do -- fine
+    print(name, price)
+end
+```
+
+### `unchecked-index` <Badge type="warning" text="Warning" /> <Badge type="info" text="Off by default" />
+
+Using an element of a list or dictionary without checking that it is there. If it isn't, using it is an error:
+
+```lua
+---@param names string[]
+---@param i number
+local function greet(names, i)
+    print("Hi, " .. names[i]) -- unchecked-index
+    if names[i] then
+        print("Hi, " .. names[i]) -- fine
+    end
+end
+
+greet({ "Thrall" }, 2)
+```
+
+A comparison with the list's length (`if i <= #names then`) counts as a check, and an element the loop is at, or one the table was written with, needs none.
+
+Enable in `.wowluarc.json`: `"diagnostics": { "enable": ["unchecked-index"] }`
 
 ## Style diagnostics
 
@@ -948,6 +1329,32 @@ API call not available in all declared project flavors. See [Flavor Filtering](/
 ### `secret-arithmetic` / `secret-comparison` / `secret-condition` / `secret-table-key` / `secret-argument` / `secret-access` <Badge type="warning" text="Warning" />
 
 Retail 12.x only. Flags operations that error when a value is secret: arithmetic, comparisons (including numeric `for` bounds), testing a secret boolean, using it as a table key, passing it to an API that rejects secrets from addon code (most of the API, `math.*` included), and indexing it (`name:upper()` included), calling it, or taking its length. Guard with `canaccessvalue` or `issecretvalue`. See [Secret Values](/guide/secrets).
+
+### `unknown-event` <Badge type="warning" text="Warning" /> <Badge type="info" text="Off by default" />
+
+An event the game doesn't have, passed to `RegisterEvent` or a similar method. The game raises an error for it:
+
+```lua
+local frame = CreateFrame("Frame")
+frame:RegisterEvent("PLAYER_LOGN") -- unknown-event: unknown event 'PLAYER_LOGN'
+```
+
+Event names complete inside the string. As in the game, upper and lower case are the same.
+
+Enable in `.wowluarc.json`: `"diagnostics": { "enable": ["unknown-event"] }`
+
+### `unknown-script` <Badge type="warning" text="Warning" /> <Badge type="info" text="Off by default" />
+
+A script handler no widget has, passed to `SetScript`, `HookScript` or a similar method:
+
+```lua
+local button = CreateFrame("Button")
+button:SetScript("OnClik", print) -- unknown-script: unknown script type 'OnClik'
+```
+
+A handler that only other widgets have (`OnClick` on a plain `Frame`) isn't reported.
+
+Enable in `.wowluarc.json`: `"diagnostics": { "enable": ["unknown-script"] }`
 
 ### `call-any` <Badge type="warning" text="Warning" /> <Badge type="info" text="Off by default" />
 

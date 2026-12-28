@@ -116,14 +116,14 @@ fn value_type_from_opts(
         arms.push((
             1,
             (prop::sample::select(vec!["f", "g"]), inner.clone())
-                .prop_map(|(n, t)| ValueType::TableShape(Box::new(TableShape::new(vec![(n.to_string(), t)]))))
+                .prop_map(|(n, t)| ValueType::TableShape(Arc::new(TableShape::new(vec![(n.to_string(), t)]))))
                 .boxed(),
         ));
         arms.push((
             1,
             inner
                 .prop_map(|r| {
-                    ValueType::FunctionSig(Box::new(FunctionShape {
+                    ValueType::FunctionSig(Arc::new(FunctionShape {
                         params: vec![],
                         returns: vec![r],
                         is_vararg: false,

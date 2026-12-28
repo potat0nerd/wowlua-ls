@@ -261,6 +261,44 @@ pub fn ext_table_paths(pg: &PreResolvedGlobals) -> TablePaths {
     paths
 }
 
+/// The cross-file table the slot `slot` holds.
+pub fn slot_table(pg: &PreResolvedGlobals, slot: &WrittenSlot) -> Option<TableIndex> {
+    match slot {
+        WrittenSlot::Field(table, field) => ext_child(pg, *table, field),
+        WrittenSlot::Global(name) => ext_global_table(pg, *pg.scope0_symbols.get(&SymbolIdentifier::Name(name.clone()))?),
+    }
+}
+
+/// Where the workspace writes the cross-file table `table`: the places recorded of
+/// its own fields, and of the global and the fields that lead to it. A field its
+/// constructor gives it (`ns.Queue = { count = 0 }`) has none of its own.
+pub fn table_locations(pg: &PreResolvedGlobals, table: TableIndex) -> Vec<&ExternalLocation> {
+    let mut locations: Vec<&ExternalLocation> = pg.field_locations.get(&table).into_iter().flat_map(|fields| fields.values()).collect();
+    let Some(path) = pg.slot_table_paths().get(&table) else { return locations };
+    let roots: Vec<TableIndex> = match &path.root {
+        PathRoot::AddonNs => pg.addon_table_idx.iter().chain(pg.addon_tables.values()).copied().collect(),
+        PathRoot::Global(name) => {
+            locations.extend(pg.symbol_locations_for_name(name));
+            pg.scope0_symbols.get(&SymbolIdentifier::Name(name.clone()))
+                .and_then(|&idx| ext_global_table(pg, idx).or_else(|| pg.call_global_instances.get(&idx).copied()))
+                .into_iter()
+                .collect()
+        }
+        PathRoot::Class(name) => pg.classes.get(name).copied().into_iter().collect(),
+    };
+    // Each addon's namespace has a table at the path: the one it leads to `table` from.
+    locations.extend(roots.into_iter().find_map(|root| {
+        let mut on_the_way = Vec::new();
+        let mut at = root;
+        for field in &path.fields {
+            on_the_way.extend(pg.field_locations.get(&at).and_then(|fields| fields.get(field)));
+            at = ext_child(pg, at, field)?;
+        }
+        (at == table).then_some(on_the_way)
+    }).into_iter().flatten());
+    locations
+}
+
 impl AnalysisResult {
     /// Every read and write in the file of a global (`G`) or a field
     /// (`recv.f`, `recv:f()`, `function recv.f()`, `{ f = v }`), with the path
@@ -390,6 +428,18 @@ impl AnalysisResult {
             out.extend(slot.map(|slot| (slot, value, false)));
         }
         out
+    }
+
+    /// Each of this file's tables `wanted` that is a cross-file one, by the path it
+    /// has here, with that table.
+    pub fn cross_file_tables(&self, tree: &SyntaxTree, ext_paths: &TablePaths, wanted: &[TableIndex]) -> Vec<(TableIndex, TableIndex)> {
+        let paths = Paths { local: self.local_table_paths(tree, ext_paths), ext: ext_paths };
+        wanted.iter()
+            .filter_map(|&table| {
+                let path = paths.local.get(&table)?.clone();
+                Some((table, self.canonical_path(path, &paths).1?))
+            })
+            .collect()
     }
 
     /// The slot a write of `field` through a receiver at `receiver` writes: `_G.X`

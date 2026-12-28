@@ -463,3 +463,54 @@ addPage({ name = "a", rows = { { title = "x", toggles = { { key = "k", opts = { 
 local function addRows(rows) return rows end
 addRows({ { title = "x", toggles = {} }, { title = "y" } })
 --      ^ diag: type-mismatch ~missing field: '[2].toggles'
+
+-- ── A class declared a `table` is a plain table, not the `table` library ──
+
+---@class UndoRecord : table
+---@field at number
+---@field text string
+
+---@param record UndoRecord
+local function pushRecord(record) return record end
+pushRecord({ at = 1, text = "x" })
+pushRecord({ at = 1 })
+--         ^ diag: missing-fields ~missing required field 'text' in class 'UndoRecord'
+
+---@type UndoRecord
+local undone = { at = 1, text = "x" }
+_consume(undone.concat)
+--              ^ diag: undefined-field
+
+-- ── Another spelling of a class ──
+
+-- The stubs declare each widget class in lower and upper case too, as the game reads
+-- the type a frame is created with in any case.
+---@param parent frame
+---@param button BUTTON?
+local function place(parent, button) return parent, button end
+place(CreateFrame("Frame"), CreateFrame("Button"))
+place(CreateFrame("frame"), CreateFrame("button"))
+place(CreateFrame("Button", nil, UIParent, "BackdropTemplate"))
+place(UIParent:CreateTexture())
+--    ^ diag: type-mismatch ~expected `frame`
+place(UIParent, UIParent)
+--              ^ diag: type-mismatch ~expected `BUTTON?`
+
+---@return frame
+local function makeFrame() return CreateFrame("Frame", nil, UIParent, "BackdropTemplate") end
+_consume(makeFrame())
+
+---@class LowercaseOwner
+---@field owner frame
+---@field list texture[]
+local lowercase = { owner = UIParent, list = { UIParent:CreateTexture() } }
+lowercase.owner = CreateFrame("Frame")
+_consume(lowercase)
+
+-- A class of one's own isn't one of the class it derives from.
+---@class placeButton : button
+---@field place string
+---@param b placeButton
+local function takesPlace(b) return b end
+takesPlace(CreateFrame("Button"))
+--         ^ diag: type-mismatch

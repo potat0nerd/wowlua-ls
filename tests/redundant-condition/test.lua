@@ -1114,3 +1114,79 @@ local function _selectVarargInFunc(...)
     return nil
 end
 _use(_selectVarargInFunc)
+
+-- ── Functions that run later ─────────────────────────────────────────────────
+-- What the code around a function guards or writes before creating it needn't hold
+-- any more once the function runs: a field that holds other values too, a parameter
+-- or an annotated local the file writes again.
+
+---@param callback fun()
+local function _later(callback) end
+
+---@class _Page
+---@field requested? string
+---@field title string
+---@field state "open"|"closed"
+local _Page = {}
+
+---@param page string
+function _Page:Request(page)
+    self.requested = page
+    self.title = page
+    _later(function()
+        if self.requested then self:Show(self.requested) end
+        self.requested = nil
+    end)
+    if self.requested then end
+    --  ^ diag: redundant-condition
+    _later(function()
+        -- A field that is never falsy is as sure in there.
+        if self.title then end
+        --  ^ diag: redundant-condition
+        -- So is what the function itself has checked.
+        if self.requested then
+            if self.requested then end
+            --  ^ diag: redundant-condition
+        end
+    end)
+end
+
+---@param page string
+function _Page:Show(page) end
+
+function _Page:Toggle()
+    if self.state == "open" then
+        _later(function()
+            if self.state == "open" then self.state = "closed" end
+        end)
+    end
+end
+
+---@param name? string
+local function _laterParam(name)
+    name = "x"
+    _later(function()
+        if name then _use(name) end
+        if type(name) == "string" then _use(name) end
+    end)
+    name = nil
+end
+
+-- Written before the function is created only: as sure in there.
+---@param name? string
+local function _laterParamKept(name)
+    name = name or "x"
+    _later(function()
+        if name then _use(name) end
+        --  ^ diag: redundant-condition
+    end)
+end
+
+---@type string?
+local _current
+_current = "x"
+local function _showCurrent()
+    if _current then _use(_current) end
+end
+local function _clearCurrent() _current = nil end
+_use(_Page, _laterParam, _laterParamKept, _showCurrent, _clearCurrent)

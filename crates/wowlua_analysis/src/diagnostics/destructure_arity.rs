@@ -1,5 +1,6 @@
 use crate::analysis::AnalysisResult;
 use crate::ast::{AstNode, Assign, Expression, LocalAssign};
+use crate::collections::HashMap;
 use crate::syntax::tree::{SyntaxNode, SyntaxTree};
 use crate::types::{
     CallResolution, Expr, ExprId, Function, FunctionIndex, SymbolIdentifier, ValueType,
@@ -59,11 +60,22 @@ fn check_assignment(
     let call_start = u32::from(call_range.start());
     let call_end = u32::from(call_range.end());
 
-    let Some((expr_id, cr)) = find_call_resolution(analysis, call_start, call_end) else {
+    let (expr_id, arity) = if let Some((expr_id, cr)) = find_call_resolution(analysis, call_start, call_end) {
+        // The call may reach any of several functions: it gives as many values as the one
+        // returning the most.
+        let Some(arity) = std::iter::once(return_arity(analysis, cr.func_idx, Some(&cr), 0))
+            .chain(other_callees(analysis, expr_id, cr.func_idx).into_iter().map(|f| return_arity(analysis, f, None, 0)))
+            .chain(other_inline_callees(analysis, expr_id).into_iter().map(|s| shape_return_arity(&s)))
+            .try_fold(0, |most, arity| Some(most.max(arity?)))
+        else {
+            return;
+        };
+        (expr_id, arity)
+    } else if let Some((expr_id, arity)) = find_inline_call_arity(analysis, call_start, call_end) {
+        (expr_id, arity)
+    } else {
         return;
     };
-    let func = analysis.func(cr.func_idx);
-    let Some(arity) = return_arity(analysis, func, cr.func_idx, &cr) else { return };
 
     // Variables receiving values from the call = lhs_count - (expressions.len() - 1)
     let vars_from_call = lhs_count - (expressions.len() - 1);
@@ -139,16 +151,184 @@ fn resolve_callee(analysis: &AnalysisResult, callee: ExprId) -> Option<FunctionI
     }
 }
 
-/// Compute the return arity of a function at a call site.
+/// The functions the call `call` may reach besides `resolved`, the one its resolution
+/// settled on: the others its callee holds (`local f = new and f1 or f2`, a function
+/// defined in each branch of an `if`), and the other definitions the file gives the
+/// field it calls.
+fn other_callees(analysis: &AnalysisResult, call: ExprId, resolved: FunctionIndex) -> Vec<FunctionIndex> {
+    let Expr::FunctionCall { func: callee, .. } = analysis.expr(call) else { return Vec::new() };
+    let mut found = held_functions(analysis, *callee);
+    if let Expr::FieldAccess { table, field, .. } = analysis.expr(super::unwrap_to_inner_expr(&analysis.ir, *callee))
+        && let Some(ValueType::Table(Some(receiver))) = analysis.resolve_expr_type(*table).map(|t| t.strip_nil())
+    {
+        found.extend(analysis.ir.field_assignments.iter()
+            .filter(|write| write.field_name == *field
+                && (write.table_idx == receiver || analysis.is_subclass_of(receiver, write.table_idx)))
+            .flat_map(|write| held_functions(analysis, write.actual_expr)));
+    }
+    found.retain(|&idx| idx != resolved);
+    found
+}
+
+/// The functions `expr` may hold.
+fn held_functions(analysis: &AnalysisResult, expr: ExprId) -> Vec<FunctionIndex> {
+    if let Expr::FunctionDef(idx) = analysis.expr(expr) {
+        return vec![*idx];
+    }
+    match analysis.resolve_expr_type(expr) {
+        Some(ValueType::Function(Some(idx))) => vec![idx],
+        Some(ValueType::Union(members)) => members.iter().filter_map(|m| match m {
+            ValueType::Function(Some(idx)) => Some(*idx),
+            _ => None,
+        }).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The inline cross-file callable shapes (`FunctionSig` / callable `TableShape`)
+/// the call `call` may reach alongside its arena `FunctionIndex`.
+fn other_inline_callees(analysis: &AnalysisResult, call: ExprId) -> Vec<std::sync::Arc<crate::types::FunctionShape>> {
+    let Expr::FunctionCall { func: callee, .. } = analysis.expr(call) else { return Vec::new() };
+    let mut found = held_inline_calls(analysis, *callee);
+    if let Expr::FieldAccess { table, field, .. } = analysis.expr(super::unwrap_to_inner_expr(&analysis.ir, *callee))
+        && let Some(ValueType::Table(Some(receiver))) = analysis.resolve_expr_type(*table).map(|t| t.strip_nil())
+    {
+        found.extend(analysis.ir.field_assignments.iter()
+            .filter(|write| write.field_name == *field
+                && (write.table_idx == receiver || analysis.is_subclass_of(receiver, write.table_idx)))
+            .flat_map(|write| held_inline_calls(analysis, write.actual_expr)));
+    }
+    found
+}
+
+fn held_inline_calls(analysis: &AnalysisResult, expr: ExprId) -> Vec<std::sync::Arc<crate::types::FunctionShape>> {
+    let Some(ty) = analysis.resolve_expr_type(expr) else { return Vec::new() };
+    match ty {
+        ValueType::Union(members) => members.iter().filter_map(ValueType::inline_call).cloned().collect(),
+        other => other.inline_call().cloned().into_iter().collect(),
+    }
+}
+
+fn shape_return_arity(shape: &crate::types::FunctionShape) -> Option<usize> {
+    if (shape.is_vararg && shape.returns.is_empty())
+        || shape.returns.last().is_some_and(is_dynamic_return_type)
+    {
+        None
+    } else {
+        Some(shape.returns.len())
+    }
+}
+
+/// Return arity for a call whose callee resolved purely to inline `FunctionSig` /
+/// callable `TableShape` types (which bypass `call_resolutions`).
+fn find_inline_call_arity(
+    analysis: &AnalysisResult,
+    call_start: u32,
+    call_end: u32,
+) -> Option<(ExprId, usize)> {
+    for (expr_id, expr) in analysis.local_exprs() {
+        if let Expr::FunctionCall {
+            call_range: (s, e),
+            ret_index: 0,
+            func: callee,
+            ..
+        } = expr
+            && *s == call_start && *e == call_end
+        {
+            let ty = analysis.resolve_expr_type(*callee)?;
+            let calls: Vec<&std::sync::Arc<crate::types::FunctionShape>> = match &ty {
+                ValueType::Union(members) => {
+                    let non_nil: Vec<&ValueType> = members.iter().filter(|m| !matches!(m, ValueType::Nil)).collect();
+                    if non_nil.is_empty() || non_nil.iter().any(|m| m.inline_call().is_none()) {
+                        return None;
+                    }
+                    non_nil.into_iter().filter_map(ValueType::inline_call).collect()
+                }
+                other => vec![other.inline_call()?],
+            };
+            let arity = calls.into_iter()
+                .map(|s| shape_return_arity(s))
+                .try_fold(0, |most, a| Some(most.max(a?)))?;
+            return Some((expr_id, arity));
+        }
+    }
+    None
+}
+
+/// How many functions deep the count of the values a function returns follows the
+/// calls they end in (`return f()`).
+const MAX_TAIL_CALLS: usize = 8;
+
+/// The most values the body of `func_idx`, which nothing annotates, returns. `None`
+/// where that isn't known: a `return` ending in `...`, or in a call that may give any
+/// number of values.
+pub fn body_return_count(analysis: &AnalysisResult, func_idx: FunctionIndex) -> Option<usize> {
+    returned_values(analysis, func_idx, 0)
+}
+
+/// The last value of each `return` in the body of `func_idx`, with its slot.
+fn last_returned(analysis: &AnalysisResult, func_idx: FunctionIndex) -> impl Iterator<Item = (usize, Option<ExprId>)> {
+    let mut last_values: HashMap<(u32, u32), (usize, Option<ExprId>)> = HashMap::default();
+    for &sym in &analysis.func(func_idx).rets {
+        let SymbolIdentifier::FunctionRet(owner, slot) = analysis.sym(sym).id else { continue };
+        let Some(version) = analysis.sym(sym).versions.first() else { continue };
+        if owner != func_idx {
+            continue;
+        }
+        let last = last_values.entry((version.def_node.start, version.def_node.end)).or_insert((slot, version.type_source));
+        if slot > last.0 {
+            *last = (slot, version.type_source);
+        }
+    }
+    last_values.into_values()
+}
+
+fn returned_values(analysis: &AnalysisResult, func_idx: FunctionIndex, tail_calls: usize) -> Option<usize> {
+    last_returned(analysis, func_idx).try_fold(0, |most, (slot, value)| {
+        let count = match value.map(|v| (v, analysis.expr(v))) {
+            Some((_, Expr::VarArgs(..))) => return None,
+            // The call gives the values from the slot of its first on.
+            Some((call, &Expr::FunctionCall { ret_index, .. })) => {
+                (slot + 1).checked_sub(ret_index + 1)? + call_arity(analysis, call, tail_calls + 1)?
+            }
+            _ => slot + 1,
+        };
+        Some(most.max(count))
+    })
+}
+
+/// The most values the call `call` gives, `None` where that isn't known.
+fn call_arity(analysis: &AnalysisResult, call: ExprId, tail_calls: usize) -> Option<usize> {
+    if tail_calls > MAX_TAIL_CALLS {
+        return None;
+    }
+    let Expr::FunctionCall { func: callee, .. } = analysis.expr(call) else { return None };
+    let resolution = analysis.ir.call_resolutions.get(&call);
+    let func_idx = resolution.map(|r| r.func_idx).or_else(|| resolve_callee(analysis, *callee))?;
+    std::iter::once(return_arity(analysis, func_idx, resolution, tail_calls))
+        .chain(other_callees(analysis, call, func_idx).into_iter().map(|f| return_arity(analysis, f, None, tail_calls)))
+        .chain(other_inline_callees(analysis, call).into_iter().map(|s| shape_return_arity(&s)))
+        .try_fold(0, |most, arity| Some(most.max(arity?)))
+}
+
+/// Compute the return arity of a function at a call site, whose resolution is
+/// `call_resolution` where the call resolved to that function.
 /// Returns `None` when the arity is unknown or unbounded (vararg return).
 fn return_arity(
     analysis: &AnalysisResult,
-    func: &Function,
     func_idx: FunctionIndex,
-    call_resolution: &CallResolution,
+    call_resolution: Option<&CallResolution>,
+    tail_calls: usize,
 ) -> Option<usize> {
+    let func = analysis.func(func_idx);
     // Vararg return: no upper bound
     if func.has_vararg_return {
+        return None;
+    }
+
+    // Another definition of the function, which the index has no signature of, may
+    // return more; so may the call its body's `return` ends in.
+    if func.open_returns || analysis.ir.ext.redefined_funcs.contains(&func_idx) {
         return None;
     }
 
@@ -159,7 +339,7 @@ fn return_arity(
 
     // Handle returns<F> projections: resolve F from generic subs
     if !func.return_projections.is_empty() {
-        return return_arity_with_projection(analysis, func, call_resolution);
+        return return_arity_with_projection(analysis, func, call_resolution?, tail_calls);
     }
 
     // Annotated returns — take the max of primary annotations and overloads.
@@ -198,56 +378,30 @@ fn return_arity(
         return Some(0);
     }
 
-    // Inferred from body: max FunctionRet index + 1.
-    // Skip when the return expression at the max slot is a FunctionCall or VarArgs,
-    // because those can pass through more values than the expression count suggests
-    // (e.g. `return bar()` where bar returns 2 values creates only 1 FunctionRet).
+    // Inferred from body: the most values a `return` gives.
     if !func.rets.is_empty() {
-        let max_slot = func
-            .rets
-            .iter()
-            .filter_map(|&sym_idx| {
-                if let SymbolIdentifier::FunctionRet(fi, idx) = &analysis.sym(sym_idx).id
-                    && *fi == func_idx
-                {
-                    Some((*idx, sym_idx))
-                } else {
-                    None
-                }
-            })
-            .max_by_key(|(idx, _)| *idx);
-        if let Some((max_idx, max_sym)) = max_slot {
-            // Check if the expression at the max slot is a tail call or varargs
-            let is_open_ended = analysis.sym(max_sym).versions.first()
-                .and_then(|v| v.type_source)
-                .is_some_and(|expr_id| matches!(
-                    analysis.expr(expr_id),
-                    Expr::FunctionCall { .. } | Expr::VarArgs(..)
-                ));
-            if is_open_ended {
-                return None; // arity unknown — tail call may return more values
-            }
-            // Dynamic trailing return: when the last returned value resolves to
-            // `any` — e.g. a position pulled from a dynamically-built `table<K,V>`
-            // (`return id, t[15], t[17] or 0`), or any other value the inference
-            // can't pin to a concrete type — the literal value count is only a
-            // *lower* bound on what the function effectively yields, so a caller may
-            // legitimately destructure more variables than there are syntactic slots.
-            // Treat the arity as unbounded here rather than flag `unbalanced-assignments`.
-            // Confidently-typed trailing returns (literals, classes, primitives) keep the
-            // warning. Scoped to body inference (no `@return`): an explicit annotation —
-            // including `@return any` — is an authoritative contract and still warns.
-            let last_slot_dynamic = crate::analysis::queries::return_type_at_slot(
-                &analysis.ir,
-                &func.rets,
-                max_idx,
-            )
-            .is_some_and(|t| is_dynamic_return_type(&t));
-            if last_slot_dynamic {
-                return None;
-            }
-            return Some(max_idx + 1);
+        // A function of this file passing on what another returns isn't held to the
+        // values that one gives today.
+        if tail_calls == 0 && last_returned(analysis, func_idx).any(|(_, value)| {
+            value.is_some_and(|v| matches!(analysis.expr(v), Expr::FunctionCall { .. } | Expr::VarArgs(..)))
+        }) {
+            return None;
         }
+        let count = returned_values(analysis, func_idx, tail_calls)?;
+        // Dynamic trailing return: when the last returned value resolves to
+        // `any` — e.g. a position pulled from a dynamically-built `table<K,V>`
+        // (`return id, t[15], t[17] or 0`), or any other value the inference
+        // can't pin to a concrete type — the literal value count is only a
+        // *lower* bound on what the function effectively yields, so a caller may
+        // legitimately destructure more variables than there are syntactic slots.
+        // Treat the arity as unbounded here rather than flag `unbalanced-assignments`.
+        // Confidently-typed trailing returns (literals, classes, primitives) keep the
+        // warning. Scoped to body inference (no `@return`): an explicit annotation —
+        // including `@return any` — is an authoritative contract and still warns.
+        let last_slot_dynamic = count.checked_sub(1)
+            .and_then(|slot| crate::analysis::queries::return_type_at_slot(&analysis.ir, &func.rets, slot))
+            .is_some_and(|t| is_dynamic_return_type(&t));
+        return (!last_slot_dynamic).then_some(count);
     }
 
     // Body was analyzed (same-file) and falls through with no return statements:
@@ -269,6 +423,7 @@ fn return_arity_with_projection(
     analysis: &AnalysisResult,
     func: &Function,
     call_resolution: &CallResolution,
+    tail_calls: usize,
 ) -> Option<usize> {
     // Use projected_f_idx if available (set during call resolution)
     let f_idx = call_resolution.projected_f_idx.or_else(|| {
@@ -291,7 +446,7 @@ fn return_arity_with_projection(
     })?;
 
     let f = analysis.func(f_idx);
-    if f.has_vararg_return {
+    if f.has_vararg_return || f.open_returns || analysis.ir.ext.redefined_funcs.contains(&f_idx) {
         return None;
     }
 
@@ -307,17 +462,7 @@ fn return_arity_with_projection(
         let f_arity = if !f.return_annotations.is_empty() {
             f.return_annotations.len()
         } else if !f.rets.is_empty() {
-            f.rets
-                .iter()
-                .filter_map(|&sym_idx| {
-                    if let SymbolIdentifier::FunctionRet(_, idx) = &analysis.sym(sym_idx).id {
-                        Some(*idx + 1)
-                    } else {
-                        None
-                    }
-                })
-                .max()
-                .unwrap_or(0)
+            returned_values(analysis, f_idx, tail_calls + 1)?
         } else {
             return None;
         };

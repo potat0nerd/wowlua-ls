@@ -1,4 +1,4 @@
----@diagnostic disable: unused-local
+---@diagnostic disable: unused-local, create-global
 -- An embedded library no annotation declares: `NewLibrary` creates its class.
 local MAJOR, MINOR = "EmbeddedGlow-1.0", 3
 local lib, oldMinor = LibStub:NewLibrary(MAJOR, MINOR)

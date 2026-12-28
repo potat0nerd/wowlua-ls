@@ -122,3 +122,11 @@ function UnitFullName(unit) end
 ---@return boolean isML
 ---@return string combatRole
 function GetRaidRosterInfo(raidIndex) end
+
+---@class FrameScriptObject
+local FrameScriptObject = {}
+
+---[Documentation](https://warcraft.wiki.gg/wiki/API_FrameScriptObject_GetName)
+---@return string? name nil for an unnamed object
+---@secret-aspect ObjectName
+function FrameScriptObject:GetName() end

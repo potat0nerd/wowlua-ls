@@ -1,5 +1,6 @@
 use crate::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use crate::ast::Operator;
 
@@ -375,7 +376,8 @@ pub enum ValueType {
     /// types) is carried inline for lossless presentation and assignability.
     /// Runtime-only — never serialized into the precomputed-stub blob, so it is
     /// appended after `NumberLiteral` to keep the blob's variant indices stable.
-    FunctionSig(Box<FunctionShape>),
+    /// Shared, as [`ValueType::TableShape`].
+    FunctionSig(Arc<FunctionShape>),
     /// Inline anonymous table shape produced by the cross-file harvest lift when
     /// a deferred function returns a class instance carrying per-file overlay
     /// fields (`frame.DropDown = ...` on a `CreateFrame` result). The local arena
@@ -384,8 +386,10 @@ pub enum ValueType {
     /// and hover. Almost always appears as a member of an `Intersection` with the
     /// instance's ext class (`Frame & { DropDown: ... }`). Runtime-only — never
     /// serialized into the precomputed-stub blob, so it is appended after
-    /// `FunctionSig` to keep the blob's variant indices stable.
-    TableShape(Box<TableShape>),
+    /// `FunctionSig` to keep the blob's variant indices stable. Shared: a shape
+    /// carries everything the table holds, however deep (an options table), and a
+    /// type is copied at every read.
+    TableShape(Arc<TableShape>),
 }
 
 /// The kinds of key a table's elements are written and read under, as a bitmask.
@@ -502,16 +506,23 @@ pub struct TableShape {
     /// See [`TableInfo::elements_by_key`]. Runtime-only, like `value_type`.
     #[serde(skip)]
     pub elements_by_key: Option<Box<ElementsByKey>>,
+    /// What calling the table runs, when its metatable has a `__call`: that function's
+    /// signature without the parameter taking the table. Runtime-only, like
+    /// `value_type`.
+    #[serde(skip)]
+    pub call: Option<Arc<FunctionShape>>,
 }
 
 // Locations are navigation metadata, not part of the type's structural identity.
-// The container element types (`value_type`/`key_type`) ARE structural.
+// The container element types (`value_type`/`key_type`) and the call ARE structural.
 impl PartialEq for TableShape {
     fn eq(&self, other: &Self) -> bool {
-        self.fields == other.fields
-            && self.value_type == other.value_type
-            && self.key_type == other.key_type
-            && self.elements_by_key == other.elements_by_key
+        std::ptr::eq(self, other)
+            || self.fields == other.fields
+                && self.value_type == other.value_type
+                && self.key_type == other.key_type
+                && self.elements_by_key == other.elements_by_key
+                && self.call == other.call
     }
 }
 
@@ -529,7 +540,7 @@ impl TableShape {
     ) -> Self {
         fields.sort_by(|a, b| a.0.cmp(&b.0));
         field_defs.sort_by(|a, b| a.0.cmp(&b.0));
-        TableShape { fields, field_defs, value_type: None, key_type: None, closed: false, filled: false, elements_by_key: None }
+        TableShape { fields, field_defs, value_type: None, key_type: None, closed: false, filled: false, elements_by_key: None, call: None }
     }
 
     /// Build a container shape carrying an array/map element type (and optionally
@@ -563,6 +574,11 @@ impl TableShape {
     /// Whether this is a map container (`table<K, V>`) rather than an array.
     pub fn is_map(&self) -> bool {
         self.key_type.is_some()
+    }
+
+    /// Whether the shape says no more than "a table" (`{}` in the file lifted).
+    pub fn is_empty(&self) -> bool {
+        self.fields.is_empty() && self.value_type.is_none() && self.key_type.is_none() && self.call.is_none()
     }
 
     /// The declared type of `name`, if this shape carries it.
@@ -719,6 +735,16 @@ impl ValueType {
             }
             ValueType::OpaqueAlias(_, inner) => inner.collect_shape_field_types(field, out),
             _ => {}
+        }
+    }
+
+    /// The signature a call of the value has, for a type carrying one: a function of
+    /// another file, or a table its metatable there makes callable.
+    pub fn inline_call(&self) -> Option<&Arc<FunctionShape>> {
+        match self {
+            ValueType::FunctionSig(shape) => Some(shape),
+            ValueType::TableShape(shape) => shape.call.as_ref(),
+            _ => None,
         }
     }
 
@@ -1733,6 +1759,12 @@ pub struct Function {
     /// workspace function another file's analysis read (`Ir::ensure_overlay`).
     #[serde(skip)]
     pub element_returns: Vec<usize>,
+    /// The body, which nothing annotates, may return more values than the returns
+    /// here: a `return` ends in a call or `...` whose count isn't known (`return
+    /// pcall(f)`). Only on a workspace function another file's analysis read, as
+    /// `element_returns`.
+    #[serde(skip)]
+    pub open_returns: bool,
     /// `@requires T: Constraint` — the method may only be called when the
     /// receiver's class type parameter `T` is bound to a type assignable to
     /// `Constraint`. Stored as (param_name, constraint_type_string); the
@@ -2460,7 +2492,7 @@ mod tests {
             ValueType::Secret(Box::new(ValueType::String(Some("a".into())))),
             ValueType::OpaqueAlias("Id".into(), Box::new(ValueType::Number)),
             ValueType::Intersection(vec![ValueType::Table(Some(TableIndex(1))), ValueType::Function(None)]),
-            ValueType::TableShape(Box::new(TableShape::new(vec![("a".into(), ValueType::Number)]))),
+            ValueType::TableShape(Arc::new(TableShape::new(vec![("a".into(), ValueType::Number)]))),
         ];
         // Each member three times, rotated so repeats land far from each other.
         let flat: Vec<ValueType> = (0..3)

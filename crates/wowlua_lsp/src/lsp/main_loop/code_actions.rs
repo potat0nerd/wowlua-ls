@@ -232,7 +232,9 @@ pub fn compute_quick_fixes(
             // Two complementary fixes: declare it as a `local` in this file, or
             // add it to the project's allowed read-globals (when a config exists).
             let mut acts = Vec::new();
-            if let Some(a) = make_add_local_declaration_action(uri, text, diag) {
+            if let Some((tree, _)) = tree_and_analysis
+                && let Some(a) = make_add_local_declaration_action(uri, text, diag, tree)
+            {
                 acts.push(CodeActionOrCommand::CodeAction(a));
             }
             if let Some(ctx) = config_ctx
@@ -798,23 +800,40 @@ pub(super) fn parse_quoted<'a>(msg: &'a str, prefix: &str) -> Option<&'a str> {
     msg.strip_prefix(prefix)?.strip_suffix('\'')
 }
 
-/// Quick fix for `undefined-global`: insert `local` before the first assignment to the name.
+/// Whether `token` is the only target of an assignment (`name = …`), which `local` can
+/// go before: `local` before one target of `a, name = …` isn't valid Lua, nor is one
+/// before the name of a `local` or `for` the parser couldn't read as such.
+fn is_only_target(token: crate::syntax::tree::SyntaxToken<'_>) -> bool {
+    let targets = token.parent().filter(|n| token.kind() == SyntaxKind::Name && n.kind() == SyntaxKind::NameRef)
+        .and_then(|name| name.parent())
+        .filter(|n| n.kind() == SyntaxKind::VariableList && n.children().count() == 1);
+    let mut before = token.prev_token();
+    while let Some(trivia) = before.filter(|t| t.kind().is_trivia()) {
+        before = trivia.prev_token();
+    }
+    targets.and_then(|n| n.parent()).is_some_and(|n| n.kind() == SyntaxKind::AssignStatement)
+        && !before.is_some_and(|t| matches!(t.kind(), SyntaxKind::LocalKeyword | SyntaxKind::ForKeyword
+            | SyntaxKind::FunctionKeyword | SyntaxKind::Comma | SyntaxKind::Dot | SyntaxKind::Colon))
+}
+
+/// Quick fix for `undefined-global`: insert `local` before the first assignment to the
+/// name. `None` when nothing in the file assigns it.
 pub(super) fn make_add_local_declaration_action(
     uri: &lsp_types::Uri,
     text: &str,
     diag: &lsp_types::Diagnostic,
+    tree: &SyntaxTree,
 ) -> Option<CodeAction> {
     // Parse global name from message: "undefined global 'NAME'"
     let name = parse_quoted(&diag.message, "undefined global '")?;
-    make_add_local_for_name(uri, text, diag, name)
+    let write = crate::syntax::tree::SyntaxNode::new_root(tree).descendants_with_tokens()
+        .filter_map(|e| e.into_token())
+        .find(|t| t.kind() == SyntaxKind::Name && t.text() == name && is_only_target(*t))?;
+    Some(add_local_action(uri, text, diag, name, u32::from(write.text_range().start())))
 }
 
 /// Quick fix for `create-global`: declare the flagged write `local`. The
-/// diagnostic sits on the global's first write in source order, so the edit goes
-/// there rather than to the first text match for `name =`, which can be a table
-/// key (`{ name = 1 }`) or a field write (`self.name = 1`) and would turn that
-/// line into a syntax error. Only a single-target `Name = …` is localized:
-/// `local` before one target of `a, Name = …` isn't valid Lua.
+/// diagnostic sits on the global's first write in source order.
 pub(super) fn make_localize_global_write_action(
     uri: &lsp_types::Uri,
     text: &str,
@@ -826,50 +845,24 @@ pub(super) fn make_localize_global_write_action(
     let token = crate::syntax::tree::SyntaxNode::new_root(tree)
         .token_at_offset(crate::syntax::TextSize::from(ds))
         .right_biased()?;
-    if token.kind() != SyntaxKind::Name || token.text() != name { return None; }
-    let target = token.parent().filter(|n| n.kind() == SyntaxKind::NameRef)?;
-    let var_list = target.parent().filter(|n| n.kind() == SyntaxKind::VariableList)?;
-    if var_list.parent()?.kind() != SyntaxKind::AssignStatement || var_list.children().count() != 1 {
-        return None;
-    }
-    let edit = lsp_types::TextEdit {
-        range: Range { start: diag.range.start, end: diag.range.start },
-        new_text: "local ".to_string(),
-    };
-    Some(CodeAction {
-        title: format!("Add `local` declaration for `{}`", name),
-        kind: Some(CodeActionKind::QUICKFIX),
-        diagnostics: Some(vec![diag.clone()]),
-        edit: Some(single_file_edit(uri, vec![edit])),
-        ..Default::default()
-    })
+    (token.text() == name && is_only_target(token)).then(|| add_local_action(uri, text, diag, name, ds))
 }
 
-/// Insert `local ` before the first assignment `name = …` in the file: the
-/// `undefined-global` "declare as local" fix. Returns `None` when the name has no
-/// assignment (nothing to localize).
+/// The action declaring `name`, assigned at `offset`, a local there.
 #[allow(clippy::mutable_key_type)]
-pub(super) fn make_add_local_for_name(
-    uri: &lsp_types::Uri,
-    text: &str,
-    diag: &lsp_types::Diagnostic,
-    name: &str,
-) -> Option<CodeAction> {
-    let (assign_line, assign_col) = find_first_assignment_line(text, name)?;
-
-    let insert_pos = Position { line: assign_line, character: assign_col };
+fn add_local_action(uri: &lsp_types::Uri, text: &str, diag: &lsp_types::Diagnostic, name: &str, offset: u32) -> CodeAction {
+    let numbers = crate::lsp::SafeLinePositions::new(text);
     let edit = lsp_types::TextEdit {
-        range: Range { start: insert_pos, end: insert_pos },
+        range: numbers.lsp_range(offset as usize, offset as usize, use_utf8()),
         new_text: "local ".to_string(),
     };
-
-    Some(CodeAction {
+    CodeAction {
         title: format!("Add `local` declaration for `{}`", name),
         kind: Some(CodeActionKind::QUICKFIX),
         diagnostics: Some(vec![diag.clone()]),
         edit: Some(single_file_edit(uri, vec![edit])),
         ..Default::default()
-    })
+    }
 }
 
 /// Quick fix for `trailing-space`: delete the trailing whitespace. The diagnostic
@@ -1715,54 +1708,6 @@ pub(super) fn extract_expected_type(msg: &str) -> Option<&str> {
     None
 }
 
-/// Search `text` for the first line where `name` appears as an assignment LHS (`name = `).
-/// Skips comment lines and avoids matching inside longer identifiers.
-/// Returns `(line_index, column_of_name)` (both 0-based), or `None` if not found.
-pub(super) fn find_first_assignment_line(text: &str, name: &str) -> Option<(u32, u32)> {
-    for (line_idx, line) in text.split('\n').enumerate() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("--") { continue; }
-        if let Some(col) = find_assignment_in_line(line, name) {
-            return Some((line_idx as u32, col as u32));
-        }
-    }
-    None
-}
-
-/// Returns the byte column of `name` on `line` if `name` appears as an assignment LHS.
-/// Checks that `name` is not part of a longer identifier and is followed by `=` (not `==`).
-pub(super) fn find_assignment_in_line(line: &str, name: &str) -> Option<usize> {
-    let bytes = line.as_bytes();
-    let mut idx = 0;
-    while idx + name.len() <= line.len() {
-        // `idx` advances byte-by-byte, so it can land inside a multibyte UTF-8
-        // character (e.g. `©`). Slicing there would panic; skip non-boundaries.
-        if !line.is_char_boundary(idx) {
-            idx += 1;
-            continue;
-        }
-        if line[idx..].starts_with(name) {
-            let before_ok = idx == 0 || {
-                let b = bytes[idx - 1];
-                !b.is_ascii_alphanumeric() && b != b'_'
-            };
-            let after_idx = idx + name.len();
-            let after_char_ok = after_idx >= line.len() || {
-                let b = bytes[after_idx];
-                !b.is_ascii_alphanumeric() && b != b'_'
-            };
-            if before_ok && after_char_ok {
-                let after_trimmed = line[after_idx..].trim_start();
-                if after_trimmed.starts_with('=') && !after_trimmed.starts_with("==") {
-                    return Some(idx);
-                }
-            }
-        }
-        idx += 1;
-    }
-    None
-}
-
 /// The codes (the text after the colon) of a `---@diagnostic <keyword>:`
 /// directive in `text`, tight or spaced (`find_diagnostic_directive`); with
 /// `at_start`, only one that begins `text`.
@@ -1925,27 +1870,35 @@ pub(super) fn make_disable_file_action(
 mod tests {
     use super::*;
 
-    #[test]
-    fn find_assignment_in_line_handles_multibyte_chars() {
-        // Regression: `idx` advances byte-by-byte and could slice inside a
-        // multibyte UTF-8 char (e.g. `©`), panicking on a non-char-boundary.
-        let line = "-- Copyright © 2024";
-        assert_eq!(find_assignment_in_line(line, "foo"), None);
-
-        // Assignment LHS after a multibyte char on the same line resolves to
-        // the correct byte column without panicking.
-        let line = "x = \"© sym\"";
-        assert_eq!(find_assignment_in_line(line, "x"), Some(0));
+    /// The text with `local` added by the fix for the undefined global `name`.
+    fn declared_local(text: &str, name: &str) -> Option<String> {
+        let diag = lsp_types::Diagnostic { message: format!("undefined global '{name}'"), ..Default::default() };
+        let uri: lsp_types::Uri = "file:///project/a.lua".parse().unwrap();
+        let action = make_add_local_declaration_action(&uri, text, &diag, &parse_lua(text))?;
+        let edit = action.edit?.changes?.remove(&uri)?.remove(0);
+        let at = crate::lsp::lsp_position_to_offset(text, edit.range.start.line, edit.range.start.character, use_utf8()) as usize;
+        Some(format!("{}{}{}", &text[..at], edit.new_text, &text[at..]))
     }
 
     #[test]
-    fn find_first_assignment_line_handles_multibyte_chars() {
-        let text = "-- Copyright © 2024 Acme\nlocal y\nmyVar = 5\n";
-        assert_eq!(find_first_assignment_line(text, "myVar"), Some((2, 0)));
+    fn local_goes_before_the_first_assignment() {
+        assert_eq!(declared_local("-- © 2024\nlocal y\nmyVar = 5\n", "myVar").unwrap(), "-- © 2024\nlocal y\nlocal myVar = 5\n");
+        assert_eq!(declared_local("f(\"©\") myVar = 5\n", "myVar").unwrap(), "f(\"©\") local myVar = 5\n");
+        // A key, a field, a comment and a string aren't the global.
+        assert_eq!(
+            declared_local("t = { a = 1 }\nt.a = 2 -- a = 3\ns = \"a = 4\"\na = 5\n", "a").unwrap(),
+            "t = { a = 1 }\nt.a = 2 -- a = 3\ns = \"a = 4\"\nlocal a = 5\n",
+        );
+        assert_eq!(declared_local("a, b = 1, 2\nprint(a)\n", "a"), None);
+        assert_eq!(declared_local("print(a == 1)\n", "a"), None);
+    }
 
-        // A multibyte char earlier on the same line before the assignment match.
-        let text = "tbl.field = \"© sym\"\nmyVar = 5";
-        assert_eq!(find_first_assignment_line(text, "myVar"), Some((1, 0)));
+    /// Where a syntax error keeps the parser from reading a `local` or a `for`.
+    #[test]
+    fn local_goes_before_no_declaration() {
+        for text in ["x = = 1\nlocal a = 1\nprint(a)\n", "local local a = 1\n", "for a = 1, 3 print(a) end\n", "for a = 1 do end\n", "x = {\nfor a = 1, 3 do end\n"] {
+            assert_eq!(declared_local(text, "a"), None, "{text}");
+        }
     }
 
     /// Apply an `add_global_edit` (read) result to `cfg` and return the new text.

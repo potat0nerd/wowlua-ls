@@ -3,6 +3,7 @@
 //! arguments, and turning JSON into a table.
 
 use super::*;
+use crate::ast::{Assign, Expression};
 use crate::syntax::TokenAtOffset;
 
 fn offset_at(text: &str, position: Position) -> usize {
@@ -23,6 +24,73 @@ fn code_end_before(tree: &SyntaxTree, offset: usize) -> Option<usize> {
         .map(|t| u32::from(t.text_range().end()) as usize)
         .take_while(|&end| end <= offset)
         .last()
+}
+
+/// The expression `code` starts with, as Lua reads it: its range, and whether it's an
+/// operation, of which an operator put before it would take the first operand alone.
+/// `None` where `code` doesn't start with one complete expression.
+fn leading_expression(code: &str) -> Option<(std::ops::Range<usize>, bool)> {
+    const TARGET: &str = "_=";
+    let source = format!("{TARGET}{code}");
+    let tree = parse_lua(&source);
+    let assign = crate::syntax::SyntaxNode::new_root(&tree).descendants().find_map(Assign::cast)?;
+    let values = assign.expression_list()?.expressions();
+    let [value] = values.as_slice() else { return None };
+    let tokens: Vec<_> = value.syntax().descendants_with_tokens()
+        .filter_map(|e| e.into_token())
+        .filter(|t| !t.kind().is_trivia())
+        .collect();
+    // Lua won't load a call whose `(` starts a line: that's the next statement.
+    let next_statement = tokens.windows(2).find_map(|pair| {
+        let (end, paren) = (u32::from(pair[0].text_range().end()) as usize, u32::from(pair[1].text_range().start()) as usize);
+        let callable = matches!(pair[0].kind(), SyntaxKind::Name | SyntaxKind::String
+            | SyntaxKind::RightBracket | SyntaxKind::RightSquareBracket | SyntaxKind::RightCurlyBracket);
+        (pair[1].kind() == SyntaxKind::LeftBracket && callable && source.get(end..paren)?.contains('\n')).then_some(end)
+    });
+    if let Some(end) = next_statement {
+        return leading_expression(source.get(TARGET.len()..end)?);
+    }
+    let (first, last) = (tokens.first()?, tokens.last()?);
+    let range = u32::from(first.text_range().start()) as usize..u32::from(last.text_range().end()) as usize;
+    // Whatever follows it, the value itself has to be whole.
+    if !parse_lua(&format!("{TARGET}({}\n)", source.get(range.clone())?)).errors.is_empty() {
+        return None;
+    }
+    let operation = matches!(value, Expression::BinaryExpression(_) | Expression::UnaryExpression(_));
+    Some((range.start - TARGET.len()..range.end - TARGET.len(), operation))
+}
+
+/// Whether a `,` can go between two tokens of a table constructor: whether an entry can
+/// end with `before`, and one start with `after`.
+fn separates_entries(before: SyntaxKind, after: SyntaxKind) -> bool {
+    let is_value = |kind| matches!(kind, SyntaxKind::Name | SyntaxKind::String | SyntaxKind::Number | SyntaxKind::TripleDot
+        | SyntaxKind::NilKeyword | SyntaxKind::TrueKeyword | SyntaxKind::FalseKeyword);
+    (is_value(before) || matches!(before, SyntaxKind::RightBracket | SyntaxKind::RightCurlyBracket
+        | SyntaxKind::RightSquareBracket | SyntaxKind::EndKeyword))
+        && (is_value(after) || matches!(after, SyntaxKind::LeftBracket | SyntaxKind::LeftCurlyBracket
+            | SyntaxKind::LeftSquareBracket | SyntaxKind::Minus | SyntaxKind::Hash | SyntaxKind::NotKeyword
+            | SyntaxKind::FunctionKeyword))
+}
+
+/// Whether adding `word` (`then`, `do` or `,`) before `at`, where the parser misses it,
+/// leaves code Lua can read on from there.
+fn can_add(word: &str, tree: &SyntaxTree, at: usize) -> bool {
+    let tokens: Vec<(usize, SyntaxKind)> = crate::syntax::SyntaxNode::new_root(tree).descendants_with_tokens()
+        .filter_map(|e| e.into_token())
+        .filter(|t| !t.kind().is_trivia())
+        .map(|t| (u32::from(t.text_range().start()) as usize, t.kind()))
+        .collect();
+    let (before, following) = tokens.split_at(tokens.partition_point(|&(start, _)| start < at));
+    if word == "," {
+        return before.last().zip(following.first()).is_some_and(|(before, after)| separates_entries(before.1, after.1));
+    }
+    // `if a b then`: the word is there, and what's before it is wrong.
+    !matches!(
+        following.iter().map(|&(_, kind)| kind).find(|kind| matches!(kind, SyntaxKind::Assign | SyntaxKind::Semicolon) || kind.is_keyword()
+            && !matches!(kind, SyntaxKind::AndKeyword | SyntaxKind::OrKeyword | SyntaxKind::NotKeyword
+                | SyntaxKind::NilKeyword | SyntaxKind::TrueKeyword | SyntaxKind::FalseKeyword)),
+        Some(SyntaxKind::ThenKeyword | SyntaxKind::DoKeyword)
+    )
 }
 
 /// Quick fixes for a `syntax` error whose cause is another language's spelling.
@@ -68,15 +136,14 @@ pub(super) fn syntax_error_fix(
             if op == "++" {
                 Some(("Replace `++` with an assignment".to_string(), edit_at(text, target_end, at + 2, format!(" = {target} + 1"))))
             } else {
-                let value = rest[op.len()..].lines().next()?.split("--").next()?.trim();
-                if value.is_empty() { return None; }
+                let after = at + op.len();
+                let (range, operation) = leading_expression(&text[after..])?;
+                let value = text.get(after + range.start..after + range.end)?;
                 // `x -= a - b` takes all of `a - b` away.
-                let plain = value.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.');
-                let value_text = if plain { value.to_string() } else { format!("({value})") };
-                let value_start = at + op.len() + rest[op.len()..].find(value)?;
+                let value_text = if operation { format!("({value})") } else { value.to_string() };
                 let sign = &op[..op.len() - 1];
                 Some((format!("Replace `{op}` with an assignment"),
-                    edit_at(text, target_end, value_start + value.len(), format!(" = {target} {sign} {value_text}"))))
+                    edit_at(text, target_end, after + range.end, format!(" = {target} {sign} {value_text}"))))
             }
         }
         None if rest.starts_with("==") && expected.is_none() => {
@@ -86,7 +153,7 @@ pub(super) fn syntax_error_fix(
         }
         None if rest.starts_with('=') && !rest.starts_with("==") && expected == Some("then") => replace("=", "=="),
         None => {
-            let word = expected.filter(|word| matches!(*word, "then" | "do" | ","))?;
+            let word = expected.filter(|word| matches!(*word, "then" | "do" | ",") && can_add(word, tree, at))?;
             let end = code_end_before(tree, at)?;
             let space = if word == "," { "" } else { " " };
             Some((format!("Add `{word}`"), edit_at(text, end, end, format!("{space}{word}"))))
@@ -338,6 +405,27 @@ mod tests {
         assert!(fixed("f().n += 2\n").is_empty());
     }
 
+    /// `x += value` takes the value as Lua reads it: past a `--` or `;` in a string, over
+    /// several lines, and no further than it goes.
+    #[test]
+    fn compound_assignment_values() {
+        assert_eq!(fixed("s ..= \"b--c\"\n"), ["s = s .. \"b--c\"\n"]);
+        assert_eq!(fixed("s ..= \"a;b\" ; print(s)\n"), ["s = s .. \"a;b\" ; print(s)\n"]);
+        assert_eq!(fixed("x += 1 y = 2\n"), ["x = x + 1 y = 2\n"]);
+        assert_eq!(fixed("x += 1 x += 2\n"), ["x = x + 1 x += 2\n"]);
+        assert_eq!(fixed("x -= f(a, -- note\n  b)\n"), ["x = x - f(a, -- note\n  b)\n"]);
+        assert_eq!(fixed("x -= a -- note\n  - b\ny = 1\n"), ["x = x - (a -- note\n  - b)\ny = 1\n"]);
+        assert_eq!(fixed("x *= -y\n"), ["x = x * (-y)\n"]);
+        assert_eq!(fixed("do\n  x += 1 end\n"), ["do\n  x = x + 1 end\n"]);
+        // Lua doesn't take a `(` on the next line for a call's.
+        assert_eq!(fixed("x += n\n(a or b)()\n"), ["x = x + n\n(a or b)()\n"]);
+        // Half-typed.
+        assert!(fixed("x +=\n").is_empty());
+        assert!(fixed("x += f(\n").is_empty());
+        assert!(fixed("x += a +\n").is_empty());
+        assert!(fixed("x += 1, 2\n").is_empty());
+    }
+
     /// The fixes are reached from the diagnostics the server publishes.
     #[test]
     fn offered_for_published_diagnostics() {
@@ -368,6 +456,12 @@ mod tests {
         assert_eq!(fixed("while a\n  f()\nend\n"), ["while a do\n  f()\nend\n"]);
         assert_eq!(fixed("local t = {\n  a = 1\n  b = 2,\n}\n"), ["local t = {\n  a = 1,\n  b = 2,\n}\n"]);
         assert_eq!(fixed("local t = {\n  { 1 }\n  { 2 },\n}\n"), ["local t = {\n  { 1 },\n  { 2 },\n}\n"]);
+        // Nothing a `,` before it would make right.
+        assert!(fixed("local t = {\"name\": \"bob\"}\n").is_empty());
+        assert!(fixed("local t = { a = 1\nlocal b\n").is_empty());
+        // The word is there already.
+        assert!(fixed("if a b then f() end\n").is_empty());
+        assert!(fixed("while a b do f() end\n").is_empty());
     }
 
     #[test]

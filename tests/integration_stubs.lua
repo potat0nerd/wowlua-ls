@@ -1508,7 +1508,7 @@ end
 -- A generic another parameter names too isn't bound by this argument alone:
 -- `next(t, index)`'s `K` is the table's key type as much.
 local function nextKey(t, key)
-  --           ^ hover: (local) function nextKey(t: table, key)\n-> number | string | nil
+  --           ^ hover: (local) function nextKey(t: table, key)\n-> any?
   local k = next(t, key)
   return k
 end
@@ -2444,8 +2444,13 @@ CreateFrame("Cooldown"):SetSwipeTexture(136235, 1, 1, 1, 1)
 local function bareTableReads(object)
     for k, v in pairs(object) do
         print(k, v)
---            ^ hover: (local) k: number | string
+--            ^ hover: (local) k: any
 --               ^ hover: (local) v: any
+        -- A key of any kind may be what a function asks for.
+        print(UnitClass(k))
+    end
+    for unit in next, object do
+        print(UnitClass(unit))
     end
     for i, item in ipairs(object) do
         print(i, item)
@@ -2465,4 +2470,40 @@ local function mapLoops(map, mixed)
 --            ^ diag: map-as-list
     end
     for k in pairs(map) do print(map[k]) end
+end
+
+-- ── `pcall` gives what the function it calls does ───────────────────────────
+-- A function passing on another call's values may give any number of them.
+local function passedOn(...) return ... end
+local _ok1, _pa1, _pb1, _pc1 = pcall(passedOn, 1, 2, 3)
+local function threeValues() return 1, 2, 3 end
+local _ok2, _pa2, _pb2, _pc2 = pcall(threeValues)
+local _ok3, _pa3, _pb3, _pc3, _pd3 = pcall(threeValues)
+-- ^ diag: unbalanced-assignments
+print(_ok1, _pa1, _pb1, _pc1, _ok2, _pa2, _pb2, _pc2, _ok3, _pa3, _pb3, _pc3, _pd3)
+
+-- ── `self` as a parameter of a method defined with a colon ─────────────────
+-- It is what the call passes, not the method's receiver.
+---@class SelfParamLib
+local SelfParamLib = {}
+function SelfParamLib:Widen(self)
+--                    ^ hover: (method) function SelfParamLib:Widen(self)
+    self:SetWidth(5)
+end
+SelfParamLib:Widen(CreateFrame("Frame"))
+SelfParamLib:Missing()
+--           ^ diag: undefined-field
+
+-- ── Stub overrides: `LibDBIcon-1.0.tooltip` and `FrameScriptObject:GetName` ──
+---@param iconLib LibDBIcon-1.0
+local function setupMinimapTooltip(iconLib)
+    iconLib.tooltip:SetOwner(UIParent, "ANCHOR_NONE")
+end
+print(setupMinimapTooltip)
+
+local unnamedFrame = CreateFrame("Frame")
+local maybeFrameName = unnamedFrame:GetName()
+--    ^ hover: (local) maybeFrameName: string?
+if not maybeFrameName then
+    print("unnamed")
 end

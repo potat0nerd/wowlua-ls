@@ -13,6 +13,8 @@ use super::annotation_scanning::{
 };
 use super::scan_built_name::build_built_name_map;
 use super::scan_index::ScanDecls;
+use super::call_objects::{CallObject, Kept, ObjectNames, forward_call_locals, name_path, objects_given_members};
+use super::scan_globals::call_named_class;
 use crate::syntax::stack::ensure_sufficient_stack;
 
 struct DefclassFuncInfo {
@@ -60,6 +62,8 @@ pub struct DefclassContext {
     /// gated on the receiver being a known class, so a bare-local receiver
     /// (`cb:GenerateCallbackEvents(...)`) doesn't pollute the class registry.
     class_names: HashSet<String>,
+    /// Function path → the argument it mixes its others into (`@narrows-arg`).
+    narrows_args: HashMap<String, usize>,
 }
 
 impl DefclassContext {
@@ -178,29 +182,37 @@ impl DefclassContext {
         // `@generates-events` methods, keyed by leaf method name so any receiver
         // class that inherits the method (e.g. a CallbackRegistryMixin subclass)
         // matches at the call site `Receiver:GenerateCallbackEvents({...})`.
-        let class_names: HashSet<String> = if decls.annotated().any(|g| g.generates_events.is_some()) {
+        let class_names: HashSet<String> = if !defclass_funcs.is_empty() || decls.annotated().any(|g| g.generates_events.is_some()) {
             decls.class_names()
         } else {
             HashSet::default()
         };
+        let narrows_args = decls.annotated()
+            .filter_map(|g| Some((func_path(g)?, g.narrows_arg?)))
+            .collect();
 
         let generates_events = super::scan_callback::build_generates_events_methods_iter(decls.annotated());
 
-        Self { defclass_funcs, constructor_names, global_returns, built_name_funcs, class_field_types, class_parents, generates_events, class_names }
+        Self { defclass_funcs, constructor_names, global_returns, built_name_funcs, class_field_types, class_parents, generates_events, class_names, narrows_args }
     }
 
-    /// Whether a class among `classes` or their ancestors declares a typed `field`.
-    fn ancestor_declares(&self, classes: &[String], field: &str) -> bool {
+    /// Whether `found` holds for a class among `classes` or their ancestors.
+    fn any_ancestor(&self, classes: &[String], found: impl Fn(&str) -> bool) -> bool {
         let mut pending: Vec<&str> = classes.iter().map(String::as_str).collect();
         let mut seen: HashSet<&str> = HashSet::default();
         while let Some(class) = pending.pop() {
             if !seen.insert(class) { continue; }
-            if self.class_field_types.get(class).is_some_and(|fields| fields.contains_key(field)) {
+            if found(class) {
                 return true;
             }
             pending.extend(self.class_parents.get(class).into_iter().flatten().map(String::as_str));
         }
         false
+    }
+
+    /// Whether a class among `classes` or their ancestors declares a typed `field`.
+    fn ancestor_declares(&self, classes: &[String], field: &str) -> bool {
+        self.any_ancestor(classes, |class| self.class_field_types.get(class).is_some_and(|fields| fields.contains_key(field)))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -210,18 +222,30 @@ impl DefclassContext {
 
 /// The names a file's `@defclass` calls can give a class through a local: its
 /// addon-name local (`file_addon_name_local`) with the addon name it holds, and the
-/// locals it binds to a string literal (`file_string_locals`).
+/// locals it binds to a string literal (`file_string_locals`). And the local holding
+/// the addon's namespace, which a call may be handed before the name.
 pub struct ClassNameArgs<'a> {
     pub local: Option<&'a str>,
     pub name: Option<&'a str>,
     pub strings: HashMap<String, String>,
+    pub namespace: Option<&'a str>,
 }
 
 impl ClassNameArgs<'_> {
     /// Whether call argument `arg` is the addon-name local.
     pub fn holds(&self, arg: &Expression<'_>) -> bool {
-        let Expression::Identifier(ident) = arg else { return false };
-        self.local.is_some_and(|local| matches!(&ident.names()[..], [name] if name == local))
+        self.local.is_some() && variable(arg).as_deref() == self.local
+    }
+
+    /// Whether call argument `arg` is the addon's namespace.
+    pub fn is_namespace(&self, arg: &Expression<'_>) -> bool {
+        self.namespace.is_some() && variable(arg).as_deref() == self.namespace
+    }
+
+    /// The string the local `arg` holds: the addon's name, or a literal.
+    pub fn local_value(&self, arg: &Expression<'_>) -> Option<String> {
+        let local = variable(arg)?;
+        if self.local == Some(local.as_str()) { self.name.map(str::to_string) } else { self.strings.get(&local).cloned() }
     }
 
     /// The class name a `@defclass` call's `args` give at the first of `positions`
@@ -249,6 +273,13 @@ impl ClassNameArgs<'_> {
         }
         None
     }
+}
+
+/// The variable `expr` reads (`lib`, not `lib.x` or `lib[k]`).
+fn variable(expr: &Expression<'_>) -> Option<String> {
+    let Expression::Identifier(ident) = expr else { return None };
+    let [name]: [String; 1] = name_path(ident)?.try_into().ok()?;
+    Some(name)
 }
 
 /// The file-level locals bound once to a string literal (`local moduleName =
@@ -296,27 +327,48 @@ pub fn scan_defclass_calls(root: SyntaxNode<'_>, decls: &ScanDecls<'_>, implicit
     scan_defclass_calls_with_context(root, &ctx, implicit_protected_prefix, addon_name)
 }
 
+/// A file-level `---@cast var Class`.
+struct FileLevelCast {
+    var: String,
+    class: String,
+    offset: u32,
+}
+
+/// The `@cast` comments before the file's own statements that give a variable the
+/// type of one name (`---@cast lib MyLib`).
+fn file_level_casts(stmts: &[Statement<'_>]) -> Vec<FileLevelCast> {
+    stmts.iter()
+        .flat_map(|stmt| super::leading_cast_comments(stmt.syntax()))
+        .filter_map(|(text, offset)| match super::parse_cast_comment(&text)? {
+            (var, super::CastMode::Replace, typ) => match super::parse_type(typ) {
+                AnnotationType::Simple(class) => Some(FileLevelCast { var: var.to_string(), class, offset }),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// A call that may create a class, and where its statement keeps the object.
+struct ClassCall<'a> {
+    call: FunctionCall<'a>,
+    /// The name or path of fields the statement assigns the object to (`lib`, `ns.lib`).
+    holder: Option<String>,
+    kept: Kept,
+    /// The class definition's location: the statement, or the call in a constructor.
+    range: crate::syntax::TextRange,
+}
+
 /// The calls `tc`'s entries hold, nested constructors' too, each with the range of
 /// the call as the class definition it may be.
-fn collect_ctor_entry_calls<'a>(tc: &crate::ast::TableConstructor<'a>, out: &mut Vec<(FunctionCall<'a>, Option<String>, crate::syntax::TextRange)>) {
+fn collect_ctor_entry_calls<'a>(tc: &crate::ast::TableConstructor<'a>, out: &mut Vec<ClassCall<'a>>) {
     for field in tc.fields() {
         match field.syntax().children().filter_map(Expression::cast).last() {
-            Some(Expression::FunctionCall(call)) => out.push((call, None, call.syntax().text_range())),
+            Some(Expression::FunctionCall(call)) => out.push(ClassCall { call, holder: None, kept: Kept::Lost, range: call.syntax().text_range() }),
             Some(Expression::TableConstructor(nested)) => ensure_sufficient_stack(|| collect_ctor_entry_calls(&nested, out)),
             _ => {}
         }
     }
-}
-
-/// The local a file binds its addon's name to: the first value of the file's
-/// `...` (`local addonName, ns = ...`).
-pub fn file_addon_name_local(block: &Block<'_>) -> Option<String> {
-    block.statements().into_iter().find_map(|stmt| {
-        let Statement::LocalAssign(assign) = stmt else { return None };
-        let exprs = assign.expression_list()?.expressions();
-        let [Expression::VarArgs(_)] = exprs[..] else { return None };
-        assign.name_list()?.names().into_iter().next()
-    })
 }
 
 /// Like `scan_defclass_calls`, but uses a pre-built `DefclassContext` to avoid
@@ -327,12 +379,21 @@ pub fn file_addon_name_local(block: &Block<'_>) -> Option<String> {
 pub fn scan_defclass_calls_with_context(root: SyntaxNode<'_>, ctx: &DefclassContext, implicit_protected_prefix: bool, addon_name: Option<&str>) -> Vec<ClassDecl> {
     let Some(block) = Block::cast(root) else { return Vec::new() };
     if ctx.defclass_funcs.is_empty() && ctx.generates_events.is_empty() { return Vec::new(); }
-    let addon_name_local = file_addon_name_local(&block);
-    let addon_name_arg = ClassNameArgs { local: addon_name_local.as_deref(), name: addon_name, strings: file_string_locals(&block) };
+    let addon_name_local = super::file_addon_name_local(&block);
+    let namespace_local = super::detect_addon_ns_var(root);
+    let addon_name_arg = ClassNameArgs {
+        local: addon_name_local.as_deref(),
+        name: addon_name,
+        strings: file_string_locals(&block),
+        namespace: namespace_local.as_deref(),
+    };
 
     // Result from find_defclass_in_chain: class name, parents, constraint type arg subs, and table literal fields
-    struct DefclassCallResult {
+    struct DefclassCallResult<'a> {
         name: String,
+        /// The argument before the class's name, where an overload takes the table to
+        /// make the object (`NewAddon(ns, "Addon")`).
+        object_arg: Option<Expression<'a>>,
         parents: Vec<String>,
         constraint_type_arg_subs: Vec<(String, Vec<String>)>,
         /// Recursive field entries extracted from a table literal argument
@@ -347,11 +408,11 @@ pub fn scan_defclass_calls_with_context(root: SyntaxNode<'_>, ctx: &DefclassCont
     // Helper: walk a FunctionCall chain to find the innermost defclass call.
     // For `DefineClass("X"):AddDep("y"):AddDep("z")`, walks through the nested
     // FunctionCall nodes in the Identifier to find the one matching a defclass func.
-    fn find_defclass_in_chain(
-        call: &FunctionCall<'_>,
+    fn find_defclass_in_chain<'a>(
+        call: &FunctionCall<'a>,
         defclass_funcs: &HashMap<String, DefclassFuncInfo>,
         addon_name_arg: &ClassNameArgs<'_>,
-    ) -> Option<DefclassCallResult> {
+    ) -> Option<DefclassCallResult<'a>> {
         let ident = call.identifier()?;
         let func_names = ident.names();
         if func_names.is_empty() { return None; }
@@ -391,6 +452,9 @@ pub fn scan_defclass_calls_with_context(root: SyntaxNode<'_>, ctx: &DefclassCont
                     // mixin the overload position mistakes for it (`NewAddon(NAME, "AceEvent-3.0")`).
                     let named_by_primary = Some(name_pos) == info.primary_name_pos
                         || call_args.get(name_pos).is_some_and(|arg| addon_name_arg.holds(arg));
+                    let object_arg = name_pos.checked_sub(1)
+                        .filter(|_| Some(name_pos) != info.primary_name_pos)
+                        .and_then(|pos| call_args.get(pos).copied());
                     let mut parents = info.parents.clone();
                     let mut constraint_type_arg_subs = Vec::new();
                     // Backtick vararg (`` @param ... `T` ``): every string-literal argument
@@ -449,7 +513,7 @@ pub fn scan_defclass_calls_with_context(root: SyntaxNode<'_>, ctx: &DefclassCont
                             }
                         })
                         .unwrap_or_default();
-                    return Some(DefclassCallResult { name, parents, constraint_type_arg_subs, table_literal_fields, index_sig_type: info.index_sig_type.clone(), named_by_primary });
+                    return Some(DefclassCallResult { name, object_arg, parents, constraint_type_arg_subs, table_literal_fields, index_sig_type: info.index_sig_type.clone(), named_by_primary });
                 }
             return None;
         }
@@ -460,47 +524,80 @@ pub fn scan_defclass_calls_with_context(root: SyntaxNode<'_>, ctx: &DefclassCont
     }
 
     let mut results: Vec<ClassDecl> = Vec::new();
-    // Map local variable name → index in results (for matching constructor definitions)
-    let mut var_to_result: HashMap<String, usize> = HashMap::default();
+    // What holds each result's object (for matching constructor definitions).
+    let mut objects = ObjectNames::default();
     // Results named by their primary signature's name position (`DefclassCallResult::named_by_primary`).
     let mut primary_named: HashSet<usize> = HashSet::default();
     let mut stmts = Vec::new();
     collect_statements_recursive(&block, &mut stmts);
 
-    let mut calls: Vec<(FunctionCall<'_>, Option<String>, crate::syntax::TextRange)> = Vec::new();
+    let casts = file_level_casts(&stmts);
+    let mut calls: Vec<ClassCall<'_>> = Vec::new();
+    let forward_calls = forward_call_locals(&stmts, &root);
+    // The file's locals, each with the class a call initializing it may name.
+    let mut locals: HashMap<String, Option<String>> = HashMap::default();
+    // The class a `---@class` on the statement declares a call's variable, by the
+    // statement's start.
+    let mut declared_classes: HashMap<u32, String> = HashMap::default();
+    // The locals given another name's value (`local addon = ns.addon`).
+    let mut aliases: Vec<(String, Expression<'_>)> = Vec::new();
     for stmt in &stmts {
-        // Extract the single RHS expression from local or non-local assignments
-        let (rhs_call, lhs_var_name) = match stmt {
+        let (rhs_call, holder, kept) = match stmt {
             Statement::LocalAssign(la) => {
-                let var_name = la.name_list().and_then(|nl| nl.names().into_iter().next());
-                let call = la.expression_list().and_then(|el| {
-                    let exprs = el.expressions();
-                    if exprs.len() == 1 { if let Expression::FunctionCall(c) = &exprs[0] { Some(*c) } else { None } } else { None }
+                let names = la.name_list().map(|nl| nl.names()).unwrap_or_default();
+                let call = la.expression_list().and_then(|el| match el.expressions().as_slice() {
+                    [Expression::FunctionCall(call)] => Some(*call),
+                    _ => None,
                 });
-                (call, var_name)
+                for (i, name) in names.iter().enumerate() {
+                    let class = call.filter(|_| i == 0).and_then(|call| call_named_class(&call, &addon_name_arg));
+                    locals.insert(name.clone(), class);
+                }
+                (call, names.into_iter().next(), Kept::Followed)
             }
+            // The call's first result is the object (`lib, oldMinor = …`).
             Statement::Assign(a) => {
-                let var_name = a.variable_list().and_then(|vl| {
-                    let idents = vl.identifiers();
-                    if idents.len() == 1 {
-                        let names = idents[0].names();
-                        if names.len() == 1 { Some(names.into_iter().next().unwrap()) } else { None }
-                    } else { None }
+                let target = a.variable_list().and_then(|vl| vl.identifiers().into_iter().next());
+                let call = a.expression_list().and_then(|el| match el.expressions().as_slice() {
+                    [Expression::FunctionCall(call)] => Some(*call),
+                    _ => None,
                 });
-                let call = a.expression_list().and_then(|el| {
-                    let exprs = el.expressions();
-                    if exprs.len() == 1 { if let Expression::FunctionCall(c) = &exprs[0] { Some(*c) } else { None } } else { None }
-                });
-                (call, var_name)
+                let mut path = target.and_then(|target| name_path(&target)).unwrap_or_default();
+                if path.len() >= 2 && path[0] == "_G" && !locals.contains_key("_G") {
+                    path.remove(0);
+                }
+                let kept = match path.as_slice() {
+                    [] => Kept::Lost,
+                    [name] if forward_calls.contains_key(name) => Kept::Followed,
+                    // A local that has held something else.
+                    [name] if locals.contains_key(name) => {
+                        let same = call.and_then(|call| call_named_class(&call, &addon_name_arg)).is_some_and(|class| locals[name] == Some(class));
+                        if same { Kept::Followed } else { Kept::Lost }
+                    }
+                    _ => Kept::Slot,
+                };
+                (call, Some(path.join(".")).filter(|path| !path.is_empty()), kept)
             }
             // Bare function-call statements: `addon:NewAddon("Name")` — no LHS variable.
             // @defclass still fires; the class is registered but not bound to a local.
-            Statement::FunctionCall(call) => (Some(*call), None),
-            _ => (None, None),
+            Statement::FunctionCall(call) => (Some(*call), None, Kept::Followed),
+            _ => (None, None, Kept::Followed),
         };
         // Each with its definition location: the statement's text range (an entry's
         // call's below).
-        calls.extend(rhs_call.map(|call| (call, lhs_var_name, stmt.syntax().text_range())));
+        if rhs_call.is_some() && holder.is_some()
+            && let Some(class) = super::extract_annotations(stmt.syntax()).class
+                .or_else(|| super::extract_inline_class(stmt.syntax()))
+                .or_else(|| forward_calls.get(holder.as_deref()?)?.declared_class())
+        {
+            declared_classes.insert(stmt.syntax().text_range().start().into(), class);
+        }
+        if let (None, Some(holder), Statement::LocalAssign(la)) = (&rhs_call, &holder, stmt)
+            && let Some([value]) = la.expression_list().map(|el| el.expressions()).as_deref()
+        {
+            aliases.push((holder.clone(), *value));
+        }
+        calls.extend(rhs_call.map(|call| ClassCall { call, holder, kept, range: stmt.syntax().text_range() }));
         // A call a constructor's entry holds (`X = { addon = NewAddon(...) }`) defines
         // its class as a bare call statement does.
         let rhs = match stmt {
@@ -514,27 +611,48 @@ pub fn scan_defclass_calls_with_context(root: SyntaxNode<'_>, ctx: &DefclassCont
             }
         }
     }
-    for (call, lhs_var_name, def_range) in calls {
+    // The classes `---@class` declares the file's variables, the addon's namespace too.
+    let annotated_vars = super::annotation_scanning::build_var_to_class(&stmts);
+    for ClassCall { call, holder, kept, range: def_range } in calls {
         // `New("")` names no class. The empty type name stands for a missing
         // annotation, so a class by it would become the type of every such parameter.
         if let Some(mut result) = find_defclass_in_chain(&call, &ctx.defclass_funcs, &addon_name_arg).filter(|r| !r.name.is_empty()) {
-            // Resolve variable parent names to actual class names via var_to_result.
+            // Resolve variable parent names to actual class names.
             // E.g. DefineClass("Child", ParentVar) records parent as "ParentVar";
             // resolve it to the class name "ParentClass" from the earlier assignment.
-            for parent in &mut result.parents {
-                if let Some(&parent_result_idx) = var_to_result.get(parent.as_str())
-                    && parent_result_idx < results.len() {
-                        *parent = results[parent_result_idx].name.clone();
-                    }
-            }
-            for (_, resolved_args) in &mut result.constraint_type_arg_subs {
-                for arg in resolved_args {
-                    if let Some(&parent_result_idx) = var_to_result.get(arg.as_str())
-                        && parent_result_idx < results.len() {
-                            *arg = results[parent_result_idx].name.clone();
-                        }
+            for parent in result.parents.iter_mut().chain(result.constraint_type_arg_subs.iter_mut().flat_map(|(_, args)| args)) {
+                if let Some(object) = objects.get(parent) {
+                    *parent = results[object].name.clone();
                 }
             }
+            // The object is also what its variable is declared: a `---@class C` on the
+            // statement, or a `---@cast lib C` after it, takes the members written
+            // through the variable, so the class the call names inherits them (also
+            // where C inherits it in turn: the two are one object). So is the addon's
+            // namespace, handed to the call, the class declared for it.
+            let is_namespace = result.object_arg.is_some_and(|arg| addon_name_arg.is_namespace(&arg));
+            let namespace_class = namespace_local.as_ref().filter(|_| is_namespace).and_then(|local| annotated_vars.get(local));
+            let start = u32::from(def_range.start());
+            let declared: Vec<&String> = declared_classes.get(&start).into_iter()
+                .chain(casts.iter().filter(|cast| cast.offset > start && Some(&cast.var) == holder.as_ref()).map(|cast| &cast.class))
+                .chain(namespace_class)
+                .collect();
+            for &class in &declared {
+                if *class != result.name && !result.parents.contains(class) {
+                    result.parents.push(class.clone());
+                }
+            }
+            // The table a call is handed to make the object may be any in the file, with
+            // members of its own, but for a new one. (A variable before a known class is
+            // the name itself: `NewAddon(NAME, "AceEvent-3.0")`.)
+            let is_other_table = !is_namespace && !ctx.class_names.contains(&result.name)
+                && result.object_arg.is_some_and(|arg| !matches!(arg, Expression::TableConstructor(table) if table.fields().is_empty()));
+            let kept = match kept {
+                _ if is_namespace || !declared.is_empty() => Kept::Followed,
+                _ if is_other_table => Kept::Lost,
+                kept => kept,
+            };
+            let call_object = CallObject { kept, is_namespace: is_namespace && namespace_class.is_none(), annotated: false };
             // Convert table literal field entries to ClassDecl fields, using index signature type if available.
             // For nested table constructors, create synthetic sub-classes.
             let default_type = result.index_sig_type.unwrap_or_else(|| AnnotationType::Simple("any".to_string()));
@@ -598,6 +716,7 @@ pub fn scan_defclass_calls_with_context(root: SyntaxNode<'_>, ctx: &DefclassCont
                             enum_call: None,
                             secret_when: Vec::new(),
                             onload: Default::default(),
+                            call_object: None,
                         });
                         fields.push((entry.name.clone(), AnnotationType::Simple(synthetic_name), default_visibility_for_name(&entry.name, implicit_protected_prefix)));
                     } else {
@@ -609,8 +728,13 @@ pub fn scan_defclass_calls_with_context(root: SyntaxNode<'_>, ctx: &DefclassCont
             // Push synthetic nested classes first so they're registered before the parent
             results.extend(nested_classes);
             let idx = results.len();
-            if let Some(var_name) = lhs_var_name {
-                var_to_result.insert(var_name, idx);
+            // A name that held another class's object holds this one now, as the global
+            // scan reads the members written through it.
+            if let Some(before) = holder.and_then(|holder| objects.hold(holder, idx))
+                && results[before].name != result.name
+                && let Some(object) = &mut results[before].call_object
+            {
+                object.kept = Kept::Lost;
             }
             if result.named_by_primary {
                 primary_named.insert(idx);
@@ -647,7 +771,18 @@ pub fn scan_defclass_calls_with_context(root: SyntaxNode<'_>, ctx: &DefclassCont
                 enum_call: None,
                 secret_when: Vec::new(),
                 onload: Default::default(),
+                call_object: Some(call_object),
             });
+        }
+    }
+    for (local, value) in aliases {
+        if let Some(object) = objects.of_value(&value).filter(|_| objects.get(&local).is_none()) {
+            objects.hold(local, object);
+        }
+    }
+    for idx in objects_given_members(&stmts, &objects, &ctx.narrows_args) {
+        if let Some(object) = &mut results[idx].call_object {
+            object.kept = Kept::Lost;
         }
     }
 
@@ -674,9 +809,8 @@ pub fn scan_defclass_calls_with_context(root: SyntaxNode<'_>, ctx: &DefclassCont
             if idents.len() != 1 { continue; }
             let names = idents[0].names();
             // Match ClassName.fieldName = expr (2 names) or ClassName.__sub.fieldName = expr (3+ names)
-            if names.len() < 2 { continue; }
+            let Some((result_idx, _)) = objects.along(&names) else { continue; };
             let root_var = &names[0];
-            let Some(&result_idx) = var_to_result.get(root_var) else { continue; };
             let field_name = &names[names.len() - 1];
             // Infer field type from the RHS expression
             if let Some(el) = assign.expression_list() {
@@ -737,26 +871,20 @@ pub fn scan_defclass_calls_with_context(root: SyntaxNode<'_>, ctx: &DefclassCont
             // Extract @built-name from the chain
             if let Some((built_name, _)) = extract_built_name_from_chain(call, built_name_funcs) {
                 // Find the root identifier: ClassName._FIELD:Method(...)
-                // Walk down the chain to find the deepest identifier with 2+ names
-                fn find_root_field(call: &FunctionCall<'_>) -> Option<(String, String)> {
+                // Walk down the chain to find the innermost call's names
+                fn find_root_names(call: &FunctionCall<'_>) -> Option<Vec<String>> {
                     let ident = call.identifier()?;
                     // Check if the identifier has a nested FunctionCall (chained call)
                     if let Some(nested) = ident.syntax().children().find_map(FunctionCall::cast) {
-                        return ensure_sufficient_stack(|| find_root_field(&nested));
+                        return ensure_sufficient_stack(|| find_root_names(&nested));
                     }
-                    // This is the innermost call — check if identifier is ClassName.field
-                    let names = ident.names();
-                    if names.len() >= 2 {
-                        Some((names[0].clone(), names[1].clone()))
-                    } else {
-                        None
-                    }
+                    Some(ident.names())
                 }
-                if let Some((root_var, field_name)) = find_root_field(call)
-                    && let Some(&result_idx) = var_to_result.get(&root_var) {
+                if let Some(names) = find_root_names(call)
+                    && let Some((result_idx, depth)) = objects.along(&names) {
                         class_field_built_names.entry(result_idx)
                             .or_default()
-                            .insert(field_name, built_name);
+                            .insert(names[depth].clone(), built_name);
                     }
             }
         }
@@ -795,11 +923,8 @@ pub fn scan_defclass_calls_with_context(root: SyntaxNode<'_>, ctx: &DefclassCont
             let Some(ident) = func.identifier() else { continue };
             let names = ident.names();
             // Match patterns like ClassName:__init or ClassName.__private:__init
-            if names.len() < 2 { continue; }
-            let root_var = &names[0];
-            let method_name = &names[names.len() - 1];
-            if !ctx.constructor_names.contains(method_name) { continue; }
-            let Some(&result_idx) = var_to_result.get(root_var) else { continue; };
+            if !names.last().is_some_and(|method| ctx.constructor_names.contains(method)) { continue; }
+            let Some((result_idx, _)) = objects.along(&names) else { continue; };
 
             // Walk the constructor body for self.X = ... assignments
             if let Some(body) = func.block() {
@@ -855,23 +980,23 @@ pub fn scan_defclass_calls_with_context(root: SyntaxNode<'_>, ctx: &DefclassCont
     // self-fields, a field an ancestor declares keeps its type, and a class named
     // past a variable (`NewAddon(NAME, "AceEvent-3.0")`) may be a mixin the call
     // only embeds.
-    let annotated_vars = super::annotation_scanning::build_var_to_class(&stmts);
-    let constructed: HashSet<String> = stmts.iter()
+    let constructed: HashSet<usize> = stmts.iter()
         .filter_map(|stmt| match stmt {
             Statement::FunctionDefinition(func) => func.identifier(),
             _ => None,
         })
-        .filter_map(|ident| match &ident.names()[..] {
-            [root_var, .., method_name] if ctx.constructor_names.contains(method_name) => Some(root_var.clone()),
-            _ => None,
-        })
+        .map(|ident| ident.names())
+        .filter(|names| names.last().is_some_and(|method| ctx.constructor_names.contains(method)))
+        .filter_map(|names| Some(objects.along(&names)?.0))
         .collect();
     for stmt in &stmts {
         let Statement::FunctionDefinition(func) = stmt else { continue };
         let Some(ident) = func.identifier() else { continue };
-        let [root_var, _] = &ident.names()[..] else { continue };
-        if !ident.is_call_to_self() || constructed.contains(root_var) || annotated_vars.contains_key(root_var) { continue; }
-        let Some(&result_idx) = var_to_result.get(root_var) else { continue };
+        let names = ident.names();
+        let Some((result_idx, depth)) = objects.along(&names) else { continue };
+        if depth + 1 != names.len() || !ident.is_call_to_self() || constructed.contains(&result_idx) || annotated_vars.contains_key(&names[depth - 1]) {
+            continue;
+        }
         if !primary_named.contains(&result_idx) { continue; }
         let Some(body) = func.block() else { continue };
         // `self.x[k] = v` writes into a field rather than writing it.
@@ -994,6 +1119,7 @@ fn collect_generated_event_classes(
             enum_call: None,
             secret_when: Vec::new(),
             onload: Default::default(),
+            call_object: None,
         });
     }
     out
