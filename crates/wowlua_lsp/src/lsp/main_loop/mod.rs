@@ -622,8 +622,8 @@ pub struct WorkspaceScanResult {
     pub callback_registries: Vec<crate::annotations::CallbackRegistryDecl>,
     pub string_consts: Vec<crate::annotations::StringArrayConstDecl>,
     pub xml_bound_names: HashSet<String>,
-    /// The names XML scripts use (`XmlScanResult::script_names`).
-    pub xml_script_names: HashSet<String>,
+    /// What XML script handlers and key bindings call.
+    pub xml_calls: crate::xml_scan::XmlCalls,
     /// The files the scan found but couldn't read: what they declare is missing.
     pub unreadable: Vec<UnreadableFile>,
 }
@@ -659,8 +659,8 @@ struct DirectoryScanResult {
     file_string_consts: HashMap<PathBuf, Vec<crate::annotations::StringArrayConstDecl>>,
     /// Global names bound by XML (mixin table names, handler function names).
     xml_bound_names: HashSet<String>,
-    /// The names XML scripts use (`XmlScanResult::script_names`).
-    xml_script_names: HashSet<String>,
+    /// What XML script handlers and key bindings call.
+    xml_calls: crate::xml_scan::XmlCalls,
     /// The files the scan found but couldn't read (see [`WorkspaceScanResult`]).
     unreadable: Vec<UnreadableFile>,
 }
@@ -1066,7 +1066,7 @@ pub fn start_ls()  -> Result<(), Box<dyn Error + Sync + Send>> {
     if !scan_result.xml_bound_names.is_empty() {
         configs.set_xml_bound_globals(scan_result.xml_bound_names.clone());
     }
-    configs.set_xml_script_names(scan_result.xml_script_names.clone());
+    configs.set_xml_calls(scan_result.xml_calls.clone());
     let scan_files = scan_result.file_globals.len();
     log::debug!("Scanned workspace in {:.1?} ({} files)", scan_start.elapsed(), scan_files);
 
@@ -3138,9 +3138,23 @@ mod tests {
         );
         wrapper.returns = vec![AnnotationType::Simple("SchemaClass".to_string())];
 
+        // A builder on a table in another (`Lib.Rows = {}`, of class `RowSchema`), and a
+        // wrapper returning it.
+        let nested = |name: &str| ExternalGlobalKind::Method(vec!["Rows".to_string()], name.to_string(), false);
+        let mut define = make_global("Lib", nested("Define"));
+        define.built_name = Some(1);
+        define.returns = vec![AnnotationType::Simple("RowSchema".to_string())];
+        let mut add = make_global("Lib", nested("AddText"));
+        add.builds_field = Some((1, AnnotationType::Simple("string".to_string())));
+        let mut make_rows = make_global("MakeRows", ExternalGlobalKind::Function);
+        make_rows.returns = vec![AnnotationType::Simple("RowSchema".to_string())];
+
         let mut ws = WorkspaceState::for_test(None);
-        ws.stub_scan = StubScanIndex::new(&[init_method, wrapper], &[]);
+        ws.stub_scan = StubScanIndex::new(&[init_method, wrapper, define, add, make_rows], &[]);
         ws.rebuild_caches();
+        for name in ["Define", "MakeRows"] {
+            assert!(ws.cached_built_name_func_names.contains(&name.to_string()), "{name}: {:?}", ws.cached_built_name_func_names);
+        }
 
         // Must include both the direct method name AND the wrapper function name
         assert!(
@@ -4713,6 +4727,69 @@ end
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// XML handlers and `.toc` headers naming a function are references to it, taken
+    /// again from each rescan: removing them makes the function unused.
+    #[test]
+    fn crossfile_unused_follows_xml_and_toc_callbacks() {
+        let xml = |handlers: &str| format!(
+            "<Ui><Frame name=\"HandlerFrame\" mixin=\"HandlerMixin\"><Scripts>{handlers}</Scripts></Frame></Ui>"
+        );
+        let lua = "HandlerMixin = {}\nfunction HandlerMixin:OnDragStart() end\nfunction Handler_OnClick() end\nfunction Handler_OnShow() end\nfunction Handler_Compartment() end\n";
+        let (dir, mut ws) = unused_function_workspace("crossfile_unused_xml_toc", &[
+            ("Handler.lua", lua),
+            ("Handler.xml", &xml("<OnDragStart method=\"OnDragStart\"/><OnClick function=\"Handler_OnClick\"/><OnShow>Handler_OnShow(self)</OnShow>")),
+            ("Handler.toc", "## Interface: 110200\n## AddonCompartmentFunc: Handler_Compartment\nHandler.lua\nHandler.xml\n"),
+        ]);
+        let path = dir.join("Handler.lua");
+        assert_eq!(crossfile_unused(&mut ws, &path), vec![]);
+
+        std::fs::write(dir.join("Handler.xml"), xml("")).unwrap();
+        std::fs::write(dir.join("Handler.toc"), "## Interface: 110200\nHandler.lua\nHandler.xml\n").unwrap();
+        rescan_workspace_from_disk(&mut HashMap::default(), &mut ws);
+        let lines: Vec<u32> = crossfile_unused(&mut ws, &path).into_iter().map(|(line, _)| line).collect();
+        assert_eq!(lines, [1, 2, 3, 4]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Writing a callback of an object another file hands to its framework: the
+    /// warm after the edit doesn't report it unused.
+    #[test]
+    fn crossfile_unused_callback_added_in_another_file() {
+        let lib = "---@class PluginBase\n---@field OnStop? fun(self)\n---@class PluginLib\nPluginLib = {}\n\
+            ---@generic T: PluginBase\n---@param object T\n---@return T\nfunction PluginLib:New(object) return object end\n";
+        for (name, make, plugin) in [
+            ("global", "Plug = {}\nPluginLib:New(Plug)\n", "function Plug.Dead() end\n"),
+            ("namespace", "local _, ns = ...\nPluginLib:New(ns)\n", "local _, ns = ...\nfunction ns.Dead() end\n"),
+            ("field", "local _, ns = ...\nns.plug = {}\nPluginLib:New(ns.plug)\n", "local _, ns = ...\nfunction ns.plug.Dead() end\n"),
+        ] {
+            let (dir, mut ws) = unused_function_workspace(
+                &format!("crossfile_unused_callback_{name}"),
+                &[("Lib.lua", lib), ("Make.lua", make), ("Plugin.lua", plugin), ("Plugin.toc", "## Interface: 110200\nLib.lua\nMake.lua\nPlugin.lua\n")],
+            );
+            let path = dir.join("Plugin.lua");
+            let dead = crossfile_unused(&mut ws, &path);
+            assert_eq!(dead.len(), 1, "{name}: {dead:?}");
+
+            let mut documents = HashMap::default();
+            // An edit to the addon namespace has a warm re-analyze no closed file.
+            if name != "global" {
+                edit_document(&mut ws, &mut documents, &dir.join("Make.lua"), make);
+            }
+            let edited = format!("{plugin}{}", plugin.lines().last().unwrap().replace("Dead", "OnStop"));
+            let scope = edit_document(&mut ws, &mut documents, &path, &edited);
+            assert!(scope.is_rebuild(), "{name}");
+            refresh_open_references(&documents, &mut ws);
+            let affected = match &scope {
+                RebuildScope::Incremental(names) => Some(ws.affected_names(names.clone())),
+                _ => None,
+            };
+            warm_workspace(&mut ws, affected.as_ref());
+            run_crossfile(&mut ws);
+            assert_eq!(crossfile_items(&ws.cached_crossfile_diagnostics, &path), dead, "{name}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     /// A full rescan scans the open files it reads from their buffers, so a warm
     /// reads them that way too.
     #[test]
@@ -5432,6 +5509,63 @@ end
         open_text(&mut documents, &mut ws, &writer_uri, &saved.replace("= 1", "= \"one\""));
         assert!(documents[&reader_uri.to_string()].dirty, "the open reader is re-analyzed");
         assert_eq!(first(&ws).as_deref(), Some("(local) first: string"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Other files follow edits to a builder chain written in a function: one added or
+    /// removed there, and a change to the argument a field's type comes from, which the
+    /// workspace scan doesn't see.
+    #[test]
+    fn built_type_follows_chain_edits() {
+        let dir = std::env::temp_dir().join(format!("wowlua_built_type_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lib = "---@class Schema\nSchema = {}\n\n---@param name string\n---@built-name 1\n---@return Schema\nfunction Schema.New(name) return Schema end\n\n\
+            ---@class Map<V>\nMap = {}\n\n---@generic V\n---@param name string\n---@param map Map<V>\n---@builds-field 1 V\n---@return self\nfunction Schema:AddMapped(name, map) return self end\n\n\
+            ---@return built\nfunction Schema:Commit() return {} end\n\n\
+            ---@return Map<number>\nfunction Numbers() return Map end\n\n---@return Map<string>\nfunction Strings() return Map end\n";
+        let empty = "local private = {}\nfunction private.Load()\nend\n";
+        let built = "local private = {}\nfunction private.Load()\n    private.row = Schema.New(\"EditedRow\"):AddMapped(\"value\", Numbers()):Commit()\nend\n";
+        let reader_text = "---@type EditedRow\nlocal row\nlocal value = row.value\n";
+        std::fs::write(dir.join("lib.lua"), lib).unwrap();
+        std::fs::write(dir.join("defs.lua"), empty).unwrap();
+        std::fs::write(dir.join("reader.lua"), reader_text).unwrap();
+        let mut ws = WorkspaceState::for_test(Some(dir.clone()));
+        let mut documents: HashMap<String, Document> = HashMap::default();
+        rescan_workspace_from_disk(&mut documents, &mut ws);
+        let defs_uri = abs_path_to_uri(&dir.join("defs.lua")).unwrap();
+        let reader_uri = abs_path_to_uri(&dir.join("reader.lua")).unwrap();
+        let value = |ws: &WorkspaceState| {
+            let tree = parse_lua(reader_text);
+            let result = analyze_lua_parsed(&reader_uri, &ws.pre_globals, &ws.configs, &tree);
+            let offset = reader_text.find("local value").unwrap() + "local ".len();
+            result.hover_at(&tree, offset as u32).map(|h| h.type_str)
+        };
+
+        open_text(&mut documents, &mut ws, &reader_uri, reader_text);
+        assert_eq!(value(&ws).as_deref(), Some("(local) value: ?"));
+
+        open_text(&mut documents, &mut ws, &defs_uri, built);
+        assert!(documents[&reader_uri.to_string()].dirty, "the open reader is re-analyzed");
+        open_text(&mut documents, &mut ws, &reader_uri, reader_text);
+        assert_eq!(value(&ws).as_deref(), Some("(local) value: number"));
+
+        open_text(&mut documents, &mut ws, &defs_uri, &built.replace("Numbers", "Strings"));
+        assert!(documents[&reader_uri.to_string()].dirty, "the open reader is re-analyzed");
+        assert_eq!(value(&ws).as_deref(), Some("(local) value: string"));
+
+        // A field added through a local the scan doesn't follow, which rebuilds nothing.
+        let copied = "function Load()\n    local first = Schema.New(\"EditedRow\")\n    local copy = first\n    copy = copy:AddMapped(\"other\", Numbers())\nend\n";
+        open_text(&mut documents, &mut ws, &defs_uri, copied);
+        assert_eq!(value(&ws).as_deref(), Some("(local) value: ?"));
+        open_text(&mut documents, &mut ws, &reader_uri, reader_text);
+        open_text(&mut documents, &mut ws, &defs_uri, &copied.replace("other", "value"));
+        assert!(documents[&reader_uri.to_string()].dirty, "the open reader is re-analyzed");
+        assert_eq!(value(&ws).as_deref(), Some("(local) value: number"));
+
+        open_text(&mut documents, &mut ws, &defs_uri, empty);
+        assert_eq!(value(&ws).as_deref(), Some("(local) value: ?"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

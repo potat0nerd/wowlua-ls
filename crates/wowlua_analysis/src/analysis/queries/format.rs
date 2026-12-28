@@ -383,7 +383,11 @@ fn resolve_expr_type_uncleared(
                 return Some(bound.clone());
             }
             let table_type = resolve_expr_type_impl(ir, resolved_expr_cache, *table, visited, depth + 1)?;
-            resolve_field_type_of(ir, resolved_expr_cache, table_type, field, visited, depth)
+            let ty = resolve_field_type_of(ir, resolved_expr_cache, table_type, field, visited, depth)?;
+            Some(match ir.assigned_method_callees.get(&expr_id) {
+                Some(&rhs) => crate::analysis::declared_over_written(ty, || resolve_expr_type_impl(ir, resolved_expr_cache, rhs, visited, depth + 1)),
+                None => ty,
+            })
         }
         Expr::FunctionCall { func, ret_index, .. } => {
             let func = *func;
@@ -483,7 +487,9 @@ fn resolve_expr_type_uncleared(
             if assigned_non_nil(ir, resolved_expr_cache, rhs, visited, depth + 1) {
                 match inner_ty.map(|vt| vt.strip_nil()) {
                     Some(ValueType::Union(ref members)) if members.is_empty() => None,
-                    other => other,
+                    other => other.map(|ty| crate::analysis::declared_over_written(ty, || {
+                        resolve_expr_type_impl(ir, resolved_expr_cache, rhs, &mut visited.clone(), depth + 1)
+                    })),
                 }
             } else {
                 inner_ty
@@ -510,7 +516,7 @@ fn resolve_expr_type_uncleared(
         }
         Expr::TypeFilter(inner, guard_type) => {
             resolve_expr_type_impl(ir, resolved_expr_cache, *inner, visited, depth + 1)
-                .map(|vt| vt.filter_type_with(guard_type, &|idx| ir.table(idx).enum_kind))
+                .map(|vt| ir.filtered_type(expr_id, &vt, guard_type))
         }
         _ => None,
     }
@@ -859,7 +865,10 @@ impl AnalysisResult {
     /// (`Ir::listed_field_type`), else as [`Self::format_field_type`] does.
     pub(super) fn format_listed_field_type(&self, table: TableIndex, name: &str, field_info: &FieldInfo, depth: usize) -> String {
         match self.ir.listed_field_type(table, name) {
-            Some(ty) => self.format_type_depth(&ty, depth + 1),
+            Some(ty) => {
+                let base = self.format_type_depth(&ty, depth + 1);
+                if field_info.lateinit { format!("{base}!") } else { base }
+            }
             None => {
                 // A copy of a field of another file's table (a parent class's field a
                 // class imported) lists as a read of it sees it: this file's overlay of
@@ -878,9 +887,9 @@ impl AnalysisResult {
         // Start from a type-narrowed base if one exists (e.g. type(x) == "string")
         let base = if narrowing_active {
             if let Some(narrowed_vt) = self.get_type_narrowing_at(symbol_idx, scope_idx, offset) {
-                Some(narrowed_vt.clone())
+                Some(self.ir.narrowed_read_type(resolved, narrowed_vt))
             } else if let Some(guard_vt) = self.get_type_filtering_at(symbol_idx, scope_idx, offset) {
-                Some(resolved.filter_type_with(guard_vt, &|idx| self.table(idx).enum_kind))
+                Some(self.ir.filter_type(resolved, guard_vt))
             } else {
                 self.get_type_stripping_at(symbol_idx, scope_idx, offset).and_then(|stripped_vt| {
                     resolved.strip_type_narrowed(stripped_vt, &|idx| self.table(idx).enum_kind)
@@ -1171,6 +1180,11 @@ impl AnalysisResult {
         resolve_expr_type_impl(&self.ir, &self.resolved_expr_cache, expr_id, &mut visited, 0)
     }
 
+    /// Whether the value `rhs`, written to a field, is non-nil on every path.
+    pub(crate) fn assigned_non_nil(&self, rhs: ExprId) -> bool {
+        assigned_non_nil(&self.ir, &self.resolved_expr_cache, rhs, &mut HashSet::default(), 0)
+    }
+
     /// The type a read of `field` of a value of type `table_type` has.
     pub(in crate::analysis) fn field_type_of(&self, table_type: ValueType, field: &str) -> Option<ValueType> {
         resolve_field_type_of(&self.ir, &self.resolved_expr_cache, table_type, field, &mut HashSet::default(), 0)
@@ -1294,13 +1308,18 @@ impl AnalysisResult {
             .join(", ")
     }
 
-    pub(super) fn append_type_args_to_class(&self, formatted: &str, vt: &ValueType, type_args: &[ValueType]) -> String {
+    /// `formatted`, the text of the type `vt`, with the type args a value of it read at
+    /// `offset` has.
+    pub(super) fn append_type_args_to_class(&self, formatted: &str, vt: &ValueType, type_args: &[ValueType], offset: Option<u32>) -> String {
         if type_args.is_empty() {
             return formatted.to_string();
         }
-        // Don't display unresolved generic type variables (e.g. "R" from @generic R).
+        // Don't display unresolved generic type variables (e.g. "R" from @generic R),
+        // other than those of the function the value is read in.
         // Show just the class name without type args instead of "ClassName<R>".
-        if type_args.iter().any(|a| matches!(a, ValueType::TypeVariable(_))) {
+        if type_args.iter().any(|a| matches!(a, ValueType::TypeVariable(_))
+            && !offset.is_some_and(|offset| self.ir.names_enclosing_generic(a, offset)))
+        {
             return formatted.to_string();
         }
         if let ValueType::Table(Some(idx)) = vt
@@ -2494,12 +2513,24 @@ impl AnalysisResult {
         if subs.is_empty() {
             return self.param_annotation_text(func, param_idx);
         }
-        let ann = func.param_annotations.get(param_idx)?;
-        let ann = self.substitute_annotation_type_vars(ann, subs);
+        let raw = func.param_annotations.get(param_idx)?;
+        let ann = self.substitute_annotation_type_vars(raw, subs);
         match &ann {
             crate::annotations::AnnotationType::Simple(s) if s.is_empty() => None,
             _ => {
-                if self.annotation_has_unresolvable(&ann, &func.generics) {
+                // A bound `boolean?` or `A & B` is no type name, but the resolved type
+                // the caller falls back to lacks a class's type args, so those of a
+                // class are checked before substituting, as a return's are
+                // (`return_annotation_text_subst`).
+                let is_class = raw.parameterized().is_some_and(|(base, _)| base != "table");
+                let unresolvable = if is_class {
+                    let mut gen_ctx: Vec<(String, Option<ValueType>)> = func.generics.clone();
+                    gen_ctx.extend(subs.keys().map(|k| (k.clone(), None)));
+                    self.annotation_has_unresolvable(raw, &gen_ctx)
+                } else {
+                    self.annotation_has_unresolvable(&ann, &func.generics)
+                };
+                if unresolvable {
                     return None;
                 }
                 let effective = match &ann {
@@ -2537,8 +2568,9 @@ impl AnalysisResult {
 
     /// Format a single `@return self<X>` type argument, substituting type
     /// variables from `subs`. Handles `Simple("T")` (bare type variables),
-    /// `NonNil(Simple("T"))` (stripping nil from the substituted type), and
-    /// `Union(members)` (recursively formatting each member with dedup).
+    /// `NonNil(Simple("T"))` (stripping nil from the substituted type),
+    /// `Union(members)` (recursively formatting each member with dedup), and
+    /// `Intersection(members)`.
     /// More complex annotation types containing type variables
     /// (e.g. `Parameterized("Foo", [Simple("T")])`) fall through to raw
     /// formatting without substitution.
@@ -2570,6 +2602,15 @@ impl AnalysisResult {
                 }
                 parts.join(" | ")
             }
+            AnnotationType::Intersection(members) => join_intersection(members.iter().flat_map(|member| {
+                // One bound to an intersection adds the members it has, as in the call's type.
+                if let AnnotationType::Simple(name) = member
+                    && let Some(ValueType::Intersection(bound)) = subs.get(name.as_str())
+                {
+                    return bound.iter().map(|ty| self.format_type_depth(ty, 1)).collect();
+                }
+                vec![ensure_sufficient_stack(|| self.format_self_return_arg(member, subs))]
+            })),
             _ => crate::annotations::format_annotation_type(arg),
         }
     }

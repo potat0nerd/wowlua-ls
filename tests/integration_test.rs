@@ -1748,6 +1748,22 @@ fn keyof_variadic_crossfile() {
     }
 }
 
+// `Table<U>` given a `Table<Row>` binds `U` to `Row`, in every type argument position
+// and through inheritance; `self<T & U>` joins row types, whose fields are all keys.
+#[test]
+fn generic_class_argument() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/generic-class-argument/user.lua",
+        with_stubs: false,
+        scan_dir: Some("tests/generic-class-argument"),
+    });
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/generic-class-argument/local.lua",
+        with_stubs: false,
+        scan_dir: None,
+    });
+}
+
 #[test]
 fn document_highlight() {
     run_annotation_tests(&TestConfig {
@@ -2797,6 +2813,23 @@ fn annotated_method_field_write_crossfile() {
         lua_file: "tests/annotated-field-write/single/user.lua",
         with_stubs: false,
         scan_dir: Some("tests/annotated-field-write/single"),
+    });
+}
+
+// A function this file writes to a field declared as one that may be unset
+// (`---@field func? fun()`) leaves the declaration standing, whether the class is
+// this file's or another's.
+#[test]
+fn optional_function_field_writes() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/optional-function-field/test.lua",
+        with_stubs: true,
+        scan_dir: None,
+    });
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/optional-function-field/user.lua",
+        with_stubs: false,
+        scan_dir: Some("tests/optional-function-field"),
     });
 }
 
@@ -3959,6 +3992,28 @@ fn crossfile_self_ref_schema() {
         with_stubs: false,
         scan_dir: Some("tests/crossfile"),
     });
+}
+
+#[test]
+fn built_type_arg() {
+    for lua_file in ["tests/built-type-arg/defs.lua", "tests/built-type-arg/user.lua"] {
+        run_annotation_tests(&TestConfig {
+            lua_file,
+            with_stubs: false,
+            scan_dir: Some("tests/built-type-arg"),
+        });
+    }
+}
+
+#[test]
+fn built_type_crossfile() {
+    for lua_file in ["tests/built-type-crossfile/defs.lua", "tests/built-type-crossfile/user.lua"] {
+        run_annotation_tests(&TestConfig {
+            lua_file,
+            with_stubs: false,
+            scan_dir: Some("tests/built-type-crossfile"),
+        });
+    }
 }
 
 #[test]
@@ -9883,18 +9938,22 @@ fn scope_completion_locals_sort_before_globals() {
     assert_eq!(items[0].label, "CreateWidget", "local should be first in sorted order");
 }
 
-#[test]
-fn test_unused_function_cross_file() {
+/// The names of the workspace functions the cross-file `unused-function` check
+/// finds in `dir`, built on the stubs.
+fn unused_function_names(dir: &str) -> std::collections::BTreeSet<String> {
     use wowlua_ls::diagnostics::unused_function::{
         collect_file_references, find_unused_workspace_functions, scanned_function_keys_by_file,
         OwnFunctionKeys, WorkspaceReferences,
     };
 
-    let scan_dir = std::env::current_dir().unwrap().join("tests/unused-function");
+    let scan_dir = std::env::current_dir().unwrap().join(dir);
     let mut project_configs = ProjectConfigs::default();
     project_configs.try_load(&scan_dir);
 
-    let scan = lsp::scan_workspace(std::slice::from_ref(&scan_dir), &mut project_configs);
+    let stubs = lsp::load_precomputed_stubs().expect("precomputed stubs");
+    let scan = lsp::scan_workspace_with_stubs(
+        std::slice::from_ref(&scan_dir), &mut project_configs, &stubs.scan_index, STUB_GLOBALS.creates_global_specs(),
+    );
     let (sc, mut sa, sg, ans, se, ws_callable) = (
         scan.classes, scan.aliases, scan.globals,
         scan.addon_ns_class_files, scan.events, scan.callable_classes,
@@ -9948,10 +10007,14 @@ fn test_unused_function_cross_file() {
         &sg,
         &pre_globals,
         &file_refs,
-        &|p| project_configs.is_library(p),
-        &|name| project_configs.is_used_by_xml(name),
+        &project_configs,
     );
-    let unused_names: HashSet<&str> = unused.iter().map(|u| u.name.as_str()).collect();
+    unused.into_iter().map(|u| u.name).collect()
+}
+
+#[test]
+fn test_unused_function_cross_file() {
+    let unused_names = unused_function_names("tests/unused-function");
 
     // UnusedGlobal and UnusedAssignFunc should be flagged.
     assert!(
@@ -10216,6 +10279,34 @@ fn test_unused_function_cross_file() {
         unused_names.contains("SettingsStore.Reset"),
         "SettingsStore.Reset should be flagged, got: {:?}", unused_names,
     );
+}
+
+/// Functions the game or a library calls by name aren't unused: callbacks a parent
+/// class declares, event-named methods, XML handlers and bindings, `.toc` headers.
+#[test]
+fn unused_function_callbacks() {
+    let unused: Vec<String> = unused_function_names("tests/unused-function-callbacks").into_iter().collect();
+    assert_eq!(unused, [
+        "AnnotatedAddon:UnusedAnnotatedMethod",
+        "CallbackFrameMixin.Expanded",
+        "CallbackFrameMixin:UnusedMixinMethod",
+        "CallbackModule:UnusedModuleMethod",
+        "Callbacks_UnusedOnCompartmentLeave",
+        "Callbacks_UnusedOnHide",
+        "Factory.Create",
+        "GlobalObject:UnusedGlobalObjectMethod",
+        "ObjectClass:UnusedObjectClassMethod",
+        "Panels.UnusedPanelFunction",
+        "PlainTable:OnDisable",
+        "Plugin:UnusedDeclaredOnSelf",
+        "SpacerFrame:UnusedSpacerMethod",
+        "UnusedNamespaceFunction",
+        "UnusedReassignedMethod",
+        "core.UnusedFieldMethod",
+        "events.UNUSED_NOT_AN_EVENT",
+        "object.UnusedObjectMethod",
+        "object.UnusedOtherFileMethod",
+    ]);
 }
 
 #[test]

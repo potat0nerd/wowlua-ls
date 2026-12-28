@@ -12,7 +12,7 @@ use crate::syntax::stack::ensure_sufficient_stack;
 // and every `crate::annotations::AnnotationType` use site across the crate —
 // keeps referring to it at this path.
 pub use wowlua_core::annotations::{
-    AnnotationType, KEYOF_SELF_TARGET, ParamInfo, TuplePosition, Visibility,
+    AnnotationType, BUILT_GENERIC, KEYOF_SELF_TARGET, ParamInfo, TuplePosition, Visibility,
 };
 
 /// Check if an annotation type is nullable (contains nil at the top level).
@@ -577,6 +577,9 @@ pub struct ClassDecl {
     /// E.g. for `@generic T: Class<P>` with P=Animal → [("Class", ["Animal"])]
     pub constructor_methods: Vec<String>,
     pub constraint_type_arg_subs: Vec<(String, Vec<String>)>,
+    /// A builder chain names the class (`@built-name`) and fills it: the scan has the
+    /// fields it can follow, the engine all of them (`PreResolvedGlobals::built_types`).
+    pub built: bool,
     /// Maps class field name → @built-name class name for class-level static fields.
     /// Used during inheritance to substitute parent built types with child overrides.
     /// E.g. Element: {"_STATE_SCHEMA": "ElementState"}, BaseFrame: {"_STATE_SCHEMA": "BaseFrameState"}
@@ -773,6 +776,7 @@ impl ClassDecl {
             generics: Vec::new(),
             constructor_methods: Vec::new(),
             constraint_type_arg_subs: Vec::new(),
+            built: false,
             field_built_names: HashMap::default(),
             is_enum: false,
             is_key_enum: false,
@@ -1968,7 +1972,7 @@ fn flush_group(
         let is_enum = block.is_enum || class_name.starts_with("Enum.");
         let is_key_enum = block.is_key_enum;
         let declared_field_names: HashSet<String> = block.fields.iter().map(|(name, _, _)| name.clone()).collect();
-        result.classes.push(ClassDecl { name: class_name, type_params: block.class_type_params, type_param_constraints: block.class_type_param_constraints, parents: block.class_parents, fields: block.fields, accessors: block.accessors, overloads, generics: block.generics, constructor_methods: block.constructor_methods, constraint_type_arg_subs: Vec::new(), field_built_names: HashMap::default(), is_enum, is_key_enum, correlated_groups: block.correlated_groups, def_range: class_range, def_path: None, field_ranges, field_paths: HashMap::default(), see: block.see.clone(), declared_field_names, field_literals: HashMap::default(), field_descriptions: block.field_descriptions, doc: block.doc.clone(), bare_inferred_field_names: HashSet::default(), typed_ctor_entries: HashSet::default(), ctor_function_entries: HashSet::default(), untyped_ctor_entries: HashSet::default(), inferred_ctor_entries: HashSet::default(), inferred_field_types: Default::default(), deferred_field_call_ranges: HashMap::default(), enum_call: None, secret_when: block.secret.when.iter().map(|p| p.name.clone()).collect(), onload: Default::default(), call_object: None });
+        result.classes.push(ClassDecl { name: class_name, built: false, type_params: block.class_type_params, type_param_constraints: block.class_type_param_constraints, parents: block.class_parents, fields: block.fields, accessors: block.accessors, overloads, generics: block.generics, constructor_methods: block.constructor_methods, constraint_type_arg_subs: Vec::new(), field_built_names: HashMap::default(), is_enum, is_key_enum, correlated_groups: block.correlated_groups, def_range: class_range, def_path: None, field_ranges, field_paths: HashMap::default(), see: block.see.clone(), declared_field_names, field_literals: HashMap::default(), field_descriptions: block.field_descriptions, doc: block.doc.clone(), bare_inferred_field_names: HashSet::default(), typed_ctor_entries: HashSet::default(), ctor_function_entries: HashSet::default(), untyped_ctor_entries: HashSet::default(), inferred_ctor_entries: HashSet::default(), inferred_field_types: Default::default(), deferred_field_call_ranges: HashMap::default(), enum_call: None, secret_when: block.secret.when.iter().map(|p| p.name.clone()).collect(), onload: Default::default(), call_object: None });
     }
     if let Some((name, typ)) = block.alias {
         let typ = if block.alias_continuations.is_empty() {
@@ -2440,7 +2444,10 @@ fn parse_annotation_lines(lines: &[String]) -> AnnotationBlock {
             if !rest.is_empty() {
                 // @return built [: Parent] — preserve the full "built : Parent" string
                 let type_str_for_built = strip_return_description(rest);
-                if type_str_for_built == "built" || type_str_for_built.starts_with("built ") || type_str_for_built.starts_with("built:") {
+                // `built & Extra` and `built | nil` are types `built` is inside of.
+                let built_alone = type_str_for_built.strip_prefix("built")
+                    .is_some_and(|rest| (rest.is_empty() || rest.starts_with([' ', ':'])) && !rest.trim_start().starts_with(['&', '|']));
+                if built_alone {
                     let after_built = type_str_for_built["built".len()..].trim();
                     let parent_part = after_built.strip_prefix(':').map(|p| p.trim());
                     let label = if let Some(parent) = parent_part {
@@ -2789,6 +2796,16 @@ pub mod function_locals;
 pub mod call_objects;
 pub mod scan_defclass;
 pub mod scan_built_name;
+
+/// The generic a function returning a type with `built` inside it (`Table<built>`,
+/// `self<T & built>`) has for it. `built` alone is `Function::returns_built`.
+pub fn built_generic(returns: &[AnnotationType]) -> Option<(String, Option<String>)> {
+    let name = [BUILT_GENERIC.to_string()];
+    returns.iter()
+        .any(|at| !matches!(at, AnnotationType::Simple(_))
+            && crate::pre_globals::annotation_type_references_type_params(at, &name))
+        .then(|| (BUILT_GENERIC.to_string(), None))
+}
 pub mod scan_callback;
 pub mod scan_index;
 pub mod doc_links;
@@ -2836,7 +2853,7 @@ pub use call_objects::{CallObject, Kept, namespace_objects, settle_call_objects,
 pub use scan_defclass::scan_defclass_calls;
 pub use scan_defclass::{DefclassContext, scan_defclass_calls_with_context};
 pub use scan_built_name::scan_built_name_calls;
-pub use scan_built_name::{BuiltNameContext, scan_built_name_calls_with_context};
+pub use scan_built_name::{BuiltNameContext, build_built_name_map, scan_built_name_calls_with_context};
 pub use scan_callback::{scan_callback_registries, build_generates_events_methods, build_generates_events_methods_iter};
 pub use scan_index::{StubScanIndex, ScanDecls, ClassView, Referrers, read_by_scans, reverse_dependencies};
 

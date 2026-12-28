@@ -2,7 +2,8 @@ use crate::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::types::*;
-use super::Analysis;
+use super::{Analysis, PartlyBuilt};
+use super::deferred::class_field_scan_typed;
 use super::NarrowTarget;
 use super::indexed_access::{KeyedSlot, is_keyof_generic, key_for_slot, keyed_return_arity};
 use crate::pre_globals::annotation_type_references_type_params;
@@ -133,11 +134,7 @@ impl<'a> Analysis<'a> {
                 let converted: Vec<ValueType> = parts.iter()
                     .filter_map(|p| self.resolve_and_substitute_self_arg(p, fn_generics, generic_subs))
                     .collect();
-                match converted.len() {
-                    0 => None,
-                    1 => converted.into_iter().next(),
-                    _ => Some(ValueType::Intersection(converted)),
-                }
+                (!converted.is_empty()).then(|| self.intersection_of(converted))
             }
             _ => {
                 let resolved = self.resolve_annotation_type_mut_gen(at, fn_generics)?;
@@ -572,7 +569,7 @@ impl<'a> Analysis<'a> {
         // at its precise intersection.
         let mut array_bound_generics: HashSet<String> = HashSet::default();
         let outer_awaits = std::mem::replace(&mut self.binding_awaits_elements, false);
-        let waits_on_variadic = self.infer_call_generic_subs(func_idx, func, func_expr_id, args, &func_args, &param_annotations, &generics, &defclass, self_offset, is_method_call, call_func_table_idx, &mut generic_subs, &mut generic_arg_indices, &mut substitutable_generic_names, &mut constraint_fallback_names, &mut array_bound_generics);
+        let waits_on_variadic = self.infer_call_generic_subs(func_idx, func, func_expr_id, args, arg_ranges, &func_args, &param_annotations, &generics, &defclass, self_offset, is_method_call, call_func_table_idx, &mut generic_subs, &mut generic_arg_indices, &mut substitutable_generic_names, &mut constraint_fallback_names, &mut array_bound_generics);
         let awaits_elements = std::mem::replace(&mut self.binding_awaits_elements, outer_awaits);
 
         // Type event-callback params from a literal event name. For:
@@ -645,6 +642,15 @@ impl<'a> Analysis<'a> {
         // type to avoid false-positive type-mismatch / generic-constraint-mismatch.
         if has_generics {
             self.resolve_string_bound_fn_generics(&generics, args, &generic_arg_indices, &mut generic_subs);
+        }
+
+        // `built` inside the return type. A call resolved again once its arguments have
+        // a type builds then: what it builds is kept (`builder_call_memo`).
+        if !waits_on_variadic && !awaits_elements
+            && generics.iter().any(|(name, _)| name == crate::annotations::BUILT_GENERIC)
+        {
+            let built = self.built_generic_type(func_idx, args, func_expr_id, &generic_subs, expr_id);
+            generic_subs.insert(crate::annotations::BUILT_GENERIC.to_string(), built);
         }
 
         // Propagate matched overload's fun() callback types into inline function params.
@@ -784,7 +790,7 @@ impl<'a> Analysis<'a> {
             // (mirroring the non-overload path in `try_generic_return_type`) so
             // a subsequent method call on the receiver (`pool:Acquire()`) can
             // re-substitute the class's type parameters.
-            if ret_index == 0 && !generic_subs.is_empty()
+            if !generic_subs.is_empty()
                 && let Some(raw_ret) = matching_overload
                     .and_then(|o| o.returns_raw.get(ret_index)).cloned()
             {
@@ -827,6 +833,7 @@ impl<'a> Analysis<'a> {
         func: &ExprId,
         func_expr_id: ExprId,
         args: &[ExprId],
+        arg_ranges: &[(u32, u32)],
         func_args: &[SymbolIndex],
         param_annotations: &[crate::annotations::AnnotationType],
         generics: &[(String, Option<ValueType>)],
@@ -878,6 +885,32 @@ impl<'a> Analysis<'a> {
                     // declared TypeVariable on the declaration, while later
                     // versions hold the reassigned concrete type.
                     let param_type = self.ir.param_decl_type(self.ir.func(func_idx), i + self_offset).cloned();
+                    // `Table<U>` given a `Table<Row>` binds `U` to `Row`. Before a bare `U`
+                    // beside it (`U | Table<U>`), which takes any other argument.
+                    let class_bindings = param_annotations.get(i + self_offset)
+                        .map(|annotation| self.class_argument_bindings(annotation, &generic_names, *arg_expr_id))
+                        .unwrap_or_default();
+                    for (name, mut bound) in class_bindings {
+                        // One the call creating the argument left unbound says nothing.
+                        let unbound = bound.contains_type_variable()
+                            && !arg_ranges.get(i).is_some_and(|&(start, _)| self.ir.names_enclosing_generic(&bound, start));
+                        if unbound || generic_subs.contains_key(&name) {
+                            continue;
+                        }
+                        // The calling function's own generic has no fields to read. Those of
+                        // its constraint, or else of the callee's, which it satisfies, are
+                        // known.
+                        if let ValueType::TypeVariable(own) = bound.strip_nil()
+                            && let Some((_, Some(constraint))) = generics.iter().find(|(generic, _)| *generic == name)
+                        {
+                            bound = arg_ranges.get(i)
+                                .and_then(|&(start, _)| self.ir.enclosing_generic_constraint(&own, start))
+                                .unwrap_or_else(|| constraint.clone());
+                        }
+                        generic_arg_indices.insert(name.clone(), i);
+                        substitutable_generic_names.insert(name.clone());
+                        generic_subs.insert(name, bound);
+                    }
                     // `T[K]` binds neither: the call types it from what binds them.
                     let binds = |name: &str| split_indexed_access(name).is_none();
                     if let Some(ValueType::TypeVariable(ref name)) = param_type {
@@ -1510,47 +1543,47 @@ impl<'a> Analysis<'a> {
         }
     }
 
-    /// Resolve a `keyof X` target name to its table: `KEYOF_SELF_TARGET` via
+    /// Resolve a `keyof X` target name to its tables: `KEYOF_SELF_TARGET` via
     /// `receiver`, a generic name via `generic_subs`, else a bare class name via the
     /// local/external class tables. The shared head of `flatten_keyof` and
-    /// `keyof_target_table`.
-    fn resolve_keyof_target_table(
+    /// `keyof_target_tables`.
+    fn resolve_keyof_target_tables(
         &self,
         target: &str,
         receiver: Option<TableIndex>,
         generic_subs: &HashMap<String, ValueType>,
-    ) -> Option<TableIndex> {
+    ) -> Option<Vec<TableIndex>> {
         if target == crate::annotations::KEYOF_SELF_TARGET {
-            receiver
-        } else if let Some(ValueType::Table(Some(idx))) = generic_subs.get(target) {
-            Some(*idx)
+            receiver.map(|idx| vec![idx])
+        } else if let Some(tables) = generic_subs.get(target).and_then(ValueType::keyof_tables) {
+            Some(tables)
         } else {
-            self.ir.classes.get(target).or_else(|| self.ir.ext.classes.get(target)).copied()
+            self.ir.classes.get(target).or_else(|| self.ir.ext.classes.get(target)).map(|&idx| vec![idx])
         }
     }
 
-    /// The table a `keyof X` type (possibly nested in a `Union`/`Intersection`)
+    /// The tables a `keyof X` type (possibly nested in a `Union`/`Intersection`)
     /// resolves to — the go-to-definition target, *without* building the
     /// key-string union that `flatten_keyof` produces. Returns the first resolvable
     /// `keyof` target found.
-    fn keyof_target_table(
+    fn keyof_target_tables(
         &self,
         vt: &ValueType,
         receiver: Option<TableIndex>,
         generic_subs: &HashMap<String, ValueType>,
-    ) -> Option<TableIndex> {
+    ) -> Option<Vec<TableIndex>> {
         match vt {
-            ValueType::KeyOf(target) => self.resolve_keyof_target_table(target, receiver, generic_subs),
+            ValueType::KeyOf(target) => self.resolve_keyof_target_tables(target, receiver, generic_subs),
             ValueType::Intersection(members) | ValueType::Union(members) => members
                 .iter()
-                .find_map(|m| self.keyof_target_table(m, receiver, generic_subs)),
+                .find_map(|m| self.keyof_target_tables(m, receiver, generic_subs)),
             _ => None,
         }
     }
 
     /// Replace every `keyof X` in `vt` with a union of `X`'s key string-literals,
     /// resolving `self` via `receiver` and generic names via `generic_subs` (and a
-    /// bare class name via the class tables). Records the resolved target table in
+    /// bare class name via the class tables). Records the resolved target tables in
     /// `target_out` for the go-to-definition / hover path. An unresolvable target
     /// degrades to plain `string` so no false type-mismatch is reported.
     fn flatten_keyof(
@@ -1558,15 +1591,18 @@ impl<'a> Analysis<'a> {
         vt: ValueType,
         receiver: Option<TableIndex>,
         generic_subs: &HashMap<String, ValueType>,
-        target_out: &mut Option<TableIndex>,
+        target_out: &mut Option<Vec<TableIndex>>,
     ) -> ValueType {
         match vt {
             ValueType::KeyOf(target) => {
-                match self.resolve_keyof_target_table(&target, receiver, generic_subs) {
-                    Some(t) => {
-                        *target_out = Some(t);
-                        let names = self.ir.keyof_key_names(t);
-                        ValueType::Union(names.into_iter().map(|n| ValueType::String(Some(n))).collect())
+                match self.resolve_keyof_target_tables(&target, receiver, generic_subs) {
+                    Some(tables) => {
+                        let keys = self.ir.keyof_key_names(&tables).into_iter()
+                            .map(|name| ValueType::String(Some(name)))
+                            .chain(self.ir.keyof_index_types(&tables))
+                            .collect();
+                        *target_out = Some(tables);
+                        ValueType::Union(keys)
                     }
                     None => ValueType::String(None),
                 }
@@ -1653,7 +1689,7 @@ impl<'a> Analysis<'a> {
         // machinery, and each keyof arg's resolved target table is remembered for
         // go-to-definition / hover on the string literal.
         let mut resolved_call_args = resolved_call_args;
-        let mut keyof_arg_targets: HashMap<usize, TableIndex> = HashMap::default();
+        let mut keyof_arg_targets: HashMap<usize, Vec<TableIndex>> = HashMap::default();
         for (i, arg) in resolved_call_args.iter_mut().enumerate() {
             if arg.expected_type.as_ref().is_some_and(Self::type_contains_keyof)
                 && let Some(et) = arg.expected_type.take()
@@ -1788,48 +1824,15 @@ impl<'a> Analysis<'a> {
         generic_subs: &HashMap<String, ValueType>,
         expr_id: ExprId,
     ) -> Option<ValueType> {
-        let builds_field_info = self.func(func_idx).builds_field.clone();
-        let built_name_param = self.func(func_idx).built_name;
-        let built_extends = self.func(func_idx).built_extends;
         let receiver_type = receiver_expr_id.and_then(|re| self.resolve_expr(re));
         if let Some(rt) = receiver_type {
-            // If this method has @builds-field, create a new table with the added field
-            if let (Some((param_idx, field_vt, field_lateinit)), ValueType::Table(Some(recv_idx))) = (builds_field_info, &rt) {
-                let field_name = args.get(param_idx - 1) // 1-based to 0-based
-                    .and_then(|&arg_expr| self.ir.string_literals.get(&arg_expr))
-                    .cloned();
-                if let Some(name) = field_name {
-                    let new_idx = if let Some(&memo) = self.builder_call_memo.get(&expr_id) {
-                        memo
-                    } else {
-                        let resolved_field_vt = if !generic_subs.is_empty() {
-                            self.substitute_generics_deep(&field_vt, generic_subs)
-                        } else {
-                            field_vt
-                        };
-                        let new_idx = self.clone_table_with_built_field(*recv_idx, &name, resolved_field_vt, field_lateinit);
-                        self.builder_call_memo.insert(expr_id, new_idx);
-                        new_idx
-                    };
-                    return Some(ValueType::Table(Some(new_idx)));
-                }
-            }
-            // @built-name: set the built_table's class_name from a string literal argument
-            if let (Some(param_idx), ValueType::Table(Some(recv_idx))) = (built_name_param, &rt) {
-                let class_name = args.get(param_idx - 1)
-                    .and_then(|&arg_expr| self.ir.string_literals.get(&arg_expr))
-                    .cloned();
-                if let Some(name) = class_name {
-                    let new_idx = if let Some(&memo) = self.builder_call_memo.get(&expr_id) {
-                        memo
-                    } else {
-                        let new_idx = self.clone_table_with_built_name(*recv_idx, &name, built_extends);
-                        self.builder_call_memo.insert(expr_id, new_idx);
-                        new_idx
-                    };
-                    return Some(ValueType::Table(Some(new_idx)));
-                }
-            }
+            let rt = match rt {
+                ValueType::Table(Some(recv_idx)) => match self.build_on_receiver(func_idx, args, receiver_expr_id?, recv_idx, generic_subs, expr_id) {
+                    Some(new_idx) => ValueType::Table(Some(new_idx)),
+                    None => rt,
+                },
+                other => other,
+            };
             // @return self<X>: re-parameterize the receiver with the given
             // class type args. Resolve them (substituting any of the method's
             // own generics) and cache under this call's ExprId so display and
@@ -1852,6 +1855,295 @@ impl<'a> Analysis<'a> {
             return Some(rt);
         }
         None
+    }
+
+    /// The receiver `recv_idx` of a builder call with what the call adds to its
+    /// `built_table`: the field of a `@builds-field`, or the name of a `@built-name`,
+    /// a string literal argument gives. `None` where it adds nothing. A field whose name
+    /// isn't a literal leaves the built type `partly_built`.
+    fn build_on_receiver(
+        &mut self,
+        func_idx: FunctionIndex,
+        args: &[ExprId],
+        receiver: ExprId,
+        recv_idx: TableIndex,
+        generic_subs: &HashMap<String, ValueType>,
+        expr_id: ExprId,
+    ) -> Option<TableIndex> {
+        // 1-based to 0-based
+        let literal_arg = |this: &Self, param_idx: usize| {
+            args.get(param_idx - 1).and_then(|arg_expr| this.ir.string_literals.get(arg_expr)).cloned()
+        };
+        let func = self.func(func_idx);
+        let (builds_field, built_name, extends) = (func.builds_field.clone(), func.built_name, func.built_extends);
+        let field = builds_field.and_then(|(param_idx, ty, lateinit)| Some((literal_arg(self, param_idx)?, ty, lateinit)));
+        let class_name = built_name.and_then(|param_idx| literal_arg(self, param_idx));
+        let adds_unnamed = self.func(func_idx).builds_field.is_some() && field.is_none();
+        if field.is_none() && class_name.is_none() && !adds_unnamed {
+            return None;
+        }
+        if let Some(&memo) = self.builder_call_memo.get(&expr_id) {
+            return Some(memo);
+        }
+        let partly_built = match self.table(recv_idx).built_table {
+            Some(built) => self.partly_built.get(&built).copied(),
+            // A function of the class called on it (`Schema.New("Row")`) starts one.
+            None => self.partly_built.get(&recv_idx).copied()
+                .or_else(|| (matches!(self.expr(expr_id), Expr::FunctionCall { is_method_call: true, .. }) && !self.builder_starts_here(receiver, recv_idx)).then(PartlyBuilt::default)),
+        };
+        // A type named from such a builder has a base the file doesn't show.
+        let partly_built = partly_built.map(|partly| PartlyBuilt { unknown_base: partly.unknown_base || class_name.is_some() && !partly.unnamed_field, ..partly });
+        let partly_built = if adds_unnamed { Some(PartlyBuilt { unnamed_field: true, ..partly_built.unwrap_or_default() }) } else { partly_built };
+        let new_idx = if let Some((name, ty, lateinit)) = field {
+            // The memo keeps the field's type, so a generic with no type yet is `any`.
+            let mut subs = generic_subs.clone();
+            for (generic, _) in &self.func(func_idx).generics {
+                if generic != crate::annotations::BUILT_GENERIC && !subs.contains_key(generic) {
+                    subs.insert(generic.clone(), ValueType::Any);
+                }
+            }
+            let ty = if subs.is_empty() { ty } else { self.substitute_generics_deep(&ty, &subs) };
+            self.clone_table_with_built_field(recv_idx, &name, ty, lateinit)
+        } else if let Some(class_name) = class_name {
+            self.clone_table_with_built_name(recv_idx, &class_name, extends)
+        } else {
+            self.copy_builder(recv_idx)
+        };
+        if let Some(partly) = partly_built && new_idx != recv_idx {
+            self.partly_built.insert(self.table(new_idx).built_table.unwrap_or(new_idx), partly);
+        }
+        self.builder_call_memo.insert(expr_id, new_idx);
+        Some(new_idx)
+    }
+
+    /// A builder that has built what `builder` has, on tables of its own.
+    fn copy_builder(&mut self, builder: TableIndex) -> TableIndex {
+        if self.ir.tables.len() >= Self::MAX_IR_TABLES {
+            return builder;
+        }
+        let mut copy = self.table(builder).clone();
+        if let Some(built) = copy.built_table {
+            let row = self.table(built).clone();
+            let row_idx = TableIndex(self.ir.tables.len());
+            self.ir.tables.push(row);
+            self.built_from.insert(row_idx, vec![built]);
+            copy.built_table = Some(row_idx);
+        }
+        let copy_idx = TableIndex(self.ir.tables.len());
+        self.ir.tables.push(copy);
+        copy_idx
+    }
+
+    /// Whether nothing was built on the builder `receiver`, of the class `class`, that
+    /// has no built type: the class itself, or what calling it or a function of it
+    /// (`Schema.New()`) returns. A parameter, a field, or what a helper taking a builder
+    /// returns may come with fields. A generic class's type arguments say what those
+    /// are (`Query<Row>`).
+    fn builder_starts_here(&mut self, receiver: ExprId, class: TableIndex) -> bool {
+        if !self.table(class).class_type_params.is_empty() {
+            return true;
+        }
+        // The class's own name, less the namespace of `Lib.Schema`.
+        let class_name = self.table(class).class_name.as_deref()
+            .map(|name| name.rsplit('.').next().unwrap_or(name).to_string());
+        let mut visited: HashSet<ExprId> = HashSet::default();
+        let mut pending = vec![receiver];
+        while let Some(id) = pending.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            match self.expr(id).clone() {
+                Expr::Grouped(inner) | Expr::StripNil(inner) | Expr::StripFalsy(inner) | Expr::AssignNarrow { inner, .. } => pending.push(inner),
+                Expr::BranchMerge(branches) => pending.extend(branches),
+                Expr::TableConstructor(_) => {}
+                Expr::SymbolRef(sym, version) => {
+                    let symbol = self.sym(sym);
+                    if matches!(&symbol.id, SymbolIdentifier::Name(name) if Some(name) == class_name.as_ref()) && version == 0 {
+                        continue;
+                    }
+                    // A method's own builder is its caller's.
+                    if matches!(&symbol.id, SymbolIdentifier::Name(name) if name == "self") {
+                        return false;
+                    }
+                    // Under a `---@class` or `---@type`, the value written.
+                    let source = symbol.versions.get(version).and_then(|v| v.original_type_source.or(v.type_source));
+                    match source {
+                        Some(source) if !sym.is_external() => pending.push(source),
+                        _ => return false,
+                    }
+                }
+                Expr::FieldAccess { ref field, .. } if Some(field) == class_name.as_ref() => {}
+                Expr::FunctionCall { func, .. } => {
+                    // The call that makes the class (`@defclass`).
+                    if matches!(self.resolve_expr(func), Some(ValueType::Function(Some(f))) if self.func(f).defclass.is_some()) {
+                        continue;
+                    }
+                    let callee = match self.expr(func) {
+                        Expr::FieldAccess { table, .. } => *table,
+                        _ => func,
+                    };
+                    let Some(ValueType::Table(Some(owner))) = self.resolve_expr(callee) else {
+                        return false;
+                    };
+                    if !self.ir.same_class(owner, class) || self.table(owner).built_table.is_some() {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// Give the builders of one class among `types`, the types a value has on several
+    /// paths (`if c then s = s:AddA() else s = s:AddB() end`), one type that has built
+    /// all their fields, as only one is kept (`Ir::dedupe_union_tables`).
+    pub(super) fn merge_builders(&mut self, types: &mut [ValueType]) {
+        let mut classes: Vec<(String, Vec<usize>)> = Vec::new();
+        for (i, ty) in types.iter().enumerate() {
+            if let ValueType::Table(Some(idx)) = ty
+                && let Some(name) = &self.table(*idx).class_name
+            {
+                match classes.iter_mut().find(|(class, _)| class == name) {
+                    Some((_, members)) => members.push(i),
+                    None => classes.push((name.clone(), vec![i])),
+                }
+            }
+        }
+        for (_, members) in classes {
+            let builders: Vec<(TableIndex, TableIndex)> = members.iter()
+                .filter_map(|&i| match types[i] {
+                    ValueType::Table(Some(idx)) => Some((idx, self.table(idx).built_table?)),
+                    _ => None,
+                })
+                .collect();
+            let Some(&(first, _)) = builders.first() else { continue };
+            let earlier: HashSet<TableIndex> = builders.iter().flat_map(|&(_, built)| self.earlier_built(built)).collect();
+            let mut last: Vec<TableIndex> = builders.iter().map(|&(_, built)| built).filter(|built| !earlier.contains(built)).collect();
+            last.sort_unstable();
+            last.dedup();
+            let merged = match last[..] {
+                [] => first,
+                [built] => builders.iter().find(|(_, b)| *b == built).map_or(first, |&(idx, _)| idx),
+                _ => self.merged_builder(first, last),
+            };
+            for i in members {
+                types[i] = ValueType::Table(Some(merged));
+            }
+        }
+    }
+
+    /// [`Self::merge_builders`] for the operands of an `or` (`c and s:AddA() or s:AddB()`).
+    pub(super) fn merge_or_builders(&mut self, lhs: &mut ValueType, rhs: &mut ValueType) {
+        fn members(ty: &mut ValueType) -> &mut [ValueType] {
+            match ty {
+                ValueType::Union(types) => types,
+                other => std::slice::from_mut(other),
+            }
+        }
+        let is_builder = |ty: &ValueType| matches!(ty, ValueType::Table(Some(idx)) if self.table(*idx).built_table.is_some());
+        if !members(lhs).iter().any(is_builder) || !members(rhs).iter().any(is_builder) {
+            return;
+        }
+        let mut types = [&*members(lhs), &*members(rhs)].concat();
+        self.merge_builders(&mut types);
+        let (left, right) = types.split_at(members(lhs).len());
+        members(lhs).clone_from_slice(left);
+        members(rhs).clone_from_slice(right);
+    }
+
+    /// A copy of `builder` that has built the fields of all `built` tables.
+    fn merged_builder(&mut self, builder: TableIndex, built: Vec<TableIndex>) -> TableIndex {
+        if let Some(&merged) = self.merged_builders.get(&built) {
+            return merged;
+        }
+        if self.ir.tables.len() >= Self::MAX_IR_TABLES {
+            return builder;
+        }
+        let mut row = self.table(built[0]).clone();
+        for &other in &built[1..] {
+            let TableInfo { fields, parent_classes, .. } = self.table(other).clone();
+            for (name, field) in fields {
+                let Some(known) = row.fields.get_mut(&name) else {
+                    row.fields.insert(name, field);
+                    continue;
+                };
+                if let (Some(ty), Some(other)) = (&known.annotation, field.annotation) && *ty != other {
+                    let ty = ValueType::make_union(vec![ty.clone(), other]);
+                    known.expr = self.ir.push_expr(Expr::Literal(ty.clone()));
+                    known.annotation = Some(ty);
+                    known.annotation_text = None;
+                    known.annotation_type_raw = None;
+                }
+            }
+            for parent in parent_classes {
+                if !row.parent_classes.contains(&parent) {
+                    row.parent_classes.push(parent);
+                }
+            }
+        }
+        let row_idx = TableIndex(self.ir.tables.len());
+        self.ir.tables.push(row);
+        if let Some(partly) = built.iter().filter_map(|b| self.partly_built.get(b).copied()).reduce(|a, b| a | b) {
+            self.partly_built.insert(row_idx, partly);
+        }
+        self.built_from.insert(row_idx, built.clone());
+        let merged = TableInfo { built_table: Some(row_idx), ..self.table(builder).clone() };
+        let merged_idx = TableIndex(self.ir.tables.len());
+        self.ir.tables.push(merged);
+        self.merged_builders.insert(built, merged_idx);
+        merged_idx
+    }
+
+    /// What `built` is inside the `@return` type of the builder call `expr_id`
+    /// (`Table<built>`): the type its receiver has built, with what the call itself
+    /// adds. One no `@built-name` names is nameless there: the builder's class name,
+    /// which `@return built` shows it by, would make `Query<T & built>` read
+    /// `Query<Row & Query>`, and stand for the builder in another file.
+    fn built_generic_type(
+        &mut self,
+        func_idx: FunctionIndex,
+        args: &[ExprId],
+        func_expr_id: ExprId,
+        generic_subs: &HashMap<String, ValueType>,
+        expr_id: ExprId,
+    ) -> ValueType {
+        let Expr::FieldAccess { table: receiver_expr, .. } = *self.expr(func_expr_id) else {
+            return ValueType::Any;
+        };
+        // A builder that may be nil builds what it does when it isn't.
+        let Some(ValueType::Table(Some(receiver))) = self.resolve_expr(receiver_expr).map(|ty| ty.strip_nil()) else {
+            return ValueType::Any;
+        };
+        let builder = self.build_on_receiver(func_idx, args, receiver_expr, receiver, generic_subs, expr_id).unwrap_or(receiver);
+        let builder = self.table(builder);
+        // As `@return built` gives where nothing was built.
+        let Some(built) = builder.built_table else {
+            return ValueType::Table(None);
+        };
+        let named = self.table(built).class_name.is_some() && self.table(built).class_name != builder.class_name;
+        let ty = ValueType::Table(Some(if named { built } else { self.nameless_built_type(built) }));
+        // Other fields may be there too: any key goes.
+        if self.partly_built.contains_key(&built) {
+            return ValueType::Intersection(vec![ty, ValueType::Table(None)]);
+        }
+        ty
+    }
+
+    /// The copy of `built`, named after its builder class, without the name.
+    fn nameless_built_type(&mut self, built: TableIndex) -> TableIndex {
+        if let Some(&nameless) = self.nameless_built.get(&built) {
+            return nameless;
+        }
+        let table = self.table(built);
+        let (fields, parent_classes) = (table.fields.clone(), table.parent_classes.clone());
+        let nameless = TableIndex(self.ir.tables.len());
+        self.ir.tables.push(TableInfo { fields, parent_classes, ..Default::default() });
+        self.nameless_built.insert(built, nameless);
+        if let Some(from) = self.built_from.get(&built).cloned() {
+            self.built_from.insert(nameless, from);
+        }
+        nameless
     }
 
     /// `@return built`: return the receiver's accumulated `built_table`
@@ -2238,8 +2530,7 @@ impl<'a> Analysis<'a> {
                 // call's ExprId. This lets `get_expr_type_args` return the
                 // concrete type arguments so subsequent method calls on the
                 // receiver can re-substitute T via the receiver-type_args path.
-                if ret_index == 0
-                    && let Some(raw_ret) = self.func(func_idx).return_annotations_raw
+                if let Some(raw_ret) = self.func(func_idx).return_annotations_raw
                         .get(ret_index).cloned()
                 {
                     let ((), waits) = self.noting_indexed_waits(|this| {
@@ -2310,7 +2601,7 @@ impl<'a> Analysis<'a> {
         // `@return IteratorObject<fun(): number, string>`), populate
         // call_type_args so downstream ForInVar / method-call resolution
         // can access the concrete type arguments.
-        if generic_subs.is_empty() && ret_index == 0 {
+        if generic_subs.is_empty() {
             let raw_ret = self.func(func_idx).return_annotations_raw
                 .get(ret_index).cloned();
             if let Some(type_arg_anns) = raw_ret.as_ref().and_then(|r| self.ir.class_type_arg_anns(r, self.annotation_names_ext_first)) {
@@ -3045,7 +3336,7 @@ impl<'a> Analysis<'a> {
             let off = usize::from(o.params.first().is_some_and(|p| p.name == "self"));
             if let Some(param) = o.params.get(callback_arg_idx + off)
                 && let Some(typ) = &param.typ
-                && let Some(target) = self.keyof_target_table(typ, method_receiver, generic_subs)
+                && let Some(&[target]) = self.keyof_target_tables(typ, method_receiver, generic_subs).as_deref()
             {
                 return Some(target);
             }
@@ -4145,8 +4436,11 @@ impl<'a> Analysis<'a> {
             (class_name.clone(), Vec::new())
         };
 
-        let has_overlay = built_fields.get(field_name)
-            .is_some_and(|f| f.annotation_type_raw.is_some());
+        // A `@class` overlay's `@field` wins over the builder's type, but not the copy it
+        // has of a field the workspace scan only registered for this chain.
+        let has_overlay = built_fields.get(field_name).is_some_and(|f| f.annotation_type_raw.is_some()
+            && !(f.expr.is_external() && built_class_name.as_ref()
+                .is_some_and(|class| class_field_scan_typed(f, &self.ir.ext, class, field_name))));
         if !has_overlay {
             let dummy_expr = self.ir.push_expr(Expr::Literal(field_type.clone()));
             built_fields.insert(field_name.to_string(), crate::types::FieldInfo {
@@ -4182,6 +4476,10 @@ impl<'a> Analysis<'a> {
             has_source_fields: old_has_source_fields,
             ..Default::default()
         });
+
+        if let Some(from) = existing_built {
+            self.built_from.insert(new_built_idx, vec![from]);
+        }
 
         if update_classes
             && let Some(ref name) = built_class_name
@@ -4263,7 +4561,14 @@ impl<'a> Analysis<'a> {
                 }
                 overlay_correlated = self.ir.tables[overlay_idx.val()].correlated_groups.clone();
                 overlay_has_source_fields = self.ir.tables[overlay_idx.val()].has_source_fields;
-            }
+            } else if let Some(&overlay_idx) = self.ir.ext.classes.get(class_name)
+                && let Some(declared) = self.ir.ext.declared_class_fields.get(class_name) {
+                    // A `@class` overlay another file declares: the author's `@field`s. The
+                    // class holds what the scan found of the chain too.
+                    let overlay = self.ir.ext.table(overlay_idx);
+                    built_fields.extend(overlay.fields.iter().filter(|(field, _)| declared.contains(*field)).map(|(field, fi)| (field.clone(), fi.clone())));
+                    overlay_correlated = overlay.correlated_groups.clone();
+                }
 
         let new_built_idx = TableIndex(self.ir.tables.len());
         self.ir.tables.push(TableInfo {
@@ -4373,6 +4678,137 @@ impl<'a> Analysis<'a> {
             }
         }
         decl.map(|(_, subs)| subs).unwrap_or_default()
+    }
+
+    /// What an argument binds the generics `names` to where its parameter's
+    /// `annotation` takes a generic class naming them: `Table<U>` given a value of
+    /// `Table<Row>`, or of a class inheriting one, binds `U` to `Row`. A generic the
+    /// argument says nothing about is left out.
+    fn class_argument_bindings(
+        &mut self,
+        annotation: &crate::annotations::AnnotationType,
+        names: &[String],
+        arg: ExprId,
+    ) -> Vec<(String, ValueType)> {
+        use crate::annotations::AnnotationType;
+        match annotation {
+            AnnotationType::Parameterized(base, args) => {
+                if let Some(substituted) = self.expand_parameterized_alias(base, args) {
+                    if !self.instantiations.enter(base, args) {
+                        return Vec::new();
+                    }
+                    let bindings = ensure_sufficient_stack(|| self.class_argument_bindings(&substituted, names, arg));
+                    self.instantiations.exit();
+                    return bindings;
+                }
+                if !annotation_type_references_type_params(annotation, names) {
+                    return Vec::new();
+                }
+                let mut bindings = Vec::new();
+                if let Some(type_args) = self.type_args_as_class(arg, base) {
+                    for (annotation, ty) in args.iter().zip(type_args) {
+                        if let Some(ty) = ty {
+                            self.bind_type_argument(annotation, ty, names, &mut bindings);
+                        }
+                    }
+                }
+                bindings
+            }
+            AnnotationType::NonNil(inner) => ensure_sufficient_stack(|| self.class_argument_bindings(inner, names, arg)),
+            AnnotationType::Union(members) | AnnotationType::Intersection(members) => {
+                members.iter().flat_map(|member| ensure_sufficient_stack(|| self.class_argument_bindings(member, names, arg))).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Bind the generics `annotation`, a type argument of a parameter's class, names
+    /// from `ty`, the argument's in its place: `U`, `U?`, `U[]` or `table<K, V>`.
+    fn bind_type_argument(
+        &mut self,
+        annotation: &crate::annotations::AnnotationType,
+        ty: ValueType,
+        names: &[String],
+        bindings: &mut Vec<(String, ValueType)>,
+    ) {
+        use crate::annotations::AnnotationType;
+        match annotation {
+            AnnotationType::Simple(name) => {
+                if names.contains(name) && !bindings.iter().any(|(bound, _)| bound == name) {
+                    bindings.push((name.clone(), ty));
+                }
+            }
+            AnnotationType::NonNil(inner) => ensure_sufficient_stack(|| self.bind_type_argument(inner, ty, names, bindings)),
+            AnnotationType::Union(members) => {
+                let is_nil = |member: &AnnotationType| matches!(member, AnnotationType::Simple(name) if name == "nil");
+                let mut others = members.iter().filter(|member| !is_nil(member));
+                let stripped = ty.strip_nil();
+                if let (Some(member), None) = (others.next(), others.next())
+                    && !matches!(&stripped, ValueType::Nil)
+                    && !matches!(&stripped, ValueType::Union(types) if types.is_empty())
+                {
+                    ensure_sufficient_stack(|| self.bind_type_argument(member, stripped, names, bindings));
+                }
+            }
+            AnnotationType::Array(element) => {
+                if let ValueType::Table(Some(idx)) = ty
+                    && let Some(ty) = self.ir.element_under(idx, KeyKinds::LIST)
+                {
+                    ensure_sufficient_stack(|| self.bind_type_argument(element, ty, names, bindings));
+                }
+            }
+            AnnotationType::Parameterized(base, args) if base == "table" && args.len() == 2 => {
+                if let ValueType::Table(Some(idx)) = ty {
+                    let (key, value) = self.iterated_types(idx);
+                    for (annotation, ty) in args.iter().zip([key, value]) {
+                        if let Some(ty) = ty {
+                            ensure_sufficient_stack(|| self.bind_type_argument(annotation, ty, names, bindings));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The type args the value of `expr` has as a `class`, by position, `None` for one
+    /// nothing gives: its own, or those the class it is of inherits `class` with
+    /// (`---@class PriceTable : Table<PriceRow>`). `None` for a value of another class,
+    /// or of one of several (`Table<A> | Table<B>`), whose args aren't known.
+    pub(super) fn type_args_as_class(&mut self, expr: ExprId, class: &str) -> Option<Vec<Option<ValueType>>> {
+        let ty = self.resolve_expr(expr)?.strip_nil();
+        let (tables, type_args) = match ty {
+            ValueType::Table(Some(idx)) => (vec![idx], self.get_expr_type_args(expr)),
+            // A member's own args aren't kept, only those it inherits with.
+            ValueType::Intersection(members) => (members.iter().filter_map(|member| match member {
+                ValueType::Table(Some(idx)) => Some(*idx),
+                _ => None,
+            }).collect(), Vec::new()),
+            _ => return None,
+        };
+        let mut visited: HashSet<TableIndex> = HashSet::default();
+        let mut work: std::collections::VecDeque<(TableIndex, Vec<ValueType>)> =
+            tables.into_iter().map(|idx| (idx, type_args.clone())).collect();
+        while let Some((idx, args)) = work.pop_front() {
+            if !visited.insert(idx) { continue; }
+            for (table, bindings) in self.class_param_bindings(idx, &args) {
+                visited.insert(table);
+                let info = self.table(table);
+                if info.class_name.as_deref() == Some(class) {
+                    return Some(info.class_type_params.iter()
+                        .map(|param| bindings.get(param).cloned())
+                        .collect());
+                }
+                // A parent named without args may inherit `class` with some. That of a
+                // map class's instantiation (`instantiate_map_class`) is the class.
+                for &parent in &info.parent_classes {
+                    let instance = self.table(parent).class_name == info.class_name;
+                    let args = if instance && table == idx { args.clone() } else { Vec::new() };
+                    work.push_back((parent, args));
+                }
+            }
+        }
+        None
     }
 
     fn bind_receiver_type_args(
@@ -4546,6 +4982,81 @@ impl<'a> Analysis<'a> {
         self.substitute_generics_within(vt, subs, keys, &mut Vec::new())
     }
 
+    /// The intersection of `members`, substituted for generics: nested intersections
+    /// flattened (a variadic generic's binding), and one member for each class.
+    fn intersection_of(&self, mut members: Vec<ValueType>) -> ValueType {
+        // A member bound to `nil` (`Mixin(f, mixin)`'s `T1` from a call
+        // passing `nil`) adds no members to the others.
+        if members.iter().any(|t| !matches!(t, ValueType::Nil)) {
+            members.retain(|t| !matches!(t, ValueType::Nil));
+        }
+        let flat: Vec<_> = members.into_iter()
+            .flat_map(|t| match t {
+                ValueType::Intersection(inner) => inner,
+                other => vec![other],
+            })
+            .collect();
+        let flat = self.without_superseded_built(flat);
+        // Deduplicate anonymous empty tables and same-class tables
+        let mut deduped: Vec<ValueType> = Vec::with_capacity(flat.len());
+        let mut seen_anon = false;
+        let mut seen_class_names: Vec<String> = Vec::new();
+        for m in flat {
+            match &m {
+                ValueType::Table(Some(idx)) => {
+                    if let Some(cn) = self.table(*idx).class_name.clone() {
+                        if seen_class_names.iter().any(|n| n == &cn) { continue; }
+                        seen_class_names.push(cn);
+                    } else if self.ir.is_anonymous_empty_table(*idx) {
+                        if seen_anon { continue; }
+                        seen_anon = true;
+                    }
+                    deduped.push(m);
+                }
+                ValueType::Table(None) if deduped.contains(&m) => {}
+                _ => deduped.push(m),
+            }
+        }
+        match deduped.len() {
+            0 => ValueType::Table(None),
+            1 => deduped.into_iter().next().unwrap(),
+            _ => ValueType::Intersection(deduped),
+        }
+    }
+
+    /// The built tables whose fields `built` took over, however far back.
+    fn earlier_built(&self, built: TableIndex) -> HashSet<TableIndex> {
+        let mut earlier: HashSet<TableIndex> = HashSet::default();
+        let mut pending = vec![built];
+        while let Some(idx) = pending.pop() {
+            for &from in self.built_from.get(&idx).into_iter().flatten() {
+                if earlier.insert(from) {
+                    pending.push(from);
+                }
+            }
+        }
+        earlier
+    }
+
+    /// `members` less the built types another of them was built from: `T & built`,
+    /// where `T` holds what an earlier call in the chain built, has that in `built`.
+    fn without_superseded_built(&self, members: Vec<ValueType>) -> Vec<ValueType> {
+        if self.built_from.is_empty() {
+            return members;
+        }
+        let mut superseded: HashSet<TableIndex> = HashSet::default();
+        for member in &members {
+            let ValueType::Table(Some(idx)) = member else { continue };
+            for earlier in self.earlier_built(*idx) {
+                superseded.extend(self.nameless_built.get(&earlier));
+                superseded.insert(earlier);
+            }
+        }
+        members.into_iter()
+            .filter(|member| !matches!(member, ValueType::Table(Some(idx)) if superseded.contains(idx)))
+            .collect()
+    }
+
     /// [`Self::substitute_call_generics`] with the tables and functions being
     /// substituted on the way to `vt` (`in_progress`): a type that reaches itself
     /// (a generic class whose method takes the class, `fun(owner: Owner<T>)` on
@@ -4582,48 +5093,13 @@ impl<'a> Analysis<'a> {
                 // unbound degrades to just `U`. Only an unbound one: a member bound
                 // to a type variable of the calling function (`Mixin(f, mixin)` with
                 // `mixin: T1`) is that function's generic, which its own callers bind.
-                let mut subst: Vec<_> = types.iter()
+                let subst: Vec<_> = types.iter()
                     .filter_map(|t| match t {
                         ValueType::TypeVariable(name) if !subs.contains_key(name) => self.indexed_access_type(name, subs),
                         _ => Some(self.substitute_generics_within(t, subs, keys, in_progress)),
                     })
                     .collect();
-                // A member bound to `nil` (`Mixin(f, mixin)`'s `T1` from a call
-                // passing `nil`) adds no members to the others.
-                if subst.iter().any(|t| !matches!(t, ValueType::Nil)) {
-                    subst.retain(|t| !matches!(t, ValueType::Nil));
-                }
-                // Flatten nested intersections (from variadic generic substitution)
-                let flat: Vec<_> = subst.into_iter()
-                    .flat_map(|t| match t {
-                        ValueType::Intersection(inner) => inner,
-                        other => vec![other],
-                    })
-                    .collect();
-                // Deduplicate anonymous empty tables and same-class tables
-                let mut deduped: Vec<ValueType> = Vec::with_capacity(flat.len());
-                let mut seen_anon = false;
-                let mut seen_class_names: Vec<String> = Vec::new();
-                for m in flat {
-                    match &m {
-                        ValueType::Table(Some(idx)) => {
-                            if let Some(cn) = self.table(*idx).class_name.clone() {
-                                if seen_class_names.iter().any(|n| n == &cn) { continue; }
-                                seen_class_names.push(cn);
-                            } else if self.ir.is_anonymous_empty_table(*idx) {
-                                if seen_anon { continue; }
-                                seen_anon = true;
-                            }
-                            deduped.push(m);
-                        }
-                        _ => deduped.push(m),
-                    }
-                }
-                match deduped.len() {
-                    0 => ValueType::Table(None),
-                    1 => deduped.into_iter().next().unwrap(),
-                    _ => ValueType::Intersection(deduped),
-                }
+                self.intersection_of(subst)
             }
             ValueType::Function(Some(func_idx)) => {
                 let func = self.func(*func_idx);

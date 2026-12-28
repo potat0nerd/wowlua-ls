@@ -2192,6 +2192,7 @@ impl<'a> Analysis<'a> {
             // Push a TypeFilter version so references within this scope pick up the
             // narrowed type through `version_for_scope`.
             self.push_type_filter_version(sym_idx, class_vt, scope_idx, false);
+            self.ir.mark_equality_version(sym_idx);
             let trigger_ver = self.ir.symbols[sym_idx.val()].versions.len() - 1;
             // Feed the new version into the fixpoint queue so it gets resolved.
             pending.push((sym_idx, trigger_ver));
@@ -3659,8 +3660,8 @@ impl<'a> Analysis<'a> {
             return Vec::new();
         }
         self.ir.call_resolutions.iter()
-            .filter(|(_, cr)| cr.keyof_arg_targets.values().any(|&t| {
-                self.ir.keyof_source_tables(t).iter().any(|src| extended.contains(src))
+            .filter(|(_, cr)| cr.keyof_arg_targets.values().any(|tables| {
+                self.ir.keyof_source_tables(tables).iter().any(|src| extended.contains(src))
             }))
             .map(|(&id, _)| id)
             .collect()
@@ -4932,6 +4933,7 @@ impl<'a> Analysis<'a> {
                 let inner_ty = self.resolve_expr(inner);
                 return if self.assigned_non_nil(rhs) {
                     apply_strip(inner_ty, ValueType::strip_nil)
+                        .map(|ty| super::declared_over_written(ty, || self.resolve_expr(rhs)))
                 } else {
                     inner_ty
                 };
@@ -4964,8 +4966,14 @@ impl<'a> Analysis<'a> {
             Expr::TypeFilter(inner, guard_type) => {
                 let inner = *inner;
                 let guard_type = guard_type.clone();
-                let resolved = self.resolve_expr(inner);
-                return resolved.map(|vt| vt.filter_type_with(&guard_type, &|idx| self.table(idx).enum_kind));
+                let Some(resolved) = self.resolve_expr(inner) else {
+                    // Nothing types the variable yet: a class guard on it is all that's
+                    // known, until something does.
+                    if !self.ir.is_class_guard_filter(expr_id) { return None; }
+                    if !self.elements_settled { self.placeholder_waits += 1; }
+                    return Some(guard_type);
+                };
+                return Some(self.ir.filtered_type(expr_id, &resolved, &guard_type));
             }
             Expr::BranchMerge(exprs) => {
                 let exprs = exprs.clone();
@@ -5030,6 +5038,7 @@ impl<'a> Analysis<'a> {
                     if has_none {
                         self.decay_placeholder_functions(&mut types);
                     }
+                    self.merge_builders(&mut types);
                     Some(self.ir.dedupe_union_tables(ValueType::make_union(types)))
                 };
             }
@@ -5060,7 +5069,12 @@ impl<'a> Analysis<'a> {
                     lhs_type
                 };
                 return match (lhs_type, rhs_type) {
-                    (Some(l), Some(r)) => self.resolve_binary_op(op, l, r),
+                    (Some(mut l), Some(mut r)) => {
+                        if op == Operator::Or {
+                            self.merge_or_builders(&mut l, &mut r);
+                        }
+                        self.resolve_binary_op(op, l, r)
+                    }
                     // When RHS is guaranteed falsy, returning it alone ignores
                     // the unknown LHS and causes false-positive redundant-and
                     // downstream (e.g. `local info = ctx.f and ctx.f() or nil`).
@@ -5159,7 +5173,11 @@ impl<'a> Analysis<'a> {
                     }
                     _ => false,
                 };
-                Some(if cleared { result.strip_secret() } else { result })
+                let result = if cleared { result.strip_secret() } else { result };
+                Some(match self.ir.assigned_method_callees.get(&expr_id) {
+                    Some(&rhs) => super::declared_over_written(result, || self.resolve_expr(rhs)),
+                    None => result,
+                })
             }
             Expr::VarArgs(ret_index, file_level) => self.resolve_varargs(expr_id, *ret_index, *file_level),
             Expr::BracketIndex { table, key, literal_key } => self.resolve_bracket_index(*table, *key, literal_key.clone()),
@@ -5617,6 +5635,9 @@ impl<'a> Analysis<'a> {
         if fetched.as_ref().is_some_and(|f| f.placeholder || f.scan_inferred || (f.annotation.is_some() && !f.has_author_text && self.ir.is_inferred_ctor_entry(idx, field)))
             && self.ir.ensure_field_overlay(idx, field)
         {
+            fetched = fetch(&self.ir);
+        }
+        if fetched.is_none() && self.ir.ensure_built_field_overlay(idx, field) {
             fetched = fetch(&self.ir);
         }
         // A slot is what every write gives it; a call field's harvest of its calls

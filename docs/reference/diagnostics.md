@@ -196,12 +196,14 @@ Flags function definitions that are never referenced anywhere in the workspace. 
 - Referenced as a value (e.g. passed as a callback, stored in a variable or table)
 - Named by a string where the API takes a method name, such as `self:ScheduleTimer("OnTick", 1)` (parameters typed `keyof T`)
 - Called by that name on a value whose type isn't known (`local function refresh(row) row:Update() end`), as it may be this method
-- Named in an XML file's scripts: `<OnLoad method="OnLoad"/>`, `<OnClick function="Addon_OnClick"/>`, or inline code such as `self:GetParent():Update()`
-- Named like a game event (`function Module:PLAYER_LOGIN()`), as an event handler often calls `Module[event](Module, ...)`
 - Called by macro text in a string: `"/run MyAddon_Toggle()"`
+- Used in XML: a script handler's `function="..."` or `method="..."`, a `<KeyValue type="global">`, or the script inside a handler or a `Bindings.xml` binding. XML doesn't say which table a method is on, so every method with the name counts as used.
+- Named by an `## AddonCompartmentFunc:` header (or its `OnEnter`/`OnLeave` variants) in a `.toc` file
 
 **What is skipped (not flagged):**
 
+- Callbacks and overrides: methods that a class the table inherits from declares. This covers `OnInitialize`, `OnEnable`, `OnDisable` and `OnModuleCreated` on Ace3 addons and modules, and overrides of built-in methods such as `SetPoint`. To exempt the callbacks of your own framework, declare them on its base class: `---@field OnRefresh? fun(self)`.
+- Methods named after a game event or one declared with `@event`, such as `function frame:PLAYER_LOGIN()`, which event frames call with `self[event](self, ...)`
 - Functions whose name starts with `_` (convention for intentionally unused)
 - Methods explicitly marked `---@public` and handlers registered on WoW's `SlashCmdList`
 - Functions defined in library files (directories marked with `library` in `.wowluarc.json`)

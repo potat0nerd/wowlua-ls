@@ -1,5 +1,6 @@
 use crate::collections::{HashMap, HashSet};
 use crate::syntax::UnreadableFile;
+use crate::xml_scan::XmlCalls;
 use std::path::{Component, Path, PathBuf};
 
 use lsp_types::DiagnosticSeverity;
@@ -351,8 +352,10 @@ pub struct ProjectConfigs {
     /// attributes and handler function names from `<On* function="...">` attributes.
     /// Merged into both `allowed_read_globals_for` and `allowed_write_globals_for`.
     xml_bound_globals: AllowedGlobals,
-    /// Every name the workspace's XML scripts use ([`crate::xml_scan::XmlScanResult::script_names`]).
-    xml_script_names: HashSet<String>,
+    /// What XML script handlers and key bindings call ([`Self::xml_calls`]).
+    xml_calls: XmlCalls,
+    /// The global functions `.toc` files name for the addon compartment.
+    toc_functions: HashSet<String>,
     /// The `.wowluarc.json` and `.toc` files found but not read, whose settings
     /// the rest is without.
     unreadable: Vec<UnreadableFile>,
@@ -452,6 +455,8 @@ impl ProjectConfigs {
 
         self.toc_saved_variables.extend_from_strings(toc_data.saved_variables);
 
+        self.toc_functions.extend(toc_data.functions);
+
         self.toc_file_flavors.extend(toc_data.file_flavors);
 
         for file in toc_data.unreadable {
@@ -474,14 +479,20 @@ impl ProjectConfigs {
         self.xml_bound_globals.extend_from_strings(names);
     }
 
-    /// Register the names the workspace's XML scripts use.
-    pub fn set_xml_script_names(&mut self, names: HashSet<String>) {
-        self.xml_script_names = names;
+    /// Register what XML script handlers and key bindings call.
+    pub fn set_xml_calls(&mut self, calls: XmlCalls) {
+        self.xml_calls = calls;
     }
 
-    /// Whether some XML script uses a function or member `name`.
-    pub fn is_used_by_xml(&self, name: &str) -> bool {
-        self.xml_script_names.contains(name)
+    /// What XML script handlers and key bindings call.
+    pub fn xml_calls(&self) -> &XmlCalls {
+        &self.xml_calls
+    }
+
+    /// Whether a `.toc` file names the global function `name` for the client to
+    /// call (`## AddonCompartmentFunc:`).
+    pub fn toc_calls_global(&self, name: &str) -> bool {
+        self.toc_functions.contains(name)
     }
 
     /// Check if a path is ignored. Built-in default-ignored directories (e.g.
@@ -1012,6 +1023,8 @@ fn parse_severity(s: &str) -> Option<DiagnosticSeverity> {
 
 struct TocParseResult {
     saved_variables: HashSet<String>,
+    /// The global functions the `AddonCompartmentFunc*` headers name.
+    functions: HashSet<String>,
     file_flavors: HashMap<PathBuf, u8>,
     has_toc: bool,
     /// Union of the dir's TOC `## Interface:` version flavors. Kept even when
@@ -1036,15 +1049,17 @@ fn extract_toc_suffix(stem: &str) -> Option<(&str, &str, u8)> {
 
 /// Parse all `.toc` files in a directory. Extracts:
 /// - `SavedVariables` / `SavedVariablesPerCharacter` global names
+/// - `AddonCompartmentFunc*` global function names
 /// - Per-file flavor masks derived from TOC filename suffixes,
 ///   `## AllowLoadGameType:` headers, and `[AllowLoadGameType]` per-line directives
 fn parse_toc_files(dir: &Path) -> TocParseResult {
     let mut saved_variables = HashSet::default();
+    let mut functions = HashSet::default();
     let mut interface_flavor = 0u8;
 
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
-        Err(_) => return TocParseResult { saved_variables, file_flavors: HashMap::default(), has_toc: false, interface_flavor: 0, unreadable: Vec::new() },
+        Err(_) => return TocParseResult { saved_variables, functions, file_flavors: HashMap::default(), has_toc: false, interface_flavor: 0, unreadable: Vec::new() },
     };
 
     // Collect all TOC files, classifying them by base addon name and suffix.
@@ -1094,6 +1109,11 @@ fn parse_toc_files(dir: &Path) -> TocParseResult {
                 };
                 if let Some(names) = value {
                     saved_variables.extend(crate::flavor::split_toc_list(names).map(str::to_string));
+                }
+                if let Some((key, value)) = rest.split_once(':')
+                    && matches!(key.trim_end(), "AddonCompartmentFunc" | "AddonCompartmentFuncOnEnter" | "AddonCompartmentFuncOnLeave")
+                {
+                    functions.insert(value.trim().to_string());
                 }
                 // `## Interface:` (or flavor-specific `## Interface-Classic:` etc.) —
                 // union the version numbers' flavors. Parsing the numbers makes
@@ -1231,7 +1251,7 @@ fn parse_toc_files(dir: &Path) -> TocParseResult {
     // Don't store entries where the effective flavor is FLAVOR_ALL — no restriction
     file_flavors.retain(|_, v| *v != crate::flavor::FLAVOR_ALL);
 
-    TocParseResult { saved_variables, file_flavors, has_toc: !toc_entries.is_empty(), interface_flavor, unreadable }
+    TocParseResult { saved_variables, functions, file_flavors, has_toc: !toc_entries.is_empty(), interface_flavor, unreadable }
 }
 
 fn is_xml_path(path: &Path) -> bool {

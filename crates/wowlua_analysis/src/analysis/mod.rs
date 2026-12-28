@@ -511,6 +511,11 @@ pub struct NarrowingState {
     /// which is all `AnalysisResult` exposes. Facts without an offset cover their
     /// whole scope.
     pub narrow_from_offset: HashMap<ScopeIndex, HashMap<(NarrowMap, NarrowTarget), u32>>,
+    /// Field types a class guard proves for the rest of its own condition only
+    /// (`t.f:IsObjectType("Button") and t.f:…`), by the byte range they hold in, an
+    /// enclosing range before the ranges in it. Lowering has them in `type_narrowed`
+    /// for the time it lowers that range.
+    pub condition_narrowed: HashMap<NarrowTarget, Vec<(u32, u32, ValueType)>>,
     /// Symbols whose type-narrowing was overridden by a reassignment in a given scope.
     /// Checked (with scope-chain walk) to skip stale narrowing after assignment.
     /// Maps to the byte offset of the reassignment node.
@@ -591,6 +596,11 @@ impl NarrowingState {
     /// asking about; skips entries that only take effect later in the scope.
     pub fn get_field_type_narrowing_at(&self, scopes: &[Scope], sym_idx: SymbolIndex, chain: &[String], scope_idx: ScopeIndex, at_offset: u32) -> Option<&ValueType> {
         let key = NarrowTarget::Field(sym_idx, chain.to_vec());
+        if let Some((.., vt)) = self.condition_narrowed.get(&key).and_then(|ranges| {
+            ranges.iter().rev().find(|(from, to, _)| (*from..=*to).contains(&at_offset))
+        }) {
+            return Some(vt);
+        }
         ancestor_scopes(scopes, scope_idx).find_map(|si| {
             let vt = self.type_narrowed.get(&si)?.get(&key)?;
             (!self.narrow_pending_at(si, NarrowMap::TypeNarrowed, &key, at_offset)).then_some(vt)
@@ -812,6 +822,17 @@ pub struct Ir {
     /// [`Self::is_narrowing_only_version`] can't classify them; without this a guard
     /// narrowing made inside a branch looks like a reassignment and escapes it.
     narrowing_only_versions: HashSet<(SymbolIndex, usize)>,
+    /// `(symbol, version)` pairs whose version restores an earlier one after a
+    /// narrowed `and`/`or` operand ([`Self::push_alias_version`]).
+    restored_versions: HashSet<(SymbolIndex, usize)>,
+    /// `TypeFilter` expressions a class guard (`x:IsObjectType("Button")`) put on a
+    /// variable: where nothing types the variable, the guard's class is its type. An
+    /// equality with a class-typed value isn't one — it proves the class, but not
+    /// that the value has nothing more.
+    class_guard_filters: HashSet<ExprId>,
+    /// The `TypeFilter`s of a variable equal to a value of a class (`row == owner`). It
+    /// says less than a class guard: one typed `any` may have members of its own.
+    equality_filters: HashSet<ExprId>,
     /// Versions writing a global a built-in stub declares, with the stub's
     /// symbol. See [`Self::stub_global_write`].
     stub_global_writes: HashMap<(SymbolIndex, usize), SymbolIndex>,
@@ -916,6 +937,11 @@ pub struct Ir {
     /// Field assignments on these symbols define class fields, not inject foreign
     /// fields — `inject-field` skips them.
     pub class_def_symbols: HashMap<SymbolIndex, TableIndex>,
+    /// Fields declared as ones an instance may leave unset (`---@field f? fun()`)
+    /// whose type a function defined on the class's own table replaced
+    /// (`define_function_field`): a table literal passed for the class needn't have
+    /// them.
+    pub omittable_functions: HashSet<(TableIndex, String)>,
     /// Symbols that are function parameters (from `Function.args`). Used by
     /// `is_open_literal_union_symbol` to restrict open-contract semantics to
     /// `@param` annotations (an open contract: caller can pass unlisted values),
@@ -1039,6 +1065,12 @@ pub struct Ir {
     pub narrowed_fields: HashSet<(TableIndex, String)>,
     pub call_resolutions: HashMap<ExprId, CallResolution>,
     pub and_guarded_call_exprs: HashSet<ExprId>,
+    /// The callee of a method call on a field written before it (`t.f = function() end`
+    /// then `t:f()`) → the value written, which the call runs: `need-check-nil` reads
+    /// whether it may be nil, and a field declared a bare `function` takes its signature.
+    /// Kept beside the callee, not wrapped around it as for a read (`Expr::AssignNarrow`):
+    /// call resolution takes the receiver from the callee's own expression.
+    pub assigned_method_callees: HashMap<ExprId, ExprId>,
     /// Every expression evaluated only under a short-circuit `and` chain's
     /// flavor guard (all exprs lowered for the RHS of `guard and rhs`), mapped
     /// to the effective flavor mask there (intersected across nested chains).
@@ -1243,6 +1275,8 @@ pub struct Ir {
     /// The deferred slot fields (by the table read and the field's coarse expr)
     /// `ensure_slot_overlay` has consulted, so each is harvested once.
     pub slot_fields_checked: HashSet<(TableIndex, ExprId)>,
+    /// The fields `ensure_built_field_overlay` has looked for, by the class's table.
+    pub built_fields_checked: HashSet<(TableIndex, String)>,
     /// The fields (likewise) the call-field or table-field harvest typed, which
     /// the slot harvest leaves to them.
     pub harvest_refined_fields: HashSet<(TableIndex, ExprId)>,
@@ -2235,6 +2269,14 @@ impl Ir {
         &mut self, sym_idx: SymbolIndex, base_ver: usize, scope_idx: ScopeIndex,
     ) {
         if sym_idx.is_external() { return; }
+        // Restoring a restored version refers to what that one restored: a chain of
+        // them would grow with every guard, past what the phase-1 lookups follow.
+        let restored = match self.symbols[sym_idx.val()].versions[base_ver].type_source.map(|ts| self.expr(ts)) {
+            Some(Expr::SymbolRef(s, v)) if *s == sym_idx && self.restored_versions.contains(&(sym_idx, base_ver)) => Some(*v),
+            _ => None,
+        };
+        let base_ver = restored.unwrap_or(base_ver);
+        self.restored_versions.insert((sym_idx, self.symbols[sym_idx.val()].versions.len()));
         let node = self.symbols[sym_idx.val()].versions[base_ver].def_node;
         let ref_expr = self.push_expr(Expr::SymbolRef(sym_idx, base_ver));
         let order = self.next_order();
@@ -4140,12 +4182,22 @@ impl Ir {
         names
     }
 
-    /// The tables a `keyof` key set reads fields from: the table itself, its
+    /// The names of the fields written to a table: its own and the file's, and those
+    /// of the index's copy of a table the file exports, which other files write.
+    pub fn written_field_names(&self, idx: TableIndex) -> HashSet<String> {
+        let mut names = self.table_field_name_set(idx);
+        if let Some(&copy) = self.exported_tables.get(&idx) {
+            names.extend(self.table_field_name_set(copy));
+        }
+        names
+    }
+
+    /// The tables a `keyof` key set reads fields from: the `tables` themselves, their
     /// ancestors (`parent_classes`, transitively) and `built_table`s, each once.
-    pub fn keyof_source_tables(&self, table_idx: TableIndex) -> Vec<TableIndex> {
+    pub fn keyof_source_tables(&self, tables: &[TableIndex]) -> Vec<TableIndex> {
         let mut out = Vec::new();
         let mut visited = HashSet::default();
-        let mut stack = vec![table_idx];
+        let mut stack = tables.to_vec();
         while let Some(t) = stack.pop() {
             if !visited.insert(t) { continue; }
             out.push(t);
@@ -4156,12 +4208,24 @@ impl Ir {
         out
     }
 
-    /// The key names `keyof` a table yields, sorted: every field name of its
+    /// The key types of the dictionaries among the `keyof_source_tables` of `tables`
+    /// (`Config & table<string, number>`): keys they have besides the named fields.
+    /// `any` for one the file writes by key (`t[name] = f`) and has yet to type.
+    pub fn keyof_index_types(&self, tables: &[TableIndex]) -> Vec<ValueType> {
+        self.keyof_source_tables(tables).into_iter()
+            .filter_map(|t| {
+                let written = self.bracket_key_fields.get(&t).is_some_and(|writes| !writes.is_empty());
+                self.table(t).key_type.clone().or_else(|| written.then_some(ValueType::Any))
+            })
+            .collect()
+    }
+
+    /// The key names `keyof` a type of `tables` yields, sorted: every field name of its
     /// `keyof_source_tables`, including the fields this file adds to external ones
     /// (`function addon:Tick()` on a `NewAddon` object lands in `overlay_fields`).
     /// `__`-prefixed names are skipped, as in `collect_class_fields_impl`.
-    pub fn keyof_key_names(&self, table_idx: TableIndex) -> Vec<String> {
-        let mut names: Vec<String> = self.keyof_source_tables(table_idx).into_iter()
+    pub fn keyof_key_names(&self, tables: &[TableIndex]) -> Vec<String> {
+        let mut names: Vec<String> = self.keyof_source_tables(tables).into_iter()
             .flat_map(|t| self.table_field_name_set(t))
             .filter(|n| !n.starts_with("__"))
             .collect();
@@ -4411,6 +4475,11 @@ impl Ir {
             if self.classes.contains_key(base) || self.ext.classes.contains_key(base) {
                 return Some(args.to_vec());
             }
+            // `secret<Box<number>>` is a `Box<number>`; its argument isn't the class's.
+            if let Some(inner) = expanded.as_ref().unwrap_or(at).secret_arg() {
+                expanded = Some(inner.clone());
+                continue;
+            }
             let Some((type_params, body)) = first.get(base).or_else(|| second.get(base)) else {
                 return Some(args.to_vec());
             };
@@ -4540,6 +4609,29 @@ impl Ir {
         best.map(|(_, idx)| idx)
     }
 
+    /// Whether `ty` names a generic of a function around `offset`.
+    pub fn names_enclosing_generic(&self, ty: &ValueType, offset: u32) -> bool {
+        let Some(scope) = self.scope_at_offset(offset) else { return false };
+        self.local_functions().any(|(_, func)| {
+            func.generic_constraints_raw.iter().any(|(name, _)| ty.mentions_type_variable(name))
+                && self.is_scope_eq_or_descendant(scope, func.scope)
+        })
+    }
+
+    /// The constraint of the generic `name` of the innermost function around `offset`
+    /// that declares it. `None` for one without, or constrained to keys (`keyof X`).
+    pub fn enclosing_generic_constraint(&self, name: &str, offset: u32) -> Option<ValueType> {
+        let scope = self.scope_at_offset(offset)?;
+        self.local_functions()
+            .filter_map(|(_, func)| {
+                let (_, constraint) = func.generics.iter().find(|(generic, _)| generic == name)?;
+                self.is_scope_eq_or_descendant(scope, func.scope).then_some((func.scope, constraint))
+            })
+            .reduce(|best, other| if self.is_scope_eq_or_descendant(other.0, best.0) { other } else { best })
+            .and_then(|(_, constraint)| constraint.clone())
+            .filter(|constraint| !matches!(constraint, ValueType::KeyOf(_)))
+    }
+
     pub fn function_name(&self, func_idx: FunctionIndex) -> Option<String> {
         for sym in &self.symbols {
             if let SymbolIdentifier::Name(name) = &sym.id {
@@ -4601,6 +4693,122 @@ impl Ir {
     pub fn is_value_of_class(&self, actual: TableIndex, expected: TableIndex) -> bool {
         self.is_subclass_of(actual, expected)
             || self.respelled_class(expected).is_some_and(|class| self.is_subclass_of(actual, class))
+    }
+
+    /// The type a value of type `vt` has where a guard proves it matches `guard`.
+    /// A class guard keeps what is already known of the value: a subclass stays
+    /// itself, a base class becomes the guard's class, and a class beside it under a
+    /// common base (an addon's `MyFrame : Frame` that is a `Button`) is both, the
+    /// guard's class first: a member is read from the first part that has it, and
+    /// `MyFrame` has `Frame`'s version of what `Button` types more closely
+    /// (`SetScript`). A
+    /// union naming the class itself has it picked out, as a discriminated one does
+    /// (`Row | SubRow` by a method telling them apart). Any other guard filters by
+    /// shape (`ValueType::filter_type_with`).
+    pub fn filter_type(&self, vt: &ValueType, guard: &ValueType) -> ValueType {
+        let by_shape = || vt.filter_type_with(guard, &|idx| self.table(idx).enum_kind);
+        let ValueType::Table(Some(class)) = guard else { return by_shape() };
+        if self.table(*class).class_name.is_none() || self.table(*class).enum_kind.is_enum() {
+            return by_shape();
+        }
+        let value = vt.strip_nil();
+        let members = match &value {
+            ValueType::Union(members) => members.as_slice(),
+            single => std::slice::from_ref(single),
+        };
+        if members.iter().any(|m| matches!(m, ValueType::Table(Some(t)) if self.same_class(*t, *class))) {
+            return by_shape();
+        }
+        let narrowed: Vec<ValueType> = members.iter().filter_map(|m| self.narrow_to_class(m, *class)).collect();
+        if !narrowed.is_empty() {
+            return ValueType::make_union(narrowed);
+        }
+        let parts = match members {
+            [ValueType::Intersection(parts)] => parts.as_slice(),
+            [single] => std::slice::from_ref(single),
+            _ => return by_shape(),
+        };
+        if parts.iter().any(|p| matches!(p, ValueType::Table(Some(t)) if self.share_base_class(*t, *class))) {
+            return ValueType::Intersection([guard].into_iter().chain(parts).cloned().collect());
+        }
+        by_shape()
+    }
+
+    /// Whether some class is a base of both `a` and `b`.
+    fn share_base_class(&self, a: TableIndex, b: TableIndex) -> bool {
+        let mut seen = HashSet::default();
+        let mut pending = vec![a];
+        while let Some(class) = pending.pop() {
+            if !seen.insert(class) { continue; }
+            if self.table(class).class_name.is_some() && self.is_subclass_of(b, class) { return true; }
+            pending.extend(&self.table(class).parent_classes);
+        }
+        false
+    }
+
+    /// The type of a value read as `read` in a scope a guard narrowed it to
+    /// `narrowed` in. The read can be narrower than an enclosing class guard says,
+    /// by one in its own condition (`x:IsObjectType("Button") and f(x)`).
+    pub fn narrowed_read_type(&self, read: &ValueType, narrowed: &ValueType) -> ValueType {
+        match narrowed {
+            ValueType::Table(Some(_)) => self.filter_type(read, narrowed),
+            _ => narrowed.clone(),
+        }
+    }
+
+    /// Record that the `TypeFilter` typing the last version of `sym` is a class
+    /// guard's. See `Self::class_guard_filters`.
+    pub(super) fn mark_class_guard_version(&mut self, sym: SymbolIndex) {
+        if sym.is_external() { return; }
+        if let Some(filter) = self.symbols[sym.val()].versions.last().and_then(|v| v.type_source) {
+            self.class_guard_filters.insert(filter);
+        }
+    }
+
+    /// Record that the `TypeFilter` typing the last version of `sym` is an equality's.
+    /// See `Self::equality_filters`.
+    pub(super) fn mark_equality_version(&mut self, sym: SymbolIndex) {
+        if let Some(filter) = self.symbols[sym.val()].versions.last().and_then(|v| v.type_source) {
+            self.equality_filters.insert(filter);
+        }
+    }
+
+    /// The type of the `TypeFilter` `expr`, of a value of type `vt`.
+    pub(crate) fn filtered_type(&self, expr: ExprId, vt: &ValueType, guard: &ValueType) -> ValueType {
+        if matches!(vt, ValueType::Any) && self.equality_filters.contains(&expr) {
+            return ValueType::Any;
+        }
+        self.filter_type(vt, guard)
+    }
+
+    /// Whether `expr` is a class guard's narrowing of a variable
+    /// (`Self::mark_class_guard_version`).
+    pub(super) fn is_class_guard_filter(&self, expr: ExprId) -> bool {
+        self.class_guard_filters.contains(&expr)
+    }
+
+    /// `member` as an instance of `class`: itself when it already is one, `class`
+    /// in place of the base classes it names, `None` when it names neither.
+    fn narrow_to_class(&self, member: &ValueType, class: TableIndex) -> Option<ValueType> {
+        let parts = match member {
+            ValueType::Intersection(parts) => parts.as_slice(),
+            single => std::slice::from_ref(single),
+        };
+        let table_of = |t: &ValueType| if let ValueType::Table(Some(i)) = t { Some(*i) } else { None };
+        if parts.iter().filter_map(table_of).any(|t| self.is_subclass_of(t, class)) {
+            return Some(member.clone());
+        }
+        let rest: Vec<ValueType> = parts.iter()
+            .filter(|p| !table_of(p).is_some_and(|t| self.is_subclass_of(class, t)))
+            .cloned().collect();
+        if rest.len() == parts.len() {
+            return None;
+        }
+        let class = ValueType::Table(Some(class));
+        if rest.is_empty() {
+            return Some(class);
+        }
+        Some(ValueType::Intersection([class].into_iter().chain(rest).collect()))
     }
 
     /// The class whose own table the variable `sym` (named `name`) is: the class a
@@ -5049,6 +5257,25 @@ pub struct AnalysisResult {
     /// (both local and external). Built on first access by `direct_subclasses()`
     /// and reused across diagnostic passes within the same `run_all` invocation.
     pub direct_subclasses_cache: OnceLock<HashMap<TableIndex, Vec<TableIndex>>>,
+    /// See `Analysis::partly_built`.
+    partly_built: HashMap<TableIndex, PartlyBuilt>,
+}
+
+/// What a file doesn't show of a type it builds (`Analysis::partly_built`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PartlyBuilt {
+    /// It has a field whose name isn't written out.
+    pub unnamed_field: bool,
+    /// It was named from a builder the file doesn't show the start of
+    /// (`shared:Extend("Row")`).
+    pub unknown_base: bool,
+}
+
+impl std::ops::BitOr for PartlyBuilt {
+    type Output = Self;
+    fn bitor(self, other: Self) -> Self {
+        Self { unnamed_field: self.unnamed_field || other.unnamed_field, unknown_base: self.unknown_base || other.unknown_base }
+    }
 }
 
 /// Whether a resolved type counts as unknown: no type, `any`, or `any?` (which
@@ -5398,6 +5625,21 @@ pub struct Analysis<'a> {
     /// discovery triggers a fixpoint restart) reuses the same tables
     /// instead of cloning fresh ones each iteration.
     pub builder_call_memo: HashMap<ExprId, TableIndex>,
+    /// The built tables whose fields each built table took over: the one a
+    /// `@builds-field` call added its field to, or those of the builders merged
+    /// (`Analysis::earlier_built`).
+    built_from: HashMap<TableIndex, Vec<TableIndex>>,
+    /// The built tables that hold only some of the fields: of builders something else
+    /// may have added to before what the file shows (`Analysis::builder_starts_here`), or
+    /// given a field whose name isn't written out. A builder with no built table yet is
+    /// here itself.
+    partly_built: HashMap<TableIndex, PartlyBuilt>,
+    /// The builder with the fields of all of several (`Analysis::merge_builders`), by
+    /// their built tables.
+    merged_builders: HashMap<Vec<TableIndex>, TableIndex>,
+    /// The nameless copy of each built table named after its builder class, which is
+    /// what `built` in a `@return` type is there (`Analysis::built_generic_type`).
+    nameless_built: HashMap<TableIndex, TableIndex>,
     /// Substituted type_args for generic function calls whose return annotation
     /// is `Parameterized("ClassName", [...])`. Populated during call resolution
     /// when generic inference succeeds. Consumed by `get_expr_type_args` to
@@ -5747,6 +5989,9 @@ impl<'a> Analysis<'a> {
                 exprs: Vec::new(),
                 block_scopes: Vec::new(),
                 narrowing_only_versions: HashSet::default(),
+                restored_versions: HashSet::default(),
+                class_guard_filters: HashSet::default(),
+                equality_filters: HashSet::default(),
                 stub_global_writes: HashMap::default(),
                 hidden_versions: None,
                 classes,
@@ -5776,6 +6021,7 @@ impl<'a> Analysis<'a> {
                 class_def_ranges: HashMap::default(),
                 class_table_by_offset: HashMap::default(),
                 class_def_symbols: HashMap::default(),
+                omittable_functions: HashSet::default(),
                 param_symbols: HashSet::default(),
                 repeated_param_versions: HashMap::default(),
                 inherited_params: HashMap::default(),
@@ -5807,6 +6053,7 @@ impl<'a> Analysis<'a> {
                 outside_facts: HashSet::default(),
                 call_resolutions: HashMap::default(),
                 and_guarded_call_exprs: HashSet::default(),
+                assigned_method_callees: HashMap::default(),
                 and_guarded_flavor_exprs: HashMap::default(),
                 and_guarded_flavor_ranges: Vec::new(),
                 secret_context_regions: Vec::new(),
@@ -5856,6 +6103,7 @@ impl<'a> Analysis<'a> {
                 scan_field_takeovers: HashMap::default(),
                 table_fields_checked: HashSet::default(),
                 slot_fields_checked: HashSet::default(),
+                built_fields_checked: HashSet::default(),
                 harvest_refined_fields: HashSet::default(),
                 carried_fields: HashSet::default(),
                 class_peers: HashMap::default(),
@@ -5885,6 +6133,10 @@ impl<'a> Analysis<'a> {
             resolved_expr_cache: Vec::new(),
             projection_deferred: false,
             builder_call_memo: HashMap::default(),
+            built_from: HashMap::default(),
+            partly_built: HashMap::default(),
+            merged_builders: HashMap::default(),
+            nameless_built: HashMap::default(),
             call_type_args: HashMap::default(),
             call_site_generic_subs: HashMap::default(),
             field_type_args_cache: HashMap::default(),
@@ -6160,6 +6412,7 @@ impl<'a> Analysis<'a> {
             method_decl_subs: self.method_decl_subs,
             referenced_symbols: self.referenced_symbols,
             inherited_constructors: self.inherited_constructors,
+            partly_built: self.partly_built,
             function_owner_class: self.function_owner_class,
             allowed_read_globals: self.allowed_read_globals,
             allowed_write_globals: self.allowed_write_globals,
@@ -6821,11 +7074,34 @@ fn actual_field_type_impl(
     None
 }
 
+/// The type a read of a field takes after a write of `written` to it, where `declared`
+/// is what the field's declaration leaves (`Expr::AssignNarrow`): the declaration, but
+/// a bare `function` says nothing of the signature, which the function written gives.
+fn declared_over_written(declared: ValueType, written: impl FnOnce() -> Option<ValueType>) -> ValueType {
+    if !is_bare_function(&declared) {
+        return declared;
+    }
+    written().filter(|ty| matches!(ty, ValueType::Function(Some(_)) | ValueType::FunctionSig(_))).unwrap_or(declared)
+}
+
+/// `function` or `function?`: a declared function of unknown signature.
+fn is_bare_function(ty: &ValueType) -> bool {
+    match ty {
+        ValueType::Function(None) => true,
+        ValueType::Union(members) => members.contains(&ValueType::Function(None))
+            && members.iter().all(|m| matches!(m, ValueType::Function(None) | ValueType::Nil)),
+        _ => false,
+    }
+}
+
 pub enum StructuralMismatchDetail {
     Missing { field: String },
     WrongType { field: String, expected: ValueType, actual: ValueType },
 }
 
+/// The fields of class `table_idx`, its parents' included, each with its type and
+/// whether a table literal may leave it out whatever its type (a lateinit field, an
+/// [`Ir::omittable_functions`] one).
 pub fn collect_class_fields_impl(
     ir: &Ir,
     resolved_expr_cache: &[Option<ValueType>],
@@ -6864,8 +7140,16 @@ fn collect_class_fields_inner_impl(
             }
         });
         if let Some(ft) = field_type {
+            // A function the class defines for a field its parent lets go unset.
+            let fills_inherited = || field.annotation_type_raw.is_none()
+                && field.annotation_text.is_none()
+                && matches!(ft, ValueType::Function(_) | ValueType::FunctionSig(_))
+                && result.iter().any(|(n, ty, omittable)| n == name && (*omittable || ty.contains_nil()));
+            let omittable = field.lateinit
+                || ir.omittable_functions.contains(&(table_idx, name.clone()))
+                || fills_inherited();
             result.retain(|(n, _, _)| n != name);
-            result.push((name.clone(), ft, field.lateinit));
+            result.push((name.clone(), ft, omittable));
         }
     }
 }
