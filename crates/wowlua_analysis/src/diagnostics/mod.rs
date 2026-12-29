@@ -74,6 +74,7 @@ pub use destructure_arity::body_return_count;
 use lsp_types::DiagnosticSeverity;
 
 use crate::analysis::{AnalysisResult, NarrowTarget, StructuralMismatchDetail};
+use crate::analysis::type_arguments::TypeArgsMismatch;
 use crate::syntax::SyntaxNode;
 use crate::syntax::stack::ensure_sufficient_stack;
 use crate::syntax::tree::{ParseErrorKind, SyntaxTree};
@@ -259,6 +260,18 @@ pub fn append_structural_details_suffix(
     analysis: &AnalysisResult,
     details: &[StructuralMismatchDetail],
 ) {
+    // A game class has hundreds of members.
+    append_field_details(message, analysis, details, MAX_MISSING_FIELDS_NAMED);
+}
+
+/// The fields a type arg lacks or types differently: not all of them for a widget class,
+/// which may lack a hundred.
+fn append_type_arg_details_suffix(message: &mut String, analysis: &AnalysisResult, mismatch: &TypeArgsMismatch) {
+    append_field_details(message, analysis, &mismatch.fields, 10);
+}
+
+/// Name the fields of `details`, at most `max_missing` missing ones.
+fn append_field_details(message: &mut String, analysis: &AnalysisResult, details: &[StructuralMismatchDetail], max_missing: usize) {
     let mut missing = Vec::new();
     let mut wrong = Vec::new();
     for d in details {
@@ -271,14 +284,12 @@ pub fn append_structural_details_suffix(
     }
     if !missing.is_empty() {
         missing.sort_unstable();
-        // A game class has hundreds of members.
-        let unnamed = missing.len().saturating_sub(MAX_MISSING_FIELDS_NAMED);
         message.push_str(&format!("; missing field{}: {}",
             if missing.len() > 1 { "s" } else { "" },
-            missing.iter().take(MAX_MISSING_FIELDS_NAMED).map(|f| format!("'{}'", f)).collect::<Vec<_>>().join(", "),
+            missing.iter().take(max_missing).map(|f| format!("'{}'", f)).collect::<Vec<_>>().join(", "),
         ));
-        if unnamed > 0 {
-            message.push_str(&format!(" and {unnamed} more"));
+        if missing.len() > max_missing {
+            message.push_str(&format!(" and {} more", missing.len() - max_missing));
         }
     }
     if !wrong.is_empty() {
@@ -365,6 +376,15 @@ fn mismatched_elements(analysis: &AnalysisResult, actual: &ValueType, expected: 
         .map(|(i, ty)| (i, ty, element.clone()))
         .take(MAX_MISMATCH_ELEMENTS)
         .collect()
+}
+
+/// The declared and actual generic class of a type args mismatch, with their args.
+fn type_args_texts(analysis: &AnalysisResult, mismatch: &TypeArgsMismatch, actual: &ValueType, actual_args: &[ValueType]) -> (String, String) {
+    let text = |class: &ValueType, args: &[ValueType]| {
+        let args: Vec<String> = args.iter().map(|arg| analysis.format_value_type_depth(arg, 1)).collect();
+        format!("{}<{}>", analysis.format_value_type_depth(class, 1), args.join(", "))
+    };
+    (text(&ValueType::Table(Some(mismatch.class)), &mismatch.args), text(&actual.strip_nil(), actual_args))
 }
 
 pub fn append_structural_mismatch_suffix(

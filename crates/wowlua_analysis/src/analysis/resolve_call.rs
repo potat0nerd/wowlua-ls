@@ -713,7 +713,7 @@ impl<'a> Analysis<'a> {
             args, arg_ranges, func_idx, &func_args, &param_annotations, self_offset,
             matching_overload, overload_self_offset, &ambiguous_overload_ret_type,
             projected_f_idx, &generic_subs, &generic_arg_indices, &substitutable_generic_names,
-            &array_bound_generics,
+            &array_bound_generics, &class_type_param_subs,
         );
 
         // Build per-call generic bindings with arg source ranges
@@ -1398,6 +1398,7 @@ impl<'a> Analysis<'a> {
         generic_arg_indices: &HashMap<String, usize>,
         substitutable_generic_names: &HashSet<String>,
         array_bound_generics: &HashSet<String>,
+        class_type_param_subs: &HashMap<String, ValueType>,
     ) -> Vec<ResolvedCallArg> {
         let mut resolved_call_args: Vec<ResolvedCallArg> = Vec::new();
         for (i, arg_expr_id) in args.iter().enumerate() {
@@ -1563,13 +1564,15 @@ impl<'a> Analysis<'a> {
             if let Some(&(start, end)) = arg_ranges.get(i) {
                 let actual_type_args = self.get_expr_type_args(*arg_expr_id);
                 // A table literal has none of its own; what it holds is typed by these.
-                let expected_parameterized = if actual_type_args.is_empty() && !matches!(self.expr(*arg_expr_id), Expr::TableConstructor(_)) {
-                    Vec::new()
+                // `param_annotations` aren't those of an overload the call matches.
+                let compared = if actual_type_args.is_empty() {
+                    matches!(self.expr(*arg_expr_id), Expr::TableConstructor(_))
                 } else {
-                    param_annotations.get(i + self_offset)
-                        .map(|ann| self.param_parameterized_constraints(ann, generic_subs))
-                        .unwrap_or_default()
+                    matching_overload.is_none()
                 };
+                let expected_parameterized = param_annotations.get(i + self_offset).filter(|_| compared)
+                    .map(|ann| self.param_class_args(ann, func_idx, class_type_param_subs))
+                    .unwrap_or_default();
                 // A trailing call/`...` argument that is followed by another *named*
                 // parameter may fan its (possibly multiple) values out across those
                 // later params, leaving them conspicuously unhinted — so a lone `a:`
@@ -1604,47 +1607,52 @@ impl<'a> Analysis<'a> {
         }
     }
 
-    /// Resolve a `keyof X` target name to its tables: `KEYOF_SELF_TARGET` via
-    /// `receiver`, a generic name via `generic_subs`, else a bare class name via the
+    /// Resolve a `keyof X` target name to what gives its keys: `KEYOF_SELF_TARGET` via
+    /// `receiver`, a generic name via `generic_subs` (of which the receiver's type args
+    /// bind `receiver_subs`), else a bare class name via the
     /// local/external class tables. The shared head of `flatten_keyof` and
-    /// `keyof_target_tables`.
-    fn resolve_keyof_target_tables(
+    /// `keyof_targets`.
+    fn resolve_keyof_target(
         &self,
         target: &str,
         receiver: Option<TableIndex>,
         generic_subs: &HashMap<String, ValueType>,
-    ) -> Option<Vec<TableIndex>> {
+        receiver_subs: &HashMap<String, ValueType>,
+    ) -> Option<Vec<KeyofSource>> {
         if target == crate::annotations::KEYOF_SELF_TARGET {
-            receiver.map(|idx| vec![idx])
-        } else if let Some(tables) = generic_subs.get(target).and_then(ValueType::keyof_tables) {
-            Some(tables)
+            receiver.map(|idx| vec![KeyofSource::Table(idx)])
+        } else if let Some(sources) = generic_subs.get(target)
+            .and_then(|bound| bound.keyof_sources(receiver_subs.get(target) == Some(bound)))
+        {
+            Some(sources)
         } else {
-            self.ir.classes.get(target).or_else(|| self.ir.ext.classes.get(target)).map(|&idx| vec![idx])
+            self.ir.classes.get(target).or_else(|| self.ir.ext.classes.get(target)).map(|&idx| vec![KeyofSource::Table(idx)])
         }
     }
 
-    /// The tables a `keyof X` type (possibly nested in a `Union`/`Intersection`)
+    /// What a `keyof X` type (possibly nested in a `Union`/`Intersection`)
     /// resolves to — the go-to-definition target, *without* building the
     /// key-string union that `flatten_keyof` produces. Returns the first resolvable
     /// `keyof` target found.
-    fn keyof_target_tables(
+    fn keyof_targets(
         &self,
         vt: &ValueType,
         receiver: Option<TableIndex>,
         generic_subs: &HashMap<String, ValueType>,
-    ) -> Option<Vec<TableIndex>> {
+        receiver_subs: &HashMap<String, ValueType>,
+    ) -> Option<Vec<KeyofSource>> {
         match vt {
-            ValueType::KeyOf(target) => self.resolve_keyof_target_tables(target, receiver, generic_subs),
+            ValueType::KeyOf(target) => self.resolve_keyof_target(target, receiver, generic_subs, receiver_subs),
             ValueType::Intersection(members) | ValueType::Union(members) => members
                 .iter()
-                .find_map(|m| self.keyof_target_tables(m, receiver, generic_subs)),
+                .find_map(|m| self.keyof_targets(m, receiver, generic_subs, receiver_subs)),
             _ => None,
         }
     }
 
     /// Replace every `keyof X` in `vt` with a union of `X`'s key string-literals,
     /// resolving `self` via `receiver` and generic names via `generic_subs` (and a
-    /// bare class name via the class tables). Records the resolved target tables in
+    /// bare class name via the class tables). Records the resolved targets in
     /// `target_out` for the go-to-definition / hover path. An unresolvable target
     /// degrades to plain `string` so no false type-mismatch is reported.
     fn flatten_keyof(
@@ -1652,27 +1660,28 @@ impl<'a> Analysis<'a> {
         vt: ValueType,
         receiver: Option<TableIndex>,
         generic_subs: &HashMap<String, ValueType>,
-        target_out: &mut Option<Vec<TableIndex>>,
+        receiver_subs: &HashMap<String, ValueType>,
+        target_out: &mut Option<Vec<KeyofSource>>,
     ) -> ValueType {
         match vt {
             ValueType::KeyOf(target) => {
-                match self.resolve_keyof_target_tables(&target, receiver, generic_subs) {
-                    Some(tables) => {
-                        let keys = self.ir.keyof_key_names(&tables).into_iter()
+                match self.resolve_keyof_target(&target, receiver, generic_subs, receiver_subs) {
+                    Some(sources) => {
+                        let keys = self.ir.keyof_key_names(&sources).into_iter()
                             .map(|name| ValueType::String(Some(name)))
-                            .chain(self.ir.keyof_index_types(&tables))
+                            .chain(self.ir.keyof_index_types(&sources))
                             .collect();
-                        *target_out = Some(tables);
+                        *target_out = Some(sources);
                         ValueType::Union(keys)
                     }
                     None => ValueType::String(None),
                 }
             }
             ValueType::Intersection(members) => ValueType::Intersection(
-                members.into_iter().map(|m| self.flatten_keyof(m, receiver, generic_subs, target_out)).collect(),
+                members.into_iter().map(|m| self.flatten_keyof(m, receiver, generic_subs, receiver_subs, target_out)).collect(),
             ),
             ValueType::Union(members) => ValueType::Union(
-                members.into_iter().map(|m| self.flatten_keyof(m, receiver, generic_subs, target_out)).collect(),
+                members.into_iter().map(|m| self.flatten_keyof(m, receiver, generic_subs, receiver_subs, target_out)).collect(),
             ),
             other => other,
         }
@@ -1750,13 +1759,13 @@ impl<'a> Analysis<'a> {
         // machinery, and each keyof arg's resolved target table is remembered for
         // go-to-definition / hover on the string literal.
         let mut resolved_call_args = resolved_call_args;
-        let mut keyof_arg_targets: HashMap<usize, Vec<TableIndex>> = HashMap::default();
+        let mut keyof_arg_targets: HashMap<usize, Vec<KeyofSource>> = HashMap::default();
         for (i, arg) in resolved_call_args.iter_mut().enumerate() {
             if arg.expected_type.as_ref().is_some_and(Self::type_contains_keyof)
                 && let Some(et) = arg.expected_type.take()
             {
                 let mut target = None;
-                let flat = self.flatten_keyof(et, receiver_table_idx, &*generic_subs, &mut target);
+                let flat = self.flatten_keyof(et, receiver_table_idx, &*generic_subs, class_type_param_subs, &mut target);
                 if let Some(t) = target { keyof_arg_targets.insert(i, t); }
                 arg.expected_type = Some(flat);
             }
@@ -2197,14 +2206,14 @@ impl<'a> Analysis<'a> {
 
     /// The copy of `built`, named after its builder class, without the name.
     fn nameless_built_type(&mut self, built: TableIndex) -> TableIndex {
-        if let Some(&nameless) = self.nameless_built.get(&built) {
+        if let Some(&nameless) = self.ir.nameless_built.get(&built) {
             return nameless;
         }
         let table = self.table(built);
         let (fields, parent_classes) = (table.fields.clone(), table.parent_classes.clone());
         let nameless = TableIndex(self.ir.tables.len());
         self.ir.tables.push(TableInfo { fields, parent_classes, ..Default::default() });
-        self.nameless_built.insert(built, nameless);
+        self.ir.nameless_built.insert(built, nameless);
         if let Some(from) = self.built_from.get(&built).cloned() {
             self.built_from.insert(nameless, from);
         }
@@ -3592,7 +3601,7 @@ impl<'a> Analysis<'a> {
             let off = usize::from(o.params.first().is_some_and(|p| p.name == "self"));
             if let Some(param) = o.params.get(callback_arg_idx + off)
                 && let Some(typ) = &param.typ
-                && let Some(&[target]) = self.keyof_target_tables(typ, method_receiver, generic_subs).as_deref()
+                && let Some(&[KeyofSource::Table(target)]) = self.keyof_targets(typ, method_receiver, generic_subs, &HashMap::default()).as_deref()
             {
                 return Some(target);
             }
@@ -4449,12 +4458,13 @@ impl<'a> Analysis<'a> {
         }
     }
 
-    /// Type the fields a `setmetatable` instance holds itself (`self.items = {}` on
-    /// `local self = setmetatable({}, C)`) by the fields its `__index` class declares
-    /// (an author's type, not one the workspace scan gave this very write), as a
-    /// write through the class is: the instance reads its own field, which would
-    /// otherwise shadow the declaration with its value's type.
-    fn adopt_declared_field_types(&mut self, tbl_idx: TableIndex) {
+    /// Type the fields a `setmetatable` instance or a call's object holds itself
+    /// (`self.items = {}` on `local self = setmetatable({}, C)`, `function made.f() end`
+    /// on `local made = Make()`) by the fields its class declares (an author's type, not
+    /// one the workspace scan gave this very write), as a write through the class is:
+    /// the instance reads its own field, which would otherwise shadow the declaration
+    /// with its value's type.
+    pub(super) fn adopt_declared_field_types(&mut self, tbl_idx: TableIndex) {
         let Some(index_idx) = self.ir.tables[tbl_idx.val()].metatable_index else { return };
         let declared: Vec<(String, FieldInfo)> = self.ir.tables[tbl_idx.val()].fields.iter()
             .filter(|(_, fi)| fi.annotation.is_none() && fi.annotation_type_raw.is_none())
@@ -4465,7 +4475,10 @@ impl<'a> Analysis<'a> {
             })
             .collect();
         for (name, decl) in declared {
-            if let Some(fi) = self.ir.tables[tbl_idx.val()].fields.get_mut(&name) {
+            let written = self.ir.tables[tbl_idx.val()].fields[&name].expr;
+            if matches!(self.ir.expr(written), Expr::FunctionDef(_)) {
+                self.ir.replaced_declarations.entry((tbl_idx, name)).or_insert(decl);
+            } else if let Some(fi) = self.ir.tables[tbl_idx.val()].fields.get_mut(&name) {
                 fi.annotation = decl.annotation;
                 fi.annotation_text = decl.annotation_text;
                 fi.annotation_type_raw = decl.annotation_type_raw;
@@ -5157,17 +5170,37 @@ impl<'a> Analysis<'a> {
         subs
     }
 
-    /// Extract parameterized class constraints from a raw parameter annotation.
-    /// For each `Class<...>` form (directly, as a union member, or as either's
-    /// `Class<...>!`), resolve the
-    /// class name to its table index and resolve+substitute its type arguments.
-    /// Builtin parameterized forms (`table<K,V>`, `expression<C,R>`, etc.) and
-    /// non-class names are skipped. Used for generic type-argument variance checks.
-    fn param_parameterized_constraints(
+    /// The generic classes a parameter of `func_idx` declares (`declared_class_args`), for
+    /// a call through a receiver binding `class_subs`. An arg naming a generic the call
+    /// binds from its arguments is `any`: what one argument binds says little about
+    /// what another may be.
+    fn param_class_args(
         &mut self,
         ann: &crate::annotations::AnnotationType,
-        generic_subs: &HashMap<String, ValueType>,
-    ) -> Vec<(TableIndex, Vec<ValueType>)> {
+        func_idx: FunctionIndex,
+        class_subs: &HashMap<String, ValueType>,
+    ) -> DeclaredClassArgs {
+        let generics = self.func(func_idx).generic_constraints_raw.clone();
+        let mut declared = self.declared_class_args(ann, &generics);
+        for arg in declared.classes.iter_mut().flat_map(|(_, args)| args) {
+            if !class_subs.is_empty() {
+                *arg = self.substitute_generics_deep(arg, class_subs);
+            }
+            if self.ir.names_type_variable(arg, &|_| true) {
+                *arg = ValueType::Any;
+            }
+        }
+        declared
+    }
+
+    /// The generic classes an annotation declares with type args (directly, as a union
+    /// member, or as either's `Class<...>!`), each with its args resolved, and the other
+    /// members of the union. What a value's own type args are checked against.
+    pub(super) fn declared_class_args(
+        &mut self,
+        ann: &crate::annotations::AnnotationType,
+        generics: &[(String, Option<String>)],
+    ) -> DeclaredClassArgs {
         use crate::annotations::AnnotationType;
         fn non_nil(ann: &AnnotationType) -> &AnnotationType {
             match ann {
@@ -5179,22 +5212,26 @@ impl<'a> Analysis<'a> {
             AnnotationType::Union(m) => m.iter().map(non_nil).collect(),
             other => vec![other],
         };
-        let mut out = Vec::new();
-        for m in members {
-            if let AnnotationType::Parameterized(name, args) = m {
-                let Some(&table_idx) = self.ir.classes.get(name)
-                    .or_else(|| self.ir.ext.classes.get(name)) else { continue };
-                let resolved: Vec<ValueType> = args.iter()
-                    .map(|a| {
-                        let vt = self.resolve_annotation_type(a).unwrap_or(ValueType::Any);
-                        if generic_subs.is_empty() { vt }
-                        else { self.substitute_generics_deep(&vt, generic_subs) }
-                    })
+        let mut declared = DeclaredClassArgs::default();
+        let mut others = Vec::new();
+        for member in members {
+            if let AnnotationType::Parameterized(name, args) = member
+                && let Some(&table_idx) = self.ir.classes.get(name).or_else(|| self.ir.ext.classes.get(name))
+            {
+                let args = args.iter()
+                    .map(|a| self.resolve_annotation_type_mut_gen(a, generics).unwrap_or(ValueType::Any))
                     .collect();
-                out.push((table_idx, resolved));
+                declared.classes.push((table_idx, args));
+            } else {
+                others.push(member);
             }
         }
-        out
+        if !declared.classes.is_empty() {
+            declared.others = others.into_iter()
+                .map(|a| self.resolve_annotation_type_mut_gen(a, generics).unwrap_or(ValueType::Any))
+                .collect();
+        }
+        declared
     }
 
     pub(super) fn get_expr_type_args(&mut self, expr_id: ExprId) -> Vec<ValueType> {
@@ -5409,7 +5446,7 @@ impl<'a> Analysis<'a> {
         for member in &members {
             let ValueType::Table(Some(idx)) = member else { continue };
             for earlier in self.earlier_built(*idx) {
-                superseded.extend(self.nameless_built.get(&earlier));
+                superseded.extend(self.ir.nameless_built.get(&earlier));
                 superseded.insert(earlier);
             }
         }
@@ -6611,7 +6648,7 @@ impl<'a> Analysis<'a> {
     /// takes: none through a union of classes, any of which may take the value, nor where
     /// it is a class's type parameter.
     fn written_field_hint(&self, root: Option<SymbolIndex>, table_idx: TableIndex, field: &str) -> Option<ValueType> {
-        let expected = self.ir.get_field(table_idx, field)?.annotation.as_ref()?;
+        let expected = self.ir.declared_field(table_idx, field)?.annotation.as_ref()?;
         let through_union = root.is_some_and(|sym| self.sym(sym).versions.iter().any(|ver| {
             matches!(&ver.resolved_type, Some(ValueType::Union(members))
                 if members.iter().filter(|m| matches!(m, ValueType::Table(Some(_)))).count() > 1)

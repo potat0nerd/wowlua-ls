@@ -499,6 +499,10 @@ pub struct TableShape {
     /// run-time keys — read so in other files too. Runtime-only, like `value_type`.
     #[serde(skip)]
     pub closed: bool,
+    /// The type a builder's calls built (`@builds-field`): as a class's type argument,
+    /// its fields are all the keys of `keyof` it. Runtime-only, like `value_type`.
+    #[serde(skip)]
+    pub built: bool,
     /// The container's elements are typed by what its file writes there under various
     /// keys, not by an author. Runtime-only, like `value_type`.
     #[serde(skip)]
@@ -546,7 +550,7 @@ impl TableShape {
     ) -> Self {
         fields.sort_by(|a, b| a.0.cmp(&b.0));
         field_defs.sort_by(|a, b| a.0.cmp(&b.0));
-        TableShape { fields, field_defs, value_type: None, key_type: None, closed: false, filled: false, elements_by_key: None, call: None, instance_of: None }
+        TableShape { fields, field_defs, value_type: None, key_type: None, closed: false, built: false, filled: false, elements_by_key: None, call: None, instance_of: None }
     }
 
     /// The shape standing for `class<type_args>`.
@@ -1233,18 +1237,23 @@ impl ValueType {
         }
     }
 
-    /// The tables whose fields are the keys of `keyof` this type: a table, or each
-    /// member of an intersection of tables. `None` where a member isn't one, whose
-    /// keys aren't known.
-    pub fn keyof_tables(&self) -> Option<Vec<TableIndex>> {
+    /// What gives the keys of `keyof` this type: a table, or each member of an
+    /// intersection of tables. `None` where the keys of a member aren't known: one that
+    /// isn't a table, or a value another file built, which code fills in ways the shape
+    /// it is carried as doesn't show (a helper it is passed to, a metatable). Not a value
+    /// is a [`TableShape::built`] shape in a `type_arg` of the call's receiver
+    /// (`Query<Row & built>`); one an argument binds is a row (`built[]`).
+    pub fn keyof_sources(&self, type_arg: bool) -> Option<Vec<KeyofSource>> {
         match self {
-            ValueType::Table(Some(idx)) => Some(vec![*idx]),
-            ValueType::Intersection(members) => members.iter()
-                .map(|member| match member {
-                    ValueType::Table(Some(idx)) => Some(*idx),
-                    _ => None,
-                })
-                .collect(),
+            ValueType::Table(Some(idx)) => Some(vec![KeyofSource::Table(*idx)]),
+            ValueType::TableShape(shape) => match &shape.instance_of {
+                Some(instance) => Some(vec![KeyofSource::Table(instance.class)]),
+                None => (type_arg && shape.built).then(|| vec![KeyofSource::Shape(shape.clone())]),
+            },
+            ValueType::Intersection(members) => {
+                let sources: Option<Vec<_>> = members.iter().map(|m| m.keyof_sources(type_arg)).collect();
+                Some(sources?.into_iter().flatten().collect())
+            }
             _ => None,
         }
     }
@@ -2011,6 +2020,23 @@ pub struct FieldInfo {
 }
 
 impl FieldInfo {
+    /// The public, undeclared field the write of `expr` at `def_range` gives a table.
+    pub fn written(expr: ExprId, def_range: Option<(u32, u32)>) -> Self {
+        FieldInfo {
+            expr,
+            extra_exprs: Vec::new(),
+            visibility: crate::annotations::Visibility::Public,
+            annotation: None,
+            annotation_text: None,
+            annotation_type_raw: None,
+            lateinit: false,
+            def_range,
+            flavor_guard: 0,
+            description: None,
+            from_scan: false,
+        }
+    }
+
     /// The field's annotation is the type the workspace scan inferred from its
     /// writes, not an author's (`@field`, `---@type`).
     pub fn scan_inferred(&self) -> bool {
@@ -2211,7 +2237,8 @@ pub struct FieldAssignment {
     pub had_annotation_at_build: bool,
     pub lateinit: bool,
     pub in_constructor: bool,
-    pub in_function: bool,
+    /// Written at file level on the class's own table: a static field of the class.
+    pub is_static: bool,
     pub is_method_def: bool,
 }
 
@@ -2284,11 +2311,12 @@ pub struct DeferredFieldMixin {
     pub call: ExprId,
 }
 
-/// Records a field assignment on a variable whose class table isn't known during Phase 1
-/// (e.g. `obj.field = expr` where obj's type comes from a function return). Resolved
-/// after the Phase 2 fixpoint when the symbol's type is available.
+/// A write of a field, `root.field = value` or `function root.field() end`, as the
+/// build read it. What it means is decided where it is placed on the table `root` holds
+/// (`Analysis::place_field_write`): at once where the build knows that table, after the
+/// Phase 2 fixpoint where only resolution does (`obj` a call's result).
 #[derive(Debug)]
-pub struct DeferredFieldAssignment {
+pub struct FieldWrite {
     pub root_name: String,
     pub field_name: String,
     pub expr_id: ExprId,
@@ -2296,13 +2324,23 @@ pub struct DeferredFieldAssignment {
     pub block_stmt_index: u32,
     pub ident_start: u32,
     pub ident_end: u32,
+    pub expr_start: u32,
+    pub expr_end: u32,
+    /// The type the write's `---@type` gives it, where it resolves, and its text.
     pub inline_annotation: Option<ValueType>,
     pub inline_annotation_text: Option<String>,
     pub inline_type_raw: Option<crate::annotations::AnnotationType>,
     pub inline_is_lateinit: bool,
-    pub expr_start: u32,
-    pub expr_end: u32,
+    /// The visibility written on it: `Public` when none is.
+    pub visibility: crate::annotations::Visibility,
+    /// The flavors the value stands for, and whether `@flavor-narrows` says so.
+    pub flavor_guard: u8,
+    pub flavor_annotated: bool,
+    /// A function is defined there: `function t.f() end`, `t.f = function() end`.
     pub is_method_def: bool,
+    /// Written through one of the values the variable's type may have (a call's result, a
+    /// `---@type Widget`) rather than on the table the variable names (`names_own_table`).
+    pub on_value: bool,
     /// Version of the receiver symbol current at the write site, captured at build
     /// time (when statements before the write have created their versions but
     /// later ones have not). Resolve-time `version_for_scope` instead returns the
@@ -2316,6 +2354,8 @@ pub struct DeferredFieldAssignment {
     pub bracket_key: bool,
     /// Written inside a function body rather than at file level.
     pub in_function: bool,
+    /// The class whose constructor it is written in.
+    pub constructor_of: Option<TableIndex>,
 }
 
 #[derive(Debug, Clone)]
@@ -2368,10 +2408,27 @@ pub struct CallResolution {
     /// those callers before repurposing this field.
     pub receiver_table_idx: Option<TableIndex>,
     /// For arguments whose parameter type is (or contains) `keyof X`, the resolved
-    /// target tables keyed by 0-based argument index (excluding `self`). Populated in
+    /// targets keyed by 0-based argument index (excluding `self`). Populated in
     /// `record_call_resolution` when the keyof is flattened to its key union, so
     /// go-to-definition and hover on the string literal can jump to the named field.
-    pub keyof_arg_targets: crate::collections::HashMap<usize, Vec<TableIndex>>,
+    pub keyof_arg_targets: crate::collections::HashMap<usize, Vec<KeyofSource>>,
+}
+
+/// A table `keyof X` reads keys from: `X`, or a member of an intersection `X` is.
+#[derive(Debug, Clone)]
+pub enum KeyofSource {
+    Table(TableIndex),
+    /// A type another file's builder built (`TableShape::built`).
+    Shape(Arc<TableShape>),
+}
+
+impl KeyofSource {
+    pub fn table(&self) -> Option<TableIndex> {
+        match self {
+            KeyofSource::Table(idx) => Some(*idx),
+            KeyofSource::Shape(_) => None,
+        }
+    }
 }
 
 impl CallResolution {
@@ -2393,20 +2450,30 @@ impl CallResolution {
     /// generic constraint at this call site:
     /// - `keyof self` returns `receiver_table_idx` (populated for method calls only)
     /// - `keyof T` looks up T's binding in `generic_subs`
-    ///   (`ValueType::keyof_tables`)
+    ///   (`ValueType::keyof_sources`)
     ///
     /// Returns `None` when the target isn't bound to tables — which the
     /// keyof check sites (validation, completion, references) treat as
     /// "no constraint to enforce" (graceful no-op).
-    pub fn resolve_keyof_target(&self, ref_name: &str) -> Option<Vec<TableIndex>> {
+    pub fn resolve_keyof_target(&self, ref_name: &str) -> Option<Vec<KeyofSource>> {
         if ref_name == crate::annotations::KEYOF_SELF_TARGET {
-            self.receiver_table_idx.map(|idx| vec![idx])
+            self.receiver_table_idx.map(|idx| vec![KeyofSource::Table(idx)])
         } else {
             self.generic_subs.iter()
                 .find(|(n, _, _)| n == ref_name)
-                .and_then(|(_, vt, _)| vt.keyof_tables())
+                .and_then(|(_, vt, _)| vt.keyof_sources(self.receiver_param_subs.get(ref_name) == Some(vt)))
         }
     }
+}
+
+/// The generic classes an annotation declares with type args (`Query<Row>|table`), which
+/// their `ValueType` doesn't hold.
+#[derive(Debug, Clone, Default)]
+pub struct DeclaredClassArgs {
+    /// Each class with its args resolved.
+    pub classes: Vec<(TableIndex, Vec<ValueType>)>,
+    /// The annotation's other union members, where it has a class above.
+    pub others: Vec<ValueType>,
 }
 
 #[derive(Debug, Clone)]
@@ -2422,10 +2489,9 @@ pub struct ResolvedCallArg {
     /// (e.g. the `[boolean]` in `Schema<boolean>`). Empty when the argument has
     /// no tracked type arguments. Used for generic-argument variance checking.
     pub actual_type_args: Vec<ValueType>,
-    /// Parameterized class constraints from the raw parameter annotation: each
-    /// `(class_table_idx, resolved_type_args)` for a `Class<...>` annotation
-    /// (directly or as a union member). Empty for non-parameterized params.
-    pub expected_parameterized: Vec<(TableIndex, Vec<ValueType>)>,
+    /// The generic classes the parameter's annotation declares with type args. Empty
+    /// for non-parameterized params.
+    pub expected_parameterized: DeclaredClassArgs,
     /// Skip the parameter-name inlay hint for this argument. Set for a trailing
     /// call/`...` argument that is followed by at least one more *named* parameter:
     /// its (possibly multiple) return values may fan out across those later params,

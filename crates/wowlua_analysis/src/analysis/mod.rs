@@ -17,6 +17,8 @@ pub mod layered_map;
 pub mod upvalues;
 pub mod overrides;
 pub mod declared_functions;
+pub mod field_writes;
+pub mod type_arguments;
 
 #[cfg(test)]
 mod proptests;
@@ -908,6 +910,9 @@ pub struct Ir {
     pub table_ranges: HashMap<(u32, u32), TableIndex>,
     /// Per-file overlay: user-added fields on external tables (indices >= EXT_BASE).
     pub overlay_fields: HashMap<TableIndex, HashMap<String, FieldInfo>>,
+    /// The nameless copy of each built table named after its builder class, which is
+    /// what `built` in a `@return` type is there (`Analysis::built_generic_type`).
+    pub nameless_built: HashMap<TableIndex, TableIndex>,
     /// Bracket-keyed field pairs `[key_expr] = value_expr` from table constructors.
     /// Stored per-table for deferred `table<K, V>` type inference in Phase 2.
     pub bracket_key_fields: HashMap<TableIndex, Vec<(ExprId, ExprId)>>,
@@ -968,9 +973,12 @@ pub struct Ir {
     pub class_def_symbols: HashMap<SymbolIndex, TableIndex>,
     /// Fields declared as ones an instance may leave unset (`---@field f? fun()`)
     /// whose type a function defined on the class's own table replaced
-    /// (`define_function_field`): a table literal passed for the class needn't have
+    /// (`place_function`): a table literal passed for the class needn't have
     /// them.
     pub omittable_functions: HashSet<(TableIndex, String)>,
+    /// The declarations of the fields functions this file defines on them took the place
+    /// of (`place_function`), for what is written there later.
+    pub replaced_declarations: HashMap<(TableIndex, String), FieldInfo>,
     /// Symbols that are function parameters (from `Function.args`). Used by
     /// `is_open_literal_union_symbol` to restrict open-contract semantics to
     /// `@param` annotations (an open contract: caller can pass unlisted values),
@@ -1073,6 +1081,9 @@ pub struct Ir {
     /// the query side (`get_type_args_for_expr`). Only for display: the fixpoint
     /// recomputes them, since the receiver's args may still refine.
     pub bound_field_type_args: HashMap<ExprId, Vec<ValueType>>,
+    /// The generic classes each return slot of the file's functions declares with type
+    /// args (`---@return Query<Row>`), with the args resolved.
+    pub returned_class_args: HashMap<(FunctionIndex, usize), DeclaredClassArgs>,
     /// Calls whose object a `@narrows-arg` call changes in place (`local f =
     /// CreateFrame(...)` + `Mixin(f, M)`, or `t.f = CreateFrame(...)` +
     /// `Mixin(t.f, M)`), by the call's start: the last such call, whose type is
@@ -2577,18 +2588,16 @@ impl Ir {
 
     pub(super) fn find_table_for_symbol(&self, root_name: &str, scope_idx: ScopeIndex) -> Option<TableIndex> {
         let symbol_idx = self.get_symbol(&SymbolIdentifier::Name(root_name.to_string()), scope_idx)?;
-        let ver_idx = self.version_for_scope(symbol_idx, scope_idx);
-        let ver = &self.sym(symbol_idx).versions[ver_idx];
-        if let Some(type_source) = ver.type_source
-            && let Some(idx) = self.find_table_index(type_source) {
-                return Some(idx);
-        }
+        self.version_table(&self.sym(symbol_idx).versions[self.version_for_scope(symbol_idx, scope_idx)])
+    }
+
+    fn version_table(&self, ver: &SymbolVersion) -> Option<TableIndex> {
         // Fallback: resolved_type (available during Phase 2 fixpoint loop,
         // handles field-chain-derived locals like `local x = ns.Data.NPCs`)
-        match &ver.resolved_type {
-            Some(ValueType::Table(Some(idx))) => Some(*idx),
+        ver.type_source.and_then(|e| self.find_table_index(e)).or(match ver.resolved_type {
+            Some(ValueType::Table(idx)) => idx,
             _ => None,
-        }
+        })
     }
 
     /// Whether every workspace definition of the global `name` is in this file.
@@ -2616,16 +2625,21 @@ impl Ir {
 
     fn find_receiver_table(&self, root_name: &str, scope_idx: ScopeIndex, follow_declared: bool) -> Option<TableIndex> {
         let symbol_idx = self.get_symbol(&SymbolIdentifier::Name(root_name.to_string()), scope_idx)?;
+        self.variable_receiver_table(root_name, symbol_idx, self.version_for_scope(symbol_idx, scope_idx), follow_declared)
+    }
+
+    /// [`Self::find_receiver_table`] for `version` of the variable `symbol_idx`, named `name`.
+    pub(super) fn variable_receiver_table(&self, name: &str, symbol_idx: SymbolIndex, version: usize, follow_declared: bool) -> Option<TableIndex> {
         // A global only this file defines, not yet assigned where the write is built
         // (an event handler initializes it): its workspace table is a copy of this
         // file's own value, so the write waits for the fixpoint, which reaches that.
-        if symbol_idx.is_external() && self.defines_global_alone(root_name) {
+        if symbol_idx.is_external() && self.defines_global_alone(name) {
             return None;
         }
-        let ver = &self.sym(symbol_idx).versions[self.version_for_scope(symbol_idx, scope_idx)];
+        let ver = &self.sym(symbol_idx).versions[version];
         ver.type_source
             .and_then(|type_source| self.find_receiver_table_index(type_source, follow_declared, 0))
-            .or_else(|| self.find_table_for_symbol(root_name, scope_idx))
+            .or_else(|| self.version_table(ver))
     }
 
     /// [`Self::find_table_index`] following field reads for
@@ -2634,7 +2648,7 @@ impl Ir {
     /// this file's table for it, the one the fixpoint types the methods' `self` as.
     /// Without `follow_declared`, the receiver's own field resolves only through
     /// its writes, and only to a table of this file.
-    fn find_receiver_table_index(&self, expr_id: ExprId, follow_declared: bool, depth: usize) -> Option<TableIndex> {
+    pub(super) fn find_receiver_table_index(&self, expr_id: ExprId, follow_declared: bool, depth: usize) -> Option<TableIndex> {
         // `ns.A = ns.A` makes a field read its own write.
         if depth > 8 {
             return None;
@@ -3032,7 +3046,7 @@ impl Ir {
     /// Whether `primary` is the table the workspace build holds at a field others
     /// fill (`App.Settings` written `CopyTable(...)` here, its entries elsewhere),
     /// carried in this file beside the file's own writes there (see
-    /// [`Self::container_overlay`]).
+    /// [`Self::overlay_beside_scanned`]).
     pub fn is_container_primary(&self, primary: ExprId) -> bool {
         primary.is_external()
             && !self.is_slot_primary(primary)
@@ -3040,13 +3054,18 @@ impl Ir {
                 if t.is_external() && self.ext.table(*t).class_name.is_none() && !self.ext.table(*t).is_shapeless())
     }
 
-    /// The field `fi` of an external table, as this file's write `rhs` there
-    /// carries it: when the workspace build holds a table others fill there
-    /// ([`Self::is_container_primary`]) and `rhs` isn't a table this file builds, the
-    /// field with `rhs` among its writes, so that the table stands where `rhs`
-    /// says no more than a table.
-    pub(super) fn container_overlay(&self, fi: &FieldInfo, rhs: ExprId) -> Option<FieldInfo> {
-        if fi.annotation.is_some() || fi.annotation_text.is_some() || !self.is_container_primary(fi.expr) || self.find_table_index(rhs).is_some() {
+    /// The field `fi` of an external table with this file's write `rhs` beside the
+    /// workspace's value, where that still counts here: a slot other files type by what
+    /// their files write, which this file's writes type past the scan's value, with the
+    /// other files' ([`Self::write_types_slot`], [`Self::slot_union_exprs`]), or a table
+    /// others fill ([`Self::is_container_primary`]), which stands where `rhs`, no table
+    /// this file builds, says no more than a table (`App.Settings = CopyTable(...)`).
+    pub(super) fn overlay_beside_scanned(&self, fi: &FieldInfo, rhs: ExprId) -> Option<FieldInfo> {
+        let holds_container = || fi.annotation.is_none()
+            && fi.annotation_text.is_none()
+            && self.is_container_primary(fi.expr)
+            && self.find_table_index(rhs).is_none();
+        if !self.write_types_slot(fi, rhs) && !holds_container() {
             return None;
         }
         let mut fi = fi.clone();
@@ -4050,9 +4069,13 @@ impl Ir {
     }
 
     /// The field a write of `field_name` to `table_idx` is checked against: what
-    /// [`Self::get_field`] reads, past a type only another write's `---@type` gave it
+    /// [`Self::get_field`] reads, past a function defined there
+    /// (`Self::replaced_declarations`) and a type only another write's `---@type` gave it
     /// (`Self::cast_fields`).
     pub fn declared_field(&self, table_idx: TableIndex, field_name: &str) -> Option<&FieldInfo> {
+        if let Some(declared) = self.replaced_declarations.get(&(table_idx, field_name.to_string())) {
+            return Some(declared);
+        }
         let is_cast = |owner: TableIndex| self.cast_fields.contains(&(owner, field_name.to_string()));
         let owners = || std::iter::once(table_idx).chain(self.table(table_idx).parent_classes.iter().copied());
         if self.cast_fields.is_empty() || !owners().any(is_cast) {
@@ -4062,7 +4085,8 @@ impl Ir {
             let own = self.table(owner).fields.get(field_name);
             match (is_cast(owner), owner.is_external()) {
                 (true, false) => None,
-                (true, true) => own,
+                // The workspace scan has the type of a write it saw, this one's too.
+                (true, true) => own.filter(|f| !f.from_scan),
                 (false, _) => self.overlay_fields.get(&owner).and_then(|fields| fields.get(field_name)).or(own),
             }
         })
@@ -4365,12 +4389,12 @@ impl Ir {
         names
     }
 
-    /// The tables a `keyof` key set reads fields from: the `tables` themselves, their
+    /// The tables a `keyof` key set reads fields from: those of `sources`, their
     /// ancestors (`parent_classes`, transitively) and `built_table`s, each once.
-    pub fn keyof_source_tables(&self, tables: &[TableIndex]) -> Vec<TableIndex> {
+    pub fn keyof_source_tables(&self, sources: &[KeyofSource]) -> Vec<TableIndex> {
         let mut out = Vec::new();
         let mut visited = HashSet::default();
-        let mut stack = tables.to_vec();
+        let mut stack: Vec<TableIndex> = sources.iter().filter_map(KeyofSource::table).collect();
         while let Some(t) = stack.pop() {
             if !visited.insert(t) { continue; }
             out.push(t);
@@ -4381,11 +4405,11 @@ impl Ir {
         out
     }
 
-    /// The key types of the dictionaries among the `keyof_source_tables` of `tables`
+    /// The key types of the dictionaries among the `keyof_source_tables` of `sources`
     /// (`Config & table<string, number>`): keys they have besides the named fields.
     /// `any` for one the file writes by key (`t[name] = f`) and has yet to type.
-    pub fn keyof_index_types(&self, tables: &[TableIndex]) -> Vec<ValueType> {
-        self.keyof_source_tables(tables).into_iter()
+    pub fn keyof_index_types(&self, sources: &[KeyofSource]) -> Vec<ValueType> {
+        self.keyof_source_tables(sources).into_iter()
             .filter_map(|t| {
                 let written = self.bracket_key_fields.get(&t).is_some_and(|writes| !writes.is_empty());
                 self.table(t).key_type.clone().or_else(|| written.then_some(ValueType::Any))
@@ -4393,13 +4417,18 @@ impl Ir {
             .collect()
     }
 
-    /// The key names `keyof` a type of `tables` yields, sorted: every field name of its
-    /// `keyof_source_tables`, including the fields this file adds to external ones
+    /// The key names `keyof` a type of `sources` yields, sorted: every field name of its
+    /// shapes and `keyof_source_tables`, including the fields this file adds to external ones
     /// (`function addon:Tick()` on a `NewAddon` object lands in `overlay_fields`).
     /// `__`-prefixed names are skipped, as in `collect_class_fields_impl`.
-    pub fn keyof_key_names(&self, tables: &[TableIndex]) -> Vec<String> {
-        let mut names: Vec<String> = self.keyof_source_tables(tables).into_iter()
+    pub fn keyof_key_names(&self, sources: &[KeyofSource]) -> Vec<String> {
+        let shapes = sources.iter().filter_map(|source| match source {
+            KeyofSource::Table(_) => None,
+            KeyofSource::Shape(shape) => Some(shape),
+        });
+        let mut names: Vec<String> = self.keyof_source_tables(sources).into_iter()
             .flat_map(|t| self.table_field_name_set(t))
+            .chain(shapes.flat_map(|shape| shape.fields.iter().map(|(name, _)| name.clone())))
             .filter(|n| !n.starts_with("__"))
             .collect();
         names.sort_unstable();
@@ -4941,6 +4970,32 @@ impl Ir {
     /// Insert a field into the overlay for an external table.
     pub fn insert_overlay_field(&mut self, table_idx: TableIndex, field_name: String, field_info: FieldInfo) {
         self.overlay_fields.entry(table_idx).or_default().insert(field_name, field_info);
+    }
+
+    /// The field `field_name` this file has `table_idx` hold: its own table's, or its
+    /// overlay's of another file's.
+    pub fn file_field(&self, table_idx: TableIndex, field_name: &str) -> Option<&FieldInfo> {
+        if table_idx.is_external() {
+            self.overlay_fields.get(&table_idx)?.get(field_name)
+        } else {
+            self.tables[table_idx.val()].fields.get(field_name)
+        }
+    }
+
+    pub fn file_field_mut(&mut self, table_idx: TableIndex, field_name: &str) -> Option<&mut FieldInfo> {
+        if table_idx.is_external() {
+            self.get_overlay_field_mut(table_idx, field_name)
+        } else {
+            self.tables[table_idx.val()].fields.get_mut(field_name)
+        }
+    }
+
+    pub fn insert_file_field(&mut self, table_idx: TableIndex, field_name: String, field_info: FieldInfo) {
+        if table_idx.is_external() {
+            self.insert_overlay_field(table_idx, field_name, field_info);
+        } else {
+            self.tables[table_idx.val()].fields.insert(field_name, field_info);
+        }
     }
 
     /// Get a mutable reference to an overlay field.
@@ -5978,7 +6033,7 @@ pub struct Analysis<'a> {
     /// functions defined on it since are laid over the copy too
     /// (`overlay_written_functions`).
     pub ctor_overlays: Vec<(TableIndex, ExprId)>,
-    pub deferred_field_assignments: Vec<DeferredFieldAssignment>,
+    pub deferred_field_assignments: Vec<FieldWrite>,
     /// The writes landed on this file's view of an external class through a value
     /// that may hold one object of it — a local (`b.text = v`) or a field
     /// (`M.title.text = v`) — which `split_shared_instance_fields` gives each
@@ -6045,9 +6100,6 @@ pub struct Analysis<'a> {
     /// The builder with the fields of all of several (`Analysis::merge_builders`), by
     /// their built tables.
     merged_builders: HashMap<Vec<TableIndex>, TableIndex>,
-    /// The nameless copy of each built table named after its builder class, which is
-    /// what `built` in a `@return` type is there (`Analysis::built_generic_type`).
-    nameless_built: HashMap<TableIndex, TableIndex>,
     /// Substituted type_args for generic function calls whose return annotation
     /// is `Parameterized("ClassName", [...])`. Populated during call resolution
     /// when generic inference succeeds. Consumed by `get_expr_type_args` to
@@ -6124,9 +6176,6 @@ pub struct Analysis<'a> {
     function_writes: Vec<declared_functions::FunctionWrite>,
     /// The type a function's `...` is declared to hold, by the function's scope.
     vararg_types: HashMap<ScopeIndex, ValueType>,
-    /// The declaration of a field a function this file defines on it took the place of
-    /// (`define_function_field`): its expression and its type.
-    replaced_declarations: HashMap<(TableIndex, String), (ExprId, ValueType)>,
     /// [`Ir::foreign_filled_tables`], as the fixpoint starts.
     foreign_filled_tables: HashSet<TableIndex>,
     /// The (call, argument position) of each argument indexed in `table_call_args`.
@@ -6460,6 +6509,7 @@ impl<'a> Analysis<'a> {
                 boolean_literals: HashMap::default(),
                 table_ranges: HashMap::default(),
                 overlay_fields: HashMap::default(),
+                nameless_built: HashMap::default(),
                 bracket_key_fields: HashMap::default(),
                 enum_call_tables: HashMap::default(),
                 pending_enum_classes: HashMap::default(),
@@ -6477,6 +6527,7 @@ impl<'a> Analysis<'a> {
                 class_table_by_offset: HashMap::default(),
                 class_def_symbols: HashMap::default(),
                 omittable_functions: HashSet::default(),
+                replaced_declarations: HashMap::default(),
                 param_symbols: HashSet::default(),
                 repeated_param_versions: HashMap::default(),
                 inherited_params: HashMap::default(),
@@ -6500,6 +6551,7 @@ impl<'a> Analysis<'a> {
                 instance_calls: HashMap::default(),
                 bound_field_reads: HashMap::default(),
                 bound_field_type_args: HashMap::default(),
+                returned_class_args: HashMap::default(),
                 narrowed_calls: HashMap::default(),
                 narrowing_calls: HashMap::default(),
                 narrowing_candidates: HashSet::default(),
@@ -6596,7 +6648,6 @@ impl<'a> Analysis<'a> {
             built_from: HashMap::default(),
             partly_built: HashMap::default(),
             merged_builders: HashMap::default(),
-            nameless_built: HashMap::default(),
             call_type_args: HashMap::default(),
             untyped_generic_args: HashMap::default(),
             retyped_argument_calls: HashSet::default(),
@@ -6616,7 +6667,6 @@ impl<'a> Analysis<'a> {
             added_elements: HashMap::default(),
             function_writes: Vec::new(),
             vararg_types: HashMap::default(),
-            replaced_declarations: HashMap::default(),
             foreign_filled_tables: HashSet::default(),
             table_arg_calls: HashMap::default(),
             table_fill_calls: HashMap::default(),

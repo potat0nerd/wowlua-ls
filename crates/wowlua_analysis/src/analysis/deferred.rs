@@ -5487,6 +5487,7 @@ fn lift_local_type_to_ext_depth(
                 let field_defs = local_field_defs(ir, *idx, &names, guard.path);
                 let mut shape = crate::types::TableShape::new_with_defs(fields, field_defs);
                 shape.closed = ir.is_closed_record(*idx);
+                shape.built = info.parent_classes.is_empty() && ir.nameless_built.values().any(|built| built == idx);
                 shape.call = call.map(Arc::new);
                 let own = ValueType::TableShape(Arc::new(shape));
                 // A classless call's object (`local Derived = CreateFromMixins(Base)`
