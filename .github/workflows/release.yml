@@ -7,6 +7,11 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      include_macos:
+        description: "Also build macOS binaries (x86_64 & arm64)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -68,12 +73,6 @@ jobs:
             target: aarch64-unknown-linux-gnu
             binary: wowlua_ls
             glibc: "2.17"
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            binary: wowlua_ls
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            binary: wowlua_ls
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             binary: wowlua_ls.exe
@@ -178,8 +177,66 @@ jobs:
           name: editor-binary-${{ matrix.target }}
           path: wowlua_ls-editor-${{ matrix.target }}*
 
+  build-macos:
+    needs: version
+    if: ${{ inputs.include_macos == true }}
+    strategy:
+      matrix:
+        include:
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            binary: wowlua_ls
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            binary: wowlua_ls
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install
+          rustup target add ${{ matrix.target }}
+
+      - name: Set version
+        shell: bash
+        run: |
+          VERSION="${{ needs.version.outputs.cargo_version }}"
+          TABLE='/^\[workspace\.package]/,/^\[/'
+          sed -i.bak "${TABLE}s/^version = \".*\"/version = \"$VERSION\"/" Cargo.toml
+          rm Cargo.toml.bak
+          sed -n "${TABLE}p" Cargo.toml | grep -F "version = \"$VERSION\""
+
+      - name: Build standalone binary (embedded stubs)
+        run: cargo build --target ${{ matrix.target }} --release
+
+      - name: Prepare standalone binary
+        run: cp target/${{ matrix.target }}/release/${{ matrix.binary }} wowlua_ls-${{ matrix.target }}
+
+      - name: Build editor binary (external stubs)
+        run: cargo build --target ${{ matrix.target }} --release --no-default-features
+
+      - name: Prepare editor binary for JetBrains
+        run: cp target/${{ matrix.target }}/release/${{ matrix.binary }} wowlua_ls-editor-${{ matrix.target }}
+
+      - name: Upload standalone binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: binary-${{ matrix.target }}
+          path: wowlua_ls-${{ matrix.target }}
+
+      - name: Upload editor binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: editor-binary-${{ matrix.target }}
+          path: wowlua_ls-editor-${{ matrix.target }}
+
   build-vsix:
-    needs: [version, build]
+    needs: [version, build, build-macos]
+    if: ${{ !cancelled() && needs.version.result == 'success' && needs.build.result == 'success' && (needs.build-macos.result == 'success' || needs.build-macos.result == 'skipped') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -196,6 +253,7 @@ jobs:
       - name: Prepare universal extension
         shell: bash
         run: |
+          shopt -s nullglob
           cd editors/vscode
           mkdir -p server/stubs
           cp ../../stubs/precomputed.bin.zst server/stubs/
@@ -207,8 +265,10 @@ jobs:
             "aarch64-apple-darwin:darwin-arm64:wowlua_ls" \
             "x86_64-pc-windows-msvc:win32-x64:wowlua_ls.exe"; do
             IFS=: read -r target platform binary <<< "$spec"
+            files=(../../binaries/wowlua_ls-editor-${target}*)
+            if [ ${#files[@]} -eq 0 ]; then continue; fi
             mkdir -p server/${platform}
-            cp ../../binaries/wowlua_ls-editor-${target}* server/${platform}/${binary}
+            cp "${files[0]}" server/${platform}/${binary}
             chmod +x server/${platform}/${binary}
           done
 
@@ -239,7 +299,8 @@ jobs:
           path: wowlua-ls.vsix
 
   build-jetbrains:
-    needs: [version, build]
+    needs: [version, build, build-macos]
+    if: ${{ !cancelled() && needs.version.result == 'success' && needs.build.result == 'success' && (needs.build-macos.result == 'success' || needs.build-macos.result == 'skipped') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -272,6 +333,7 @@ jobs:
       - name: Bundle universal plugin with all platform binaries
         shell: bash
         run: |
+          shopt -s nullglob
           cd editors/jetbrains/build/distributions
           PLUGIN_ZIP=$(ls *.zip)
           unzip -q "$PLUGIN_ZIP" -d repack
@@ -285,8 +347,10 @@ jobs:
             "aarch64-apple-darwin:darwin-arm64:wowlua_ls" \
             "x86_64-pc-windows-msvc:win32-x64:wowlua_ls.exe"; do
             IFS=: read -r target platform binary <<< "$spec"
+            files=(../../../../binaries/wowlua_ls-editor-${target}*)
+            if [ ${#files[@]} -eq 0 ]; then continue; fi
             mkdir -p repack/wowlua-ls/server/${platform}
-            cp ../../../../binaries/wowlua_ls-editor-${target}* repack/wowlua-ls/server/${platform}/${binary}
+            cp "${files[0]}" repack/wowlua-ls/server/${platform}/${binary}
             chmod +x repack/wowlua-ls/server/${platform}/${binary}
           done
           (cd repack && zip -qr ../wowlua-ls-jetbrains.zip wowlua-ls/)
@@ -298,7 +362,8 @@ jobs:
           path: editors/jetbrains/build/distributions/wowlua-ls-jetbrains.zip
 
   release:
-    needs: [version, build, build-vsix, build-jetbrains]
+    needs: [version, build, build-macos, build-vsix, build-jetbrains]
+    if: ${{ !cancelled() && needs.version.result == 'success' && needs.build.result == 'success' && (needs.build-macos.result == 'success' || needs.build-macos.result == 'skipped') && needs.build-vsix.result == 'success' && needs.build-jetbrains.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
