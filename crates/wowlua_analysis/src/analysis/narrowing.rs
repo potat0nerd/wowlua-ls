@@ -1471,15 +1471,15 @@ impl<'a> Analysis<'a> {
                     }
                 }
             }
+            // `a or not x` → both sides are false when the condition is
+            Expression::BinaryExpression(bin) if bin.kind() == Operator::Or => {
+                for term in bin.get_terms() {
+                    ensure_sufficient_stack(|| Self::extract_nil_guard_symbols(&term, out, ir, scope_idx));
+                }
+            }
             Expression::GroupedExpression(g) => {
                 if let Some(inner) = g.get_expression() {
                     ensure_sufficient_stack(|| Self::extract_nil_guard_symbols(&inner, out, ir, scope_idx));
-                }
-            }
-            // A false `or` has two false operands.
-            Expression::BinaryExpression(bin) if bin.kind() == Operator::Or => {
-                for term in &bin.get_terms() {
-                    ensure_sufficient_stack(|| Self::extract_nil_guard_symbols(term, out, ir, scope_idx));
                 }
             }
             _ => {}
@@ -2365,6 +2365,7 @@ impl<'a> Analysis<'a> {
                 let narrowed_info = self.collect_narrowed_sibling_info(&siblings, scope_idx);
                 self.deferred_sibling_narrowings.push(DeferredSiblingNarrowing {
                     func_expr, call_range, siblings, scope: scope_idx, narrowed: narrowed_info,
+                    guarded_from: ExprId(self.ir.exprs.len()),
                 });
                 return true;
             }

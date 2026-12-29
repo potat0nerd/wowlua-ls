@@ -235,7 +235,7 @@ impl Ir {
     /// The table `value` builds when it's an empty one written straight into another
     /// table (`t[k] = {}`, `t[k] = t[k] or {}`): what fills it does so through reads of
     /// the element, not all of which its fields come from.
-    fn empty_record(&self, mut value: ExprId) -> Option<TableIndex> {
+    pub fn empty_record(&self, mut value: ExprId) -> Option<TableIndex> {
         while let Expr::Grouped(inner) | Expr::BinaryOp { op: Operator::Or, rhs: inner, .. } = self.expr(value) {
             value = *inner;
         }
@@ -303,7 +303,7 @@ impl Analysis<'_> {
                 continue;
             }
             let resolved = if exact { self.resolve_expr(value) } else { self.resolve_expr_to_broad_type(value) };
-            let resolved = resolved.map(|ty| if self.replaces_method(value, &ty) { ValueType::Any } else { ty });
+            let resolved = resolved.map(|ty| if self.replaces_method(value, &ty) { ValueType::Any } else { self.with_element_type_args(idx, value, ty) });
             let value = match resolved {
                 Some(ty) => match Self::written_element(ty) {
                     Some(ty) => Some(ty),
@@ -334,7 +334,7 @@ impl Analysis<'_> {
             writes.push(ElementWrite { key, value });
         }
         for value in self.call_element_writes(idx) {
-            let value = match self.resolve_expr_to_broad_type(value) {
+            let value = match self.resolve_element_type(idx, value) {
                 Some(ty) => match Self::written_element(ty) {
                     Some(ty) => Some(ty),
                     None => continue,
@@ -594,7 +594,13 @@ impl Analysis<'_> {
         if tables.len() > 1 && tables.into_iter().any(|table| table != idx && self.awaits_elements(table)) {
             return false;
         }
-        let Some((key, value, by_key)) = self.element_types(idx, writes) else { return false };
+        let Some((key, mut value, mut by_key)) = self.element_types(idx, writes) else { return false };
+        if self.foreign_filled_tables.contains(&idx) {
+            value = self.ir.split_instance(value).0;
+            for (_, ty) in by_key.iter_mut().flat_map(|elements| &mut elements.0) {
+                *ty = self.ir.split_instance(ty.clone()).0;
+            }
+        }
         let by_key = by_key.map(Box::new);
         let t = &self.ir.tables[idx.val()];
         if t.key_type.as_ref() == Some(&key) && t.value_type.as_ref() == Some(&value) && t.elements_by_key == by_key {
@@ -748,6 +754,8 @@ impl Analysis<'_> {
             for (idx, key, value) in writes {
                 if !untyped.contains(&idx) {
                     self.ir.bracket_key_fields.entry(idx).or_default().push((key, value));
+                } else if !self.table(idx).array_fields.is_empty() {
+                    self.added_elements.entry(idx).or_default().values.push(value);
                 }
             }
             if pending.is_empty() && self.deferred_field_assignments.is_empty() {

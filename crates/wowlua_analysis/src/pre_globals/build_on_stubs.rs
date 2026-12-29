@@ -1290,6 +1290,16 @@ impl<'a> BuildOnStubsContext<'a> {
         // `created_syms` the `@creates-global` ones among them.
         let mut variable_syms: HashSet<SymbolIndex> = HashSet::default();
         let mut created_syms: HashSet<SymbolIndex> = HashSet::default();
+        // The globals written a value, and the ones written another besides.
+        let mut assigned: HashSet<&str> = HashSet::default();
+        let mut rewritten: HashSet<&str> = HashSet::default();
+        for g in ws_globals {
+            if let ExternalGlobalKind::Variable(vk) = &g.kind
+                && !g.deferred_call_type && !matches!(vk, FieldValueKind::Nil) && !assigned.insert(&g.name)
+            {
+                rewritten.insert(&g.name);
+            }
+        }
         for g in ws_globals {
             if let ExternalGlobalKind::Variable(vk) = &g.kind {
                 if self.scope0_symbols.contains_key(&SymbolIdentifier::Name(g.name.clone()))
@@ -1319,7 +1329,7 @@ impl<'a> BuildOnStubsContext<'a> {
                     let assigned = !g.deferred_call_type
                         || self.deferred_call_globals.get(&sym_idx).is_some_and(|earlier| earlier.assigned);
                     self.deferred_call_globals.insert(sym_idx, crate::analysis::deferred::DeferredCallGlobal {
-                        path: path.clone(), call_offset, global: g.name.clone(), created: g.deferred_call_type, assigned,
+                        path: path.clone(), call_offset, global: g.name.clone(), created: g.deferred_call_type, assigned, rewritten: rewritten.contains(g.name.as_str()),
                         local: g.assigned_call_local.clone(),
                     });
                 }
@@ -1481,8 +1491,9 @@ impl<'a> BuildOnStubsContext<'a> {
                     if let Some(vt) = self.resolve_write_annotation(&g.returns[0]) {
                         let expr_idx = ExprId(EXT_BASE + self.exprs.len());
                         self.exprs.push(Expr::Literal(vt.clone()));
-                        self.tables[local_idx].fields.insert(field_name.clone(),
-                            super::shared::scan_literal_field(expr_idx, field_name, Some(vt), 0, self.implicit_protected_prefix, g.visibility));
+                        let mut field = super::shared::scan_literal_field(expr_idx, field_name, Some(vt), 0, self.implicit_protected_prefix, g.visibility);
+                        field.annotation_text = super::shared::declared_type_text(g);
+                        self.tables[local_idx].fields.insert(field_name.clone(), field);
                         self.ctor_entries.remove(&ctor_entry);
                         self.existence_fields.remove(&ctor_entry);
                         record_field_location(&mut self.field_locations, table_idx, field_name, g);
@@ -2039,6 +2050,8 @@ impl<'a> BuildOnStubsContext<'a> {
             built_types: ws_classes.iter().filter(|class| class.built).map(|class| class.name.clone()).collect(),
             inferred_ctor_entries,
             deferred_table_fields,
+            element_stores: HashMap::default(),
+            storing_functions: HashSet::default(),
             deferred_slot_fields,
             deferred_slot_globals,
             call_global_instances,
@@ -2052,6 +2065,48 @@ impl<'a> BuildOnStubsContext<'a> {
 }
 
 impl PreResolvedGlobals {
+    /// [`Self::element_stores`] of a workspace: its stores by a `@stores-into` callee, or
+    /// by none.
+    fn element_stores_of(&self, ws_globals: &[crate::annotations::ExternalGlobal]) -> HashMap<String, Vec<super::ElementStore>> {
+        let mut stores: HashMap<String, Vec<super::ElementStore>> = HashMap::default();
+        for g in ws_globals {
+            let crate::annotations::ExternalGlobalKind::ElementStore { field, callee, owner } = &g.kind else { continue };
+            if let Some(path) = &g.source_path
+                && self.stores_elements(callee)
+            {
+                let store = super::ElementStore { file: path.clone(), owner: owner.clone() };
+                let stores = stores.entry(field.clone()).or_default();
+                if !stores.contains(&store) {
+                    stores.push(store);
+                }
+            }
+        }
+        stores
+    }
+
+    /// Whether an `ExternalGlobalKind::ElementStore` through `callee` stores anything: it
+    /// is an assignment (no callee), or names a global function storing into an argument
+    /// (`tinsert`, `table.insert`; `Function::stores_into`), or has the name of such a
+    /// function of the workspace, whose namespace each file may call otherwise.
+    pub fn stores_elements(&self, callee: &[String]) -> bool {
+        let [root, path @ ..] = callee else { return true };
+        if callee.last().is_some_and(|name| self.storing_functions.contains(name)) { return true; }
+        let Some(sym) = self.scope0_symbols.get(&SymbolIdentifier::Name(root.clone())) else { return false };
+        let Some(version) = self.symbols[sym.ext_offset()].versions.last() else { return false };
+        let value_of = |ty: Option<&ValueType>, expr: Option<ExprId>| match (ty, expr.map(|e| &self.exprs[e.ext_offset()])) {
+            (Some(ty), _) | (None, Some(Expr::Literal(ty))) => Some(ty.clone()),
+            (None, Some(Expr::FunctionDef(func))) => Some(ValueType::Function(Some(*func))),
+            _ => None,
+        };
+        let mut value = value_of(version.resolved_type.as_ref(), version.type_source);
+        for name in path {
+            let Some(ValueType::Table(Some(table))) = value else { return false };
+            let Some(field) = self.tables[table.ext_offset()].fields.get(name) else { return false };
+            value = value_of(field.annotation.as_ref(), Some(field.expr));
+        }
+        matches!(value, Some(ValueType::Function(Some(func))) if self.functions[func.ext_offset()].stores_into.is_some())
+    }
+
     pub fn build_on_stubs(
         stubs_base: &PreResolvedGlobals,
         ws_globals: &[crate::annotations::ExternalGlobal],
@@ -2100,13 +2155,12 @@ impl PreResolvedGlobals {
         ctx.build_methods_and_table_fields(ws_globals, ws_classes, &mut class_field_paths);
         ctx.resolve_inheritance(ws_classes);
         apply_mixin_parent_inheritance(&mut ctx.tables, &ctx.classes, &ctx.non_class_tables, ws_globals);
-        super::shared::drop_untyped_ctor_entries_typed_by_ancestors(
-            ws_classes, &ctx.classes, &mut ctx.tables, &ctx.declared_class_fields, &mut ctx.field_locations,
-        );
+        ctx.drop_scanned_fields_typed_by_ancestors(ws_classes);
         mark_filled_classes_open(&mut ctx.tables, &ctx.classes, ws_classes, loses_object);
         ctx.settle_instance_tables();
         ctx.mark_callable_classes(callable_classes);
         ctx.build_global_entries(ws_globals, &class_field_paths);
+        ctx.drop_scanned_fields_typed_by_ancestors(ws_classes);
         ctx.settle_instance_tables();
         // Take the stub-override list out before `finish` consumes the context; its
         // alternate go-to-definition sites are recorded onto `pg` below.
@@ -2117,6 +2171,14 @@ impl PreResolvedGlobals {
             .filter(|class| class.call_object.is_some_and(|object| !object.annotated) && made.contains(class.name.as_str()))
             .map(|class| class.name.clone())
             .collect();
+        pg.storing_functions = ws_globals.iter()
+            .filter(|g| g.stores_into.is_some())
+            .map(|g| match &g.kind {
+                crate::annotations::ExternalGlobalKind::Method(_, name, _) => name.clone(),
+                _ => g.name.clone(),
+            })
+            .collect();
+        pg.element_stores = pg.element_stores_of(ws_globals);
         // Record every workspace definition site per global/alias name (independent
         // of the name-dedup that registration applies) so go-to-definition can
         // offer all of them when a name is defined in more than one file.
@@ -2203,6 +2265,13 @@ impl BuildOnStubsContext<'_> {
     fn settle_instance_tables(&mut self) {
         let first = self.stubs_base.tables.len();
         settle_instance_tables(&mut self.tables, &self.exprs, &self.declared_class_fields, &mut self.field_locations, first);
+    }
+
+    fn drop_scanned_fields_typed_by_ancestors(&mut self, ws_classes: &[ClassDecl]) {
+        super::shared::drop_scanned_fields_typed_by_ancestors(
+            ws_classes, &self.classes, &mut self.tables, &self.declared_class_fields,
+            Some(&self.stubs_base.declared_class_fields), &mut self.field_locations,
+        );
     }
 
     fn shadows_instance_member(&self, table_idx: TableIndex, field: &str) -> bool {

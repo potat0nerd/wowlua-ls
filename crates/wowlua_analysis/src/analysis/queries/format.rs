@@ -417,7 +417,14 @@ fn resolve_expr_type_uncleared(
                         }
                         return Some(ValueType::Table(None));
                     }
-            query_return_type_at_slot(ir, &func_info.rets, ret_index)
+            let ty = query_return_type_at_slot(ir, &func_info.rets, ret_index);
+            // A call returning a bare `T[K]` it leaves unbound has no type of its own;
+            // what holds the value (a field, a table) is of any.
+            if ir.unbound_access_calls.contains(&expr_id) {
+                let nil = ty.is_some_and(|ty| ty.contains_nil());
+                return Some(if nil { ValueType::union(ValueType::Any, ValueType::Nil) } else { ValueType::Any });
+            }
+            ty
         }
         Expr::BracketIndex { table, key, .. } => {
             let (table, key) = (*table, *key);
@@ -569,7 +576,6 @@ fn resolve_field_type_of(
             let primary = fi.expr;
             let extras: Vec<ExprId> = fi.extra_exprs.clone();
             let annotation = fi.annotation.clone();
-            let pre_len = field_types.len();
             if matches!(annotation, Some(ValueType::Any)) {
                 // An `Any` field annotation is a placeholder (scan-injected
                 // existence-only self-field, or an `Any` inherited from a
@@ -597,6 +603,7 @@ fn resolve_field_type_of(
                 // Its own `visited`: what choosing the writes resolves, the loop
                 // below resolves again.
                 let (all_exprs, skip_primary) = ir.slot_union_exprs(primary, &extras, nil_primary, |e| resolve_expr_type_impl(ir, resolved_expr_cache, e, &mut visited.clone(), depth + 1));
+                let written_from = field_types.len();
                 let mut has_unresolvable = false;
                 for eid in all_exprs {
                     if let Some(vt) = resolve_expr_type_impl(ir, resolved_expr_cache, eid, visited, depth + 1) {
@@ -608,9 +615,7 @@ fn resolve_field_type_of(
                     }
                 }
                 if has_unresolvable {
-                    let mut own = field_types.split_off(pre_len);
-                    super::super::widen_untyped_write(&mut own, skip_primary);
-                    field_types.extend(own);
+                    crate::analysis::widen_unknown_beside_reset(&mut field_types, written_from, skip_primary);
                 }
             }
             // If own field resolved only to Table(None) placeholders and the
@@ -1178,6 +1183,7 @@ impl AnalysisResult {
     pub fn resolve_expr_type(&self, expr_id: ExprId) -> Option<ValueType> {
         let mut visited = HashSet::default();
         resolve_expr_type_impl(&self.ir, &self.resolved_expr_cache, expr_id, &mut visited, 0)
+            .map(|ty| self.ir.split_instance(ty).0)
     }
 
     /// Whether the value `rhs`, written to a field, is non-nil on every path.
@@ -1266,9 +1272,7 @@ impl AnalysisResult {
                 ensure_sufficient_stack(|| self.get_type_args_for_expr(inner))
             }
             Expr::AssignNarrow { inner, .. } => ensure_sufficient_stack(|| self.get_type_args_for_expr(inner)),
-            Expr::SymbolRef(sym_idx, ver) => {
-                self.ir.version_type_args(sym_idx, ver, &self.call_type_args).cloned().unwrap_or_default()
-            }
+            Expr::SymbolRef(sym_idx, ver) => self.get_version_type_args(sym_idx, ver),
             Expr::FieldAccess { table, field, .. } => {
                 if let Some(args) = self.ir.bound_field_type_args.get(&expr_id) {
                     return args.clone();
@@ -1280,30 +1284,53 @@ impl AnalysisResult {
                 if let Some(cached) = self.field_type_args_cache.get(&(table_idx, field.clone())) {
                     return cached.clone();
                 }
-                if let Some(fi) = self.table(table_idx).fields.get(&field) {
-                    if let Some(args) = self.call_type_args.get(&fi.expr) {
-                        return args.clone();
-                    }
-                    for &extra in &fi.extra_exprs {
-                        if let Some(args) = self.call_type_args.get(&extra) {
-                            return args.clone();
-                        }
-                    }
-                }
-                Vec::new()
+                self.get_field(table_idx, &field)
+                    .and_then(|fi| self.ir.written_type_args(fi, &self.call_type_args))
+                    .cloned()
+                    .unwrap_or_default()
             }
-            _ => Vec::new(),
+            // An element of a list of the class (`Query<Row>[]`).
+            _ => resolve_expr_type_impl(&self.ir, &self.resolved_expr_cache, expr_id, &mut HashSet::default(), 0)
+                .map(|ty| self.ir.split_instance(ty).1)
+                .unwrap_or_default(),
         }
     }
 
     pub(super) fn get_symbol_type_args(&self, sym_idx: SymbolIndex, token_start: u32) -> Vec<ValueType> {
-        let ver_idx = self.symbol_version_at.get(&token_start).copied().unwrap_or(0);
-        self.ir.version_type_args(sym_idx, ver_idx, &self.call_type_args).cloned().unwrap_or_default()
+        self.get_version_type_args(sym_idx, self.shown_version_at(sym_idx, token_start))
     }
 
-    pub(super) fn format_type_args(&self, type_args: &[ValueType]) -> String {
+    pub(crate) fn get_version_type_args(&self, sym_idx: SymbolIndex, ver: usize) -> Vec<ValueType> {
+        if let Some(args) = self.ir.version_type_args(sym_idx, ver, &self.call_type_args) {
+            return args.clone();
+        }
+        let Some(sources) = self.ir.copied_type_arg_sources(sym_idx, ver, &self.call_type_args) else {
+            return Vec::new();
+        };
+        crate::analysis::agreed_type_args(sources.into_iter().map(|source| Some(match source {
+            crate::analysis::TypeArgSource::Declared(args) => args,
+            // A read's own args are found, not worked out through its receiver, so
+            // this doesn't come back to the local.
+            crate::analysis::TypeArgSource::Read(read) => self.get_type_args_for_expr(read),
+        })))
+    }
+
+    /// The name of the class `table` is of, with its type args where it stands for the
+    /// class with some (`TableInfo::instance_of`).
+    fn class_text(&self, table: &TableInfo, class_name: &str, depth: usize) -> String {
+        match &table.instance_of {
+            Some(instance) if !instance.type_args.iter().any(ValueType::contains_type_variable) => {
+                format!("{class_name}<{}>", self.format_type_args(&instance.type_args, depth + 1))
+            }
+            _ => class_name.to_string(),
+        }
+    }
+
+    /// `type_args` as part of a type shown at `depth - 1`. One can hold the type it is an
+    /// arg of (`rows[1] = NewNode(rows)`), so the depth has to go on counting.
+    fn format_type_args(&self, type_args: &[ValueType], depth: usize) -> String {
         type_args.iter()
-            .map(|a| self.format_type_depth(a, 1))
+            .map(|a| self.format_type_depth(a, depth))
             .collect::<Vec<_>>()
             .join(", ")
     }
@@ -1326,7 +1353,7 @@ impl AnalysisResult {
             && let Some(ref class_name) = self.table(*idx).class_name
             && formatted.starts_with(class_name.as_str())
         {
-            let args_str = self.format_type_args(type_args);
+            let args_str = self.format_type_args(type_args, 1);
             return format!("{}<{}>", class_name, args_str);
         }
         // Handle nullable parameterized class: Union([Table(class), Nil]) formatted as "ClassName?"
@@ -1337,7 +1364,7 @@ impl AnalysisResult {
             && let Some(ref class_name) = self.table(*idx).class_name
             && formatted.starts_with(class_name.as_str())
         {
-            let args_str = self.format_type_args(type_args);
+            let args_str = self.format_type_args(type_args, 1);
             return format!("{}<{}>?", class_name, args_str);
         }
         formatted.to_string()
@@ -1804,7 +1831,11 @@ impl AnalysisResult {
             return "?".to_string();
         }
         let unified = ValueType::make_union(self.ir.collapse_subset_tables(types));
-        self.format_type_depth(&unified, depth + 1)
+        let text = self.format_type_depth(&unified, depth + 1);
+        match self.ir.written_type_args(field_info, &self.call_type_args) {
+            Some(args) => self.append_type_args_to_class(&text, &unified, args, None),
+            None => text,
+        }
     }
 
     /// The function calling the table `idx` runs through its metatable: one the table
@@ -1991,6 +2022,7 @@ impl AnalysisResult {
                         );
                     }
                 if let Some(ref class_name) = table.class_name {
+                    let class_name = &self.class_text(table, class_name, depth);
                     let has_parents = !table.parent_classes.is_empty();
                     if (!has_fields && !has_parents) || depth > 0 {
                         return class_name.clone();
@@ -2113,6 +2145,10 @@ impl AnalysisResult {
                 let shown: Vec<&ValueType> = types.iter().filter(|t| !call_object(t)).collect();
                 let shown = if shown.is_empty() { types.iter().collect() } else { shown };
                 join_intersection(shown.into_iter().map(|t| self.format_value_type_depth(t, depth + 1)))
+            }
+            ValueType::TableShape(shape) if shape.instance_of.is_some() => {
+                let (class, args) = self.ir.split_instance(vt.clone());
+                format!("{}<{}>", self.format_value_type_depth(&class, depth.max(1)), self.format_type_args(&args, depth + 1))
             }
             ValueType::TableShape(shape) => {
                 // Inline anonymous shape (cross-file overlay carrier). Format
@@ -2621,9 +2657,10 @@ impl AnalysisResult {
     /// class type args (they're tracked out-of-band), so a return like
     /// `Schema<string?>` would otherwise display as the bare `Schema`; the raw
     /// annotation is the only place the `<...>` survives. Returns None when
-    /// there is no raw annotation, when it is not a parameterized class type, or
-    /// when it references an unresolvable type — the caller then falls back to
-    /// the resolved return type formatting (preserving all other shapes such as
+    /// there is no raw annotation, when it is not a parameterized class type (or
+    /// one with `?`, shown, or `!`, which a return shows as non-nil), or when it
+    /// references an unresolvable type — the caller then falls back to the
+    /// resolved return type formatting (preserving all other shapes such as
     /// aliases, `fun()`, plain classes, and primitives).
     pub(super) fn return_annotation_text_subst(
         &self,
@@ -2639,9 +2676,9 @@ impl AnalysisResult {
         // Only override the resolved formatting for parameterized class types,
         // whose type args the resolved return type discards. All other shapes
         // keep their existing resolved formatting.
-        if !matches!(effective, crate::annotations::AnnotationType::Parameterized(..)) {
-            return None;
-        }
+        let (base, args) = effective.parameterized()?;
+        let optional = matches!(effective, crate::annotations::AnnotationType::Union(_));
+        let effective = &crate::annotations::AnnotationType::Parameterized(base.to_string(), args.to_vec());
         // Gate on the *raw* annotation's type references, treating the
         // substitution keys (the class type vars being bound) as resolvable.
         // We can't gate on the post-substitution annotation because that
@@ -2657,7 +2694,7 @@ impl AnalysisResult {
         if formatted.is_empty() || formatted == "?" {
             return None;
         }
-        Some(formatted)
+        Some(if optional { format!("{formatted}?") } else { formatted })
     }
 
     /// Recursively replace `Simple(name)` annotation leaves whose name is a key in

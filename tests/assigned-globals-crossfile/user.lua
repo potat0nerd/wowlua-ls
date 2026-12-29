@@ -55,7 +55,7 @@ end
 local tableLastLogin = table.lastLogin
 --                           ^ diag: undefined-field
 local savedVersion = SavedTable.version
---    ^ hover: (local) savedVersion: any
+--    ^ hover: (local) savedVersion: number
 
 local handlerLog = Handlers.log
 --    ^ hover: (local) function handlerLog(...: any)

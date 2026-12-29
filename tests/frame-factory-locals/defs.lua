@@ -80,3 +80,10 @@ end
 function tools:CreatePlain()
     return CreateFrame("Frame")
 end
+-- What is added to the frames of a pool, other files can't tell from its call.
+ns.RowPool = CreateFramePool("StatusBar", UIParent)
+function ns.FillRow()
+  local acquired = ns.RowPool:Acquire()
+  acquired.label = acquired:CreateFontString()
+end
+ns.PlainPool = CreateFramePool("Slider", UIParent)

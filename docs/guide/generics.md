@@ -156,6 +156,17 @@ local count = AnyValue(counts) -- count: number
 
 It also works for a class that inherits the parameter's class, such as `---@class PriceTable : Table<PriceRow>`.
 
+The class can also be part of a larger type, in the parameter (`Table<U>[]`, `table<string, Table<U>>`, `Table<Table<U>>`) and in the argument. A `Table<PriceRow>` keeps its type argument in a list, map, record or callback:
+
+```lua
+---@type Table<PriceRow>[]
+local tables
+
+local first = FirstRow(tables[1]) -- first: PriceRow
+```
+
+An element of a list holding a `Table<PriceRow>` and a `Table<BagRow>` is a plain `Table`, since it could be either.
+
 With `@return self<...>`, a method can combine the type it infers with its receiver's:
 
 ```lua
@@ -256,6 +267,8 @@ end
 ```
 
 `T[K]` can be part of a larger type, such as `T[K]?`, `T[K][]` or `fun(): T[K]`. When the key isn't a string the LS can see (a variable holding any string), `T[K]` is `any`.
+
+It is also unknown when nothing says what `T` is, such as calling `query:List("name")` on a plain `Query` rather than a `Query<Row>`: a method returning `T[K][]` then gives `any[]`.
 
 #### Variadic keys {#variadic-keys}
 

@@ -1203,6 +1203,42 @@ fn keyed_element_inference() {
 }
 
 #[test]
+fn call_result_writes() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/call-result-writes.lua",
+        with_stubs: true,
+        scan_dir: None,
+    });
+}
+
+#[test]
+fn declared_element_writes() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/declared-element-writes.lua",
+        with_stubs: true,
+        scan_dir: None,
+    });
+}
+
+#[test]
+fn reassigned_type_annotation() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/reassigned-type-annotation.lua",
+        with_stubs: true,
+        scan_dir: None,
+    });
+}
+
+#[test]
+fn declared_element_writes_crossfile() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/declared-element-writes-crossfile/use.lua",
+        with_stubs: true,
+        scan_dir: Some("tests/declared-element-writes-crossfile"),
+    });
+}
+
+#[test]
 fn keyed_element_checks() {
     run_annotation_tests(&TestConfig {
         lua_file: "tests/keyed-element-checks/checks.lua",
@@ -1693,6 +1729,41 @@ fn generics_projections_e2e() {
 }
 
 #[test]
+fn later_value_fields() {
+    // Fields written past an assignment's last expression (`t.a, t.b = f()`), in the
+    // file writing them and in another.
+    for lua_file in ["defs.lua", "user.lua"] {
+        run_annotation_tests(&TestConfig {
+            lua_file: &format!("tests/later-value-fields/{lua_file}"),
+            with_stubs: true,
+            scan_dir: Some("tests/later-value-fields"),
+        });
+    }
+}
+
+#[test]
+fn inherited_field_write() {
+    // A write through a class to a field its parent class declares keeps the declared
+    // type, in the classes' file and in another.
+    for lua_file in ["defs.lua", "user.lua", "cast.lua"] {
+        run_annotation_tests(&TestConfig {
+            lua_file: &format!("tests/inherited-field-write/{lua_file}"),
+            with_stubs: true,
+            scan_dir: Some("tests/inherited-field-write"),
+        });
+    }
+}
+
+#[test]
+fn projected_calls() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/projected-calls.lua",
+        with_stubs: true,
+        scan_dir: None,
+    });
+}
+
+#[test]
 fn event_register_by_name() {
     run_annotation_tests(&TestConfig {
         lua_file: "tests/event-register-by-name/handler.lua",
@@ -1744,6 +1815,19 @@ fn keyof_variadic_crossfile() {
             lua_file,
             with_stubs: false,
             scan_dir: Some("tests/keyof-variadic"),
+        });
+    }
+}
+
+// A `T[K]` whose `T` nothing binds is `any` inside what a call returns, and stays open
+// where the calling generic function or class has yet to bind it.
+#[test]
+fn unbound_indexed_access() {
+    for lua_file in ["tests/unbound-indexed-access/defs.lua", "tests/unbound-indexed-access/user.lua", "tests/unbound-indexed-access/tables.lua"] {
+        run_annotation_tests(&TestConfig {
+            lua_file,
+            with_stubs: false,
+            scan_dir: Some("tests/unbound-indexed-access"),
         });
     }
 }
@@ -2173,6 +2257,76 @@ fn lateinit() {
         with_stubs: false,
         scan_dir: None,
     });
+}
+
+// A local copied from a field, call, parameter or other local keeps its type args.
+#[test]
+fn copied_type_args() {
+    for lua_file in ["tests/copied-type-args/defs.lua", "tests/copied-type-args/user.lua"] {
+        run_annotation_tests(&TestConfig {
+            lua_file,
+            with_stubs: false,
+            scan_dir: Some("tests/copied-type-args"),
+        });
+    }
+}
+
+// The type args of a generic class's value written to a field or global, or returned,
+// without an annotation, read from other files.
+#[test]
+fn written_type_args_crossfile() {
+    for lua_file in ["tests/written-type-args/defs.lua", "tests/written-type-args/second.lua", "tests/written-type-args/user.lua"] {
+        run_annotation_tests(&TestConfig {
+            lua_file,
+            with_stubs: false,
+            scan_dir: Some("tests/written-type-args"),
+        });
+    }
+}
+
+// Functions written where a type declares one: its parameters type theirs.
+#[test]
+fn declared_functions() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/declared-functions/test.lua",
+        with_stubs: true,
+        scan_dir: Some("tests/declared-functions"),
+    });
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/declared-functions/varargs.lua",
+        with_stubs: true,
+        scan_dir: Some("tests/declared-functions"),
+    });
+}
+
+// The type args of a generic class inside another type (`Query<Row>[]`,
+// `fun(q: Query<Row>)`, a list another file fills).
+#[test]
+fn nested_type_args() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/nested-type-args/user.lua",
+        with_stubs: false,
+        scan_dir: Some("tests/nested-type-args"),
+    });
+    // The loops use the stubs' `ipairs` and `pairs`.
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/nested-type-args/loops.lua",
+        with_stubs: true,
+        scan_dir: Some("tests/nested-type-args"),
+    });
+}
+
+// The type args of a generic class behind `!` (`Query<Row>!`), read in the file
+// declaring the field and from another.
+#[test]
+fn lateinit_type_args() {
+    for lua_file in ["tests/lateinit-type-args/defs.lua", "tests/lateinit-type-args/user.lua"] {
+        run_annotation_tests(&TestConfig {
+            lua_file,
+            with_stubs: false,
+            scan_dir: Some("tests/lateinit-type-args"),
+        });
+    }
 }
 
 #[test]

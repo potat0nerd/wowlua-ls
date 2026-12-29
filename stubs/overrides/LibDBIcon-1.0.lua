@@ -1,22 +1,24 @@
 ---@meta _
 -- Override of Ketho's LibDBIcon-1.0 annotations. Identical to the upstream
--- vendor file except for two things:
+-- vendor file except for three things:
 -- * The `LibDBIcon.button.DB` fields are marked optional: the SavedVariable `db`
 --   table passed to `LibDBIcon:Register(name, object, db)` is a partial options
 --   table (the library fills in defaults for anything that is absent), so a valid
 --   call like `LibDBIcon:Register(name, obj, { hide = false })` must not report
 --   `missing-fields` for the omitted `lock`/`minimapPos`.
+-- * So are the library's own `callbackRegistered` and `notCreated`, which it sets
+--   to `nil`.
 -- * `tooltip` is the tooltip the library creates (`CreateFrame("GameTooltip", name,
 --   UIParent, "GameTooltipTemplate")`). Upstream writes `Frame : GameTooltipTemplate`,
 --   which names only `Frame`: `tooltip:SetOwner(…)` was an `undefined-field`.
 ---@class LibDBIcon-1.0
 ---@field loggedIn boolean
----@field callbackRegistered boolean
+---@field callbackRegistered boolean?
 ---@field objects table<string, LibDBIcon.button>
 ---@field radius integer
 ---@field isDraggingButton boolean
 ---@field tooltip GameTooltipTemplate
----@field notCreated table
+---@field notCreated table?
 ---@field callbacks CallbackHandlerRegistry
 local lib = {}
 

@@ -172,7 +172,7 @@ fn substitute_annotation_type_inner(
 /// or any serialized type changes shape — or when serialized data changes
 /// meaning, like a new flavor bit in the `flavors` masks.
 pub const BLOB_MAGIC: u32 = 0x574F575F; // "WOW_"
-pub const BLOB_VERSION: u32 = 55;
+pub const BLOB_VERSION: u32 = 56;
 
 /// Wrapper for the precomputed stubs blob: the PreResolvedGlobals, plus what the
 /// workspace scans read of the stub declarations it was built from.
@@ -232,6 +232,14 @@ pub struct EventPayload {
 pub struct CallbackEventSet {
     pub events: HashSet<String>,
     pub complete: bool,
+}
+
+/// Elements a file stores into the table a field holds (`PreResolvedGlobals::element_stores`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElementStore {
+    pub file: PathBuf,
+    /// The class whose method stores into its own field, if known.
+    pub owner: Option<String>,
 }
 
 // ── Pre-resolved External Globals ─────────────────────────────────────────────
@@ -573,6 +581,17 @@ pub struct PreResolvedGlobals {
     /// (`build_per_addon_tables`). Runtime only — `#[serde(skip)]`.
     #[serde(skip)]
     pub deferred_table_fields: HashMap<ExprId, Vec<PathBuf>>,
+    /// The names of the fields whose tables files store elements into (`t.f[k] = v`,
+    /// `tinsert(t.f, v)`; `ExternalGlobalKind::ElementStore`) → the files doing so. What
+    /// a file stores into a table another one builds isn't part of its type, so the type
+    /// args of its elements, which may differ there, aren't known
+    /// (`Analysis::with_agreed_type_args`). Runtime only — `#[serde(skip)]`.
+    #[serde(skip)]
+    pub element_stores: HashMap<String, Vec<ElementStore>>,
+    /// The names of the workspace's functions storing into an argument
+    /// (`---@stores-into`), without what they are defined on.
+    #[serde(skip)]
+    pub storing_functions: HashSet<String>,
     /// Fields of the addon namespace and of workspace global tables, at any depth,
     /// keyed by the field's coarse expr like `deferred_table_fields`: the files
     /// writing each. A read in another file takes the union of the values those
@@ -2614,6 +2633,12 @@ impl BuildContext {
         settle_instance_tables(&mut self.tables, &self.exprs, &self.declared_class_fields, &mut self.field_locations, 0);
     }
 
+    fn drop_scanned_fields_typed_by_ancestors(&mut self, classes: &[ClassDecl]) {
+        shared::drop_scanned_fields_typed_by_ancestors(
+            classes, &self.classes, &mut self.tables, &self.declared_class_fields, None, &mut self.field_locations,
+        );
+    }
+
     fn shadows_instance_member(&self, table_idx: TableIndex, field: &str) -> bool {
         shadows_instance_member(&self.tables, &self.declared_class_fields, table_idx, field)
     }
@@ -3332,7 +3357,7 @@ impl BuildContext {
                     && let Some(path) = &g.source_path
                 {
                     self.deferred_call_globals.insert(sym_idx, crate::analysis::deferred::DeferredCallGlobal {
-                        path: path.clone(), call_offset: g.def_start, global: g.name.clone(), created: true, assigned: false, local: None,
+                        path: path.clone(), call_offset: g.def_start, global: g.name.clone(), created: true, assigned: false, rewritten: false, local: None,
                     });
                 }
                 if g.flavor_guard != 0 {
@@ -3520,8 +3545,9 @@ impl BuildContext {
                     if let Some(vt) = self.resolve_write_annotation(&g.returns[0]) {
                         let expr_idx = ExprId(EXT_BASE + self.exprs.len());
                         self.exprs.push(Expr::Literal(vt.clone()));
-                        self.tables[local_idx].fields.insert(field_name.clone(),
-                            shared::scan_literal_field(expr_idx, field_name, Some(vt), 0, false, g.visibility));
+                        let mut field = shared::scan_literal_field(expr_idx, field_name, Some(vt), 0, false, g.visibility);
+                        field.annotation_text = shared::declared_type_text(g);
+                        self.tables[local_idx].fields.insert(field_name.clone(), field);
                         self.ctor_entries.remove(&ctor_entry);
                         self.existence_fields.remove(&ctor_entry);
                         record_field_location(&mut self.field_locations, table_idx, field_name, g);
@@ -3801,6 +3827,8 @@ impl BuildContext {
             built_types: HashSet::default(),
             inferred_ctor_entries: HashMap::default(),
             deferred_table_fields: HashMap::default(),
+            element_stores: HashMap::default(),
+            storing_functions: HashSet::default(),
             deferred_slot_fields: HashMap::default(),
             deferred_slot_globals: HashMap::default(),
             call_global_instances: HashMap::default(),
@@ -4374,6 +4402,8 @@ impl PreResolvedGlobals {
             built_types: HashSet::default(),
             inferred_ctor_entries: HashMap::default(),
             deferred_table_fields: HashMap::default(),
+            element_stores: HashMap::default(),
+            storing_functions: HashSet::default(),
             deferred_slot_fields: HashMap::default(),
             deferred_slot_globals: HashMap::default(),
             call_global_instances: HashMap::default(),
@@ -4459,13 +4489,12 @@ impl PreResolvedGlobals {
         ctx.build_methods_and_table_fields(globals, external_classes, &mut class_field_paths);
         ctx.resolve_inheritance(external_classes);
         apply_mixin_parent_inheritance(&mut ctx.tables, &ctx.classes, &ctx.non_class_tables, globals);
-        shared::drop_untyped_ctor_entries_typed_by_ancestors(
-            external_classes, &ctx.classes, &mut ctx.tables, &ctx.declared_class_fields, &mut ctx.field_locations,
-        );
+        ctx.drop_scanned_fields_typed_by_ancestors(external_classes);
         mark_filled_classes_open(&mut ctx.tables, &ctx.classes, external_classes, |_| false);
         ctx.settle_instance_tables();
         ctx.propagate_override_overloads();
         ctx.build_global_entries(globals, &class_field_paths);
+        ctx.drop_scanned_fields_typed_by_ancestors(external_classes);
         // Every callee is registered by now (global functions land in
         // `build_global_entries`).
         ctx.resolve_nested_ctor_calls();
@@ -5483,16 +5512,19 @@ impl PreResolvedGlobals {
                 if crate::annotations::is_generic_projection(at, generics) {
                     return Some(ValueType::Any);
                 }
-                if let Some(vt) = Self::instantiate_map_class(base, args, generics, ctx) {
+                if let Some(vt) = Self::instantiate_map_class(base, args, generics, ctx)
+                    .or_else(|| Self::instantiate_nested_class(base, args, generics, ctx))
+                {
                     return Some(vt);
                 }
                 if base == "table" && args.len() == 2 {
-                    let key_vt = Self::resolve_annotation_gen(&args[0], generics, ctx);
-                    let val_vt = Self::resolve_annotation_gen(&args[1], generics, ctx);
+                    let key_vt = Self::resolve_nested_annotation(&args[0], generics, ctx);
+                    let val_vt = Self::resolve_nested_annotation(&args[1], generics, ctx);
                     if key_vt.is_some() || val_vt.is_some() {
                         let table_idx = TableIndex(EXT_BASE + ctx.tables.len());
                         ctx.tables.push(TableInfo {
                             key_type: key_vt,
+                            value_type_annotated: val_vt.is_some(),
                             value_type: val_vt,
                             is_explicit_map: true,
                             ..Default::default()
@@ -5502,13 +5534,14 @@ impl PreResolvedGlobals {
                 }
             }
             AnnotationType::Array(inner) => {
-                let Some(elem_vt) = Self::resolve_annotation_gen(inner, generics, ctx) else {
+                let Some(elem_vt) = Self::resolve_nested_annotation(inner, generics, ctx) else {
                     return Some(ValueType::Table(None));
                 };
                 let table_idx = TableIndex(EXT_BASE + ctx.tables.len());
                 ctx.tables.push(TableInfo {
                     key_type: Some(ValueType::Number),
                     value_type: Some(elem_vt),
+                    value_type_annotated: true,
                     ..Default::default()
                 });
                 return Some(ValueType::Table(Some(table_idx)));
@@ -5517,7 +5550,7 @@ impl PreResolvedGlobals {
                 let table_idx = TableIndex(EXT_BASE + ctx.tables.len());
                 ctx.tables.push(TableInfo::default());
                 for (name, field_ann) in fields {
-                    let Some(vt) = Self::resolve_annotation_gen(field_ann, generics, ctx) else { continue };
+                    let Some(vt) = Self::resolve_nested_annotation(field_ann, generics, ctx) else { continue };
                     if crate::annotations::is_index_entry(name) {
                         crate::annotations::apply_index_entry(&mut ctx.tables[table_idx.ext_offset()], name, vt);
                         continue;
@@ -5579,8 +5612,8 @@ impl PreResolvedGlobals {
         if !parent_name.contains('<') { return None; }
         let AnnotationType::Parameterized(base, args) = crate::annotations::parse_type(parent_name) else { return None };
         if base == "table" && args.len() == 2 {
-            let key_vt = Self::resolve_annotation_gen(&args[0], generics, ctx)?;
-            let value_vt = Self::resolve_annotation_gen(&args[1], generics, ctx)?;
+            let key_vt = Self::resolve_nested_annotation(&args[0], generics, ctx)?;
+            let value_vt = Self::resolve_nested_annotation(&args[1], generics, ctx)?;
             return Some((key_vt, value_vt));
         }
         let (_, key_vt, value_vt) = Self::instantiate_map_signature(&base, &args, generics, ctx)?;
@@ -5604,8 +5637,8 @@ impl PreResolvedGlobals {
         if !ctx.instantiations.enter(base, args) {
             return Some((class_idx, None, None));
         }
-        let key_vt = Self::resolve_annotation_gen(&key, generics, ctx);
-        let value_vt = Self::resolve_annotation_gen(&value, generics, ctx);
+        let key_vt = Self::resolve_nested_annotation(&key, generics, ctx);
+        let value_vt = Self::resolve_nested_annotation(&value, generics, ctx);
         ctx.instantiations.exit();
         Some((class_idx, key_vt, value_vt))
     }
@@ -5624,23 +5657,66 @@ impl PreResolvedGlobals {
         if key_type.is_none() && value_type.is_none() {
             return Some(ValueType::Table(Some(class_idx)));
         }
-        let class = &ctx.tables[class_idx.ext_offset()];
-        let mut parent_classes = vec![class_idx];
-        parent_classes.extend(class.parent_classes.iter().copied());
+        let type_args = if ctx.instantiations.enter(base, args) {
+            let type_args = args.iter()
+                .map(|arg| Self::resolve_nested_annotation(arg, generics, ctx).unwrap_or(ValueType::Any))
+                .collect();
+            ctx.instantiations.exit();
+            type_args
+        } else {
+            vec![ValueType::Any; args.len()]
+        };
         let instance = TableInfo {
-            class_name: class.class_name.clone(),
-            class_type_params: class.class_type_params.clone(),
-            accessors: class.accessors.clone(),
-            parent_classes,
-            metatable_index: Some(class_idx),
             value_type_annotated: value_type.is_some(),
             key_type,
             value_type,
-            ..Default::default()
+            ..ctx.tables[class_idx.ext_offset()].instance(class_idx, type_args)
         };
         let table_idx = TableIndex(EXT_BASE + ctx.tables.len());
         ctx.tables.push(instance);
         Some(ValueType::Table(Some(table_idx)))
+    }
+
+    /// The type of an annotation that is part of another's. The ext counterpart of
+    /// `Analysis::resolve_nested_annotation`.
+    fn resolve_nested_annotation(
+        at: &AnnotationType,
+        generics: &[(String, Option<String>)],
+        ctx: &mut FnBuildCtx,
+    ) -> Option<ValueType> {
+        ctx.instantiations.nesting += 1;
+        let vt = Self::resolve_annotation_gen(at, generics, ctx);
+        ctx.instantiations.nesting -= 1;
+        vt
+    }
+
+    /// `base<args>` for a generic class inside another type. The ext counterpart of
+    /// `Analysis::instantiate_nested_class`.
+    fn instantiate_nested_class(
+        base: &str,
+        args: &[AnnotationType],
+        generics: &[(String, Option<String>)],
+        ctx: &mut FnBuildCtx,
+    ) -> Option<ValueType> {
+        if ctx.instantiations.nesting == 0 {
+            return None;
+        }
+        let &class = ctx.classes.get(base)?;
+        let params = ctx.tables[class.ext_offset()].class_type_params.len();
+        if params == 0 || params != args.len() {
+            return None;
+        }
+        let args: Vec<ValueType> = args.iter()
+            .map(|arg| Self::resolve_nested_annotation(arg, generics, ctx).unwrap_or(ValueType::Any))
+            .collect();
+        if let Some(idx) = ctx.instantiations.instance(class, &args) {
+            return Some(ValueType::Table(Some(idx)));
+        }
+        let idx = TableIndex(EXT_BASE + ctx.tables.len());
+        let instance = ctx.tables[class.ext_offset()].instance(class, args.clone());
+        ctx.tables.push(instance);
+        ctx.instantiations.instances.entry(class).or_default().push((args, idx));
+        Some(ValueType::Table(Some(idx)))
     }
 
     /// Create a Function entry from an inline fun() annotation type.
@@ -5671,7 +5747,7 @@ impl PreResolvedGlobals {
                 }
                 continue;
             }
-            let resolved = Self::resolve_annotation_gen(&p.typ, generics, ctx)
+            let resolved = Self::resolve_nested_annotation(&p.typ, generics, ctx)
                 .map(|vt| if p.optional { ValueType::union(vt, ValueType::Nil) } else { vt });
             let sym_idx = SymbolIndex(EXT_BASE + ctx.symbols.len());
             ctx.symbols.push(Symbol {
@@ -5702,13 +5778,13 @@ impl PreResolvedGlobals {
                 has_vararg_return = true;
             }
             crate::annotations::lower_tuple_form_cases(&cases, |at| {
-                Self::resolve_annotation_gen(at, generics, ctx)
+                Self::resolve_nested_annotation(at, generics, ctx)
             })
         } else {
             // An unresolvable slot stays an `any` one (see the per-file
             // `Analysis::materialize_fun_type`).
             let vts: Vec<ValueType> = returns.iter()
-                .map(|rt| Self::resolve_annotation_gen(rt, generics, ctx).unwrap_or(ValueType::Any))
+                .map(|rt| Self::resolve_nested_annotation(rt, generics, ctx).unwrap_or(ValueType::Any))
                 .collect();
             (vts, returns.to_vec(), Vec::new(), Vec::new())
         };

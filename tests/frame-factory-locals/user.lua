@@ -5,7 +5,7 @@ local _, ns = ...
 
 local item = ns.Pool:Acquire()
 local pool = ns.Pool
---    ^ hover: (local) pool: FramePool {
+--    ^ hover: (local) pool: FramePool<Button, UIPanelButtonTemplate>
 
 local data = CreateFrame("Frame").myData
 --                                ^ diag: undefined-field
@@ -46,3 +46,13 @@ local opened = options:OpenPanel()
 options:Show()
 local plainHeading = ns.Tools:CreatePlain().heading
 --                                          ^ diag: undefined-field
+for acquired in ns.RowPool:EnumerateActive() do
+  acquired.label:Hide()
+  acquired:SetValue(1)
+  --       ^ hover: (method) function StatusBar:SetValue(
+end
+local slider = ns.PlainPool:Acquire()
+--    ^ hover: (local) slider: Slider {
+slider.label = nil
+local missing = slider.other
+--                     ^ diag: undefined-field

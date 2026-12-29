@@ -26,7 +26,7 @@ function Host:Stop(run)
 end
 
 -- A `nil` literal is a reset, not such a write: a field the file otherwise sets
--- only in an instance's constructor keeps the scan's `any`.
+-- only in an instance's constructor, to a value nothing types, holds anything.
 ---@class ResetTimer
 local timerPrototype = {}
 local timerMeta = { __index = timerPrototype }
@@ -43,7 +43,7 @@ end
 
 function timerPrototype:Label()
     return self.label
-    --          ^ hover: (field) label: any
+    --          ^ hover: (field) label: any?
 end
 
 return Host

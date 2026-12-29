@@ -48,3 +48,32 @@ local function assignedUnlessThere(widths)
     end
 end
 assignedUnlessThere({})
+
+-- Past the loop, which may not run, the `nil` from before it stands; a `repeat`
+-- body always runs.
+---@param widths number[]
+local function setPastLoops(widths)
+    ---@type {width: number}?
+    local last
+    for _ = 1, 2 do
+        for _, width in ipairs(widths) do
+            if not last or width > last.width then
+                last = { width = width }
+            end
+            print(last.width)
+        end
+        print(last.width)
+        --    ^ diag: need-check-nil
+    end
+    print(last.width)
+    --    ^ diag: need-check-nil
+    ---@type {width: number}?
+    local once
+    repeat
+        if not once or #widths > once.width then
+            once = { width = 1 }
+        end
+    until once.width > 0
+    print(once.width)
+end
+setPastLoops({})

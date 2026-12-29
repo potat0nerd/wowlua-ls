@@ -16,6 +16,7 @@ pub mod element_writes;
 pub mod layered_map;
 pub mod upvalues;
 pub mod overrides;
+pub mod declared_functions;
 
 #[cfg(test)]
 mod proptests;
@@ -356,7 +357,9 @@ impl AnyFieldWrites {
             Some(ValueType::Nil) => {
                 self.local_nil |= !expr.is_external() && !matches!(ir.expr(expr), Expr::Literal(ValueType::Nil));
             }
-            Some(ValueType::Any) => self.local_any |= !expr.is_external(),
+            // A `T[K]` a call leaves unbound is a value of any type, which the field holds
+            // beside the others; another `any` is a write the file can't type.
+            Some(ValueType::Any) if !ir.holds_unbound_access(expr) => self.local_any |= !expr.is_external(),
             Some(vt) => {
                 self.informative |= !ir.is_shapeless_table_type(&vt);
                 if !self.types.contains(&vt) {
@@ -424,6 +427,28 @@ fn scope_map_get<'a, K: Eq + std::hash::Hash>(
 pub enum NarrowTarget {
     Symbol(SymbolIndex),
     Field(SymbolIndex, Vec<String>),
+}
+
+/// Where a value a local can hold gets its type args
+/// ([`Ir::copied_type_arg_sources`]).
+pub enum TypeArgSource {
+    /// The args a `---@type` or `@param` declares for the local it was copied from.
+    Declared(Vec<ValueType>),
+    /// A field read or call, which carries its own.
+    Read(ExprId),
+}
+
+/// The type args every value of a local has, given each one's (`None` for a value
+/// that is read from the local itself): none when two differ or one has none.
+fn agreed_type_args(each: impl Iterator<Item = Option<Vec<ValueType>>>) -> Vec<ValueType> {
+    let mut agreed: Vec<ValueType> = Vec::new();
+    for args in each.flatten() {
+        if args.is_empty() || !(agreed.is_empty() || agreed == args) {
+            return Vec::new();
+        }
+        agreed = args;
+    }
+    agreed
 }
 
 /// What nil guards prove about the value read at one site
@@ -904,6 +929,10 @@ pub struct Ir {
     /// `bracket_expr_id` is used for and-guard suppression lookup;
     /// `table_expr_id` resolves the base type to check for nil.
     pub bracket_table_sites: Vec<(ExprId, ExprId, u32, u32)>,
+    /// The writes `t[k] = v` and, where `t` is no plain variable or its table isn't known
+    /// at build time, `t.k = v`, which write an element if `t` is a map or list. Other
+    /// `t.k = v` are only `field_assignments`.
+    pub element_write_sites: Vec<ElementWriteSite>,
     /// Binary-op sites for `invalid-op` and `redundant-or`/`redundant-and` diagnostics.
     /// Covers arithmetic, concatenation, comparison (ordered and equality), and
     /// logical ops. Equality (`==`/`~=`) has no built-in consumer — it is recorded
@@ -1063,7 +1092,18 @@ pub struct Ir {
     /// their receiver table: the field reads `base & M` while its write holds only
     /// the base, which `field-type-mismatch` accepts.
     pub narrowed_fields: HashSet<(TableIndex, String)>,
+    /// Class fields this file's view of the class types by the `---@type` on a write
+    /// through one value of it (`local row = CreateFrame(...)`, `row.label = x ---@type
+    /// T`). Reads take that type, but it declares nothing for the class's other values
+    /// (`Self::declared_field`).
+    pub cast_fields: HashSet<(TableIndex, String)>,
     pub call_resolutions: HashMap<ExprId, CallResolution>,
+    /// The calls, one for each return slot, that return a `T[K]` of a generic they leave
+    /// unbound (`CallResolution::unbound_generics`).
+    pub unbound_access_calls: HashSet<ExprId>,
+    /// The type args of the generic classes a workspace function returns, by return slot
+    /// (empty: unknown), as its defining file infers them (`DeferredSig::return_type_args`).
+    pub harvested_return_type_args: HashMap<FunctionIndex, Vec<Vec<ValueType>>>,
     pub and_guarded_call_exprs: HashSet<ExprId>,
     /// The callee of a method call on a field written before it (`t.f = function() end`
     /// then `t:f()`) → the value written, which the call runs: `need-check-nil` reads
@@ -1088,6 +1128,9 @@ pub struct Ir {
     pub and_guarded_nil_check_exprs: HashSet<ExprId>,
     pub assign_nil_check_bases: Vec<(ExprId, u32, u32)>,
     pub symbol_type_annotations: HashMap<SymbolIndex, ValueType>,
+    /// The type an assignment's own `---@type` gives the version it writes, by symbol and
+    /// version. A declaration's is in [`Self::symbol_type_annotations`].
+    pub written_type_annotations: HashMap<(SymbolIndex, usize), ValueType>,
     /// Locals declared with `---@type T!` (lateinit). The resolved type is the
     /// nil-stripped inner, but the runtime value can start as nil and be
     /// initialized later, so `if not x then x = init() end` is not redundant.
@@ -1119,6 +1162,10 @@ pub struct Ir {
     pub write_keyed_tables: HashSet<TableIndex>,
     /// Scope in which each VarArgs expression was created (for event-param narrowing).
     pub varargs_scope: HashMap<ExprId, ScopeIndex>,
+    /// The reads of a function's `...`, and the calls passing it on (`select(i, ...)`),
+    /// typed by what it is declared to hold: nil all the same where the caller passes
+    /// fewer values, like an element past a list's end.
+    pub declared_vararg_reads: HashSet<ExprId>,
     /// Display alias for event type parameters. When a symbol's type is `String(None)`
     /// but originated from an event type alias (e.g. `FrameEvent`, `WowEvent`),
     /// this stores the alias name so hover shows `WowEvent` instead of `string`.
@@ -1378,20 +1425,6 @@ pub enum SlotWrites {
     Scanned(Option<ExprId>),
 }
 
-/// Widen the types a field's writes give it, where one of them has no known type:
-/// the field could hold anything when the others only say `nil` (`self.cb = cb`,
-/// cleared with `self.cb = nil`), or when its `nil` initializer was skipped
-/// ([`field_union_exprs`]). `types` are the field's own.
-pub fn widen_untyped_write(types: &mut Vec<ValueType>, skip_primary: bool) {
-    let only_nil = !types.is_empty() && types.iter().all(|ty| *ty == ValueType::Nil);
-    if only_nil {
-        types.clear();
-    }
-    if (only_nil || skip_primary) && !types.contains(&ValueType::Any) {
-        types.push(ValueType::Any);
-    }
-}
-
 /// The writes a field with `primary` and `extras` unions, given whether a `nil`
 /// primary initializes it (`nil_primary`), and whether the primary is skipped. A
 /// slot field's are [`Ir::slot_union_exprs`].
@@ -1403,6 +1436,19 @@ pub fn field_union_exprs(primary: ExprId, extras: &[ExprId], nil_primary: bool) 
         std::iter::once(primary).chain(extras.iter().copied()).collect()
     };
     (exprs, skip_primary)
+}
+
+/// Widens the types a field's writes give it (`types[from..]`) where one of them
+/// didn't resolve and all the field is known to hold is a reset: the `nil`
+/// initializer skipped for its reassignments (`skip_primary`), or the `nil` of the
+/// writes that did resolve (`self.x = v` in one method, `self.x = nil` in another).
+/// The field could hold any type.
+pub fn widen_unknown_beside_reset(types: &mut Vec<ValueType>, from: usize, skip_primary: bool) {
+    let written = &types[from..];
+    let only_reset = !written.is_empty() && written.iter().all(|vt| matches!(vt, ValueType::Nil));
+    if (skip_primary || only_reset) && !types.contains(&ValueType::Any) {
+        types.push(ValueType::Any);
+    }
 }
 
 /// Extract all `TableIndex` values reachable from a `ValueType`.
@@ -1905,12 +1951,15 @@ impl Ir {
                 if !visited.insert(*idx) { return false; }
                 let t = self.table(*idx);
                 let with_own: Vec<String>;
+                let outer = bound;
                 let bound = if t.class_type_params.is_empty() {
                     bound
                 } else {
                     with_own = bound.iter().chain(&t.class_type_params).cloned().collect();
                     &with_own
                 };
+                // The args of a class are named where it is referred to, not by its own params.
+                if let Some(instance) = &t.instance_of && instance.type_args.iter().any(|arg| ensure_sufficient_stack(|| self.type_contains_type_variable_deep_inner(arg, visited, outer))) { return true; }
                 if let Some(v) = &t.value_type && ensure_sufficient_stack(|| self.type_contains_type_variable_deep_inner(v, visited, bound)) { return true; }
                 if let Some(k) = &t.key_type && ensure_sufficient_stack(|| self.type_contains_type_variable_deep_inner(k, visited, bound)) { return true; }
                 t.fields.values().any(|fi| fi.annotation.as_ref().is_some_and(|a| ensure_sufficient_stack(|| self.type_contains_type_variable_deep_inner(a, visited, bound))))
@@ -2125,6 +2174,7 @@ impl Ir {
                     let t = self.table(*idx);
                     if let Some(cn) = t.class_name.clone() {
                         if seen_class_names.iter().any(|n| n == &cn) {
+                            self.merge_instances(&mut result, *idx);
                             continue;
                         }
                         seen_class_names.push(cn);
@@ -2146,6 +2196,22 @@ impl Ir {
             }
         }
         ValueType::make_union(result)
+    }
+
+    /// Take `idx`, of a class `members` has, into the one of them it stands with: the
+    /// class without args unless both have the same (`TableInfo::instance_of`).
+    fn merge_instances(&self, members: &mut [ValueType], idx: TableIndex) {
+        let of = |idx: TableIndex| self.table(idx).instance_of.as_deref();
+        let held = members.iter_mut().find_map(|m| match m {
+            ValueType::Table(Some(held)) if self.same_class(*held, idx) => Some(held),
+            _ => None,
+        });
+        if let Some(held) = held
+            && let Some(class) = of(*held).or(of(idx)).map(|instance| instance.class)
+            && !self.same_type(&ValueType::Table(Some(*held)), &ValueType::Table(Some(idx)))
+        {
+            *held = class;
+        }
     }
 
     /// Returns a structural string signature for anonymous tables that carry
@@ -2180,6 +2246,9 @@ impl Ir {
     fn type_sig_str(&self, vt: Option<&ValueType>, depth: usize) -> String {
         if depth > 8 { return String::from("?"); }
         let Some(vt) = vt else { return String::from("_"); };
+        let type_args = |args: &[ValueType]| {
+            args.iter().map(|arg| self.type_sig_str(Some(arg), depth + 1)).collect::<Vec<_>>().join(",")
+        };
         match vt {
             ValueType::Any => "any".into(),
             ValueType::Nil => "nil".into(),
@@ -2211,7 +2280,10 @@ impl Ir {
             ValueType::Table(Some(idx)) => {
                 let t = self.table(*idx);
                 if let Some(ref cn) = t.class_name {
-                    return cn.clone();
+                    return match &t.instance_of {
+                        Some(instance) => format!("{cn}<{}>", type_args(&instance.type_args)),
+                        None => cn.clone(),
+                    };
                 }
                 let k = self.type_sig_str(t.key_type.as_ref(), depth + 1);
                 let v = self.type_sig_str(t.value_type.as_ref(), depth + 1);
@@ -2230,6 +2302,9 @@ impl Ir {
                 format!("I({})", parts.join("&"))
             }
             ValueType::TableShape(shape) => {
+                if let Some(instance) = &shape.instance_of {
+                    return format!("{}<{}>", self.type_sig_str(vt.carried_class().as_ref(), depth + 1), type_args(&instance.type_args));
+                }
                 let mut parts: Vec<String> = shape.fields.iter()
                     .map(|(n, t)| format!("{}:{}", n, self.type_sig_str(Some(t), depth + 1)))
                     .collect();
@@ -2449,6 +2524,14 @@ impl Ir {
         symbol_idx
     }
 
+    /// The [`Self::written_type_annotations`] of symbols no declaration types, whose
+    /// table literals are held to them as a declaration's is.
+    pub fn undeclared_written_types(&self) -> impl Iterator<Item = (SymbolIndex, usize, &ValueType)> {
+        self.written_type_annotations.iter()
+            .filter(|((symbol, _), _)| !self.symbol_type_annotations.contains_key(symbol))
+            .map(|(&(symbol, version), ty)| (symbol, version, ty))
+    }
+
     pub(super) fn set_type_source(&mut self, symbol_idx: SymbolIndex, expr_id: ExprId) {
         let symbol = &mut self.symbols[symbol_idx.val()];
         let version = symbol.versions.last_mut().expect("symbol must have at least one version");
@@ -2650,6 +2733,44 @@ impl Ir {
             };
         }
         None
+    }
+
+    /// Whether an object of the class named `owner` may be the one `holder` describes: a
+    /// class the other inherits from, or a `holder` that isn't a class.
+    fn may_share_fields(&self, holder: TableIndex, owner: &str) -> bool {
+        let Some(&owner) = self.classes.get(owner).or_else(|| self.ext.classes.get(owner)) else { return true };
+        self.table(holder).class_name.is_none() || self.is_subclass_of(holder, owner) || self.is_subclass_of(owner, holder)
+    }
+
+    /// The tables of this file held in a field other files store elements into
+    /// (`PreResolvedGlobals::element_stores`).
+    pub(super) fn foreign_filled_tables(&self) -> HashSet<TableIndex> {
+        let mut filled = HashSet::default();
+        if self.ext.element_stores.is_empty() {
+            return filled;
+        }
+        let own = self.tables.iter().enumerate().map(|(i, table)| (TableIndex(i), &table.fields));
+        let overlaid = self.overlay_fields.iter().map(|(&table, fields)| (table, fields));
+        for (holder, name, fi) in own.chain(overlaid).flat_map(|(table, fields)| fields.iter().map(move |(name, fi)| (table, name, fi))) {
+            let Some(stores) = self.ext.element_stores.get(name) else { continue };
+            let foreign = |store: &crate::pre_globals::ElementStore| {
+                Some(store.file.as_path()) != self.file_path.as_deref()
+                    && store.owner.as_ref().is_none_or(|owner| self.may_share_fields(holder, owner))
+            };
+            if !stores.iter().any(foreign) {
+                continue;
+            }
+            for &write in std::iter::once(&fi.expr).chain(&fi.extra_exprs) {
+                let mut values = vec![write];
+                while let Some(value) = values.pop() {
+                    match self.expr(self.ungrouped(value)) {
+                        Expr::BinaryOp { op: crate::ast::Operator::Or, lhs, rhs } => values.extend([*lhs, *rhs]),
+                        _ => filled.extend(self.find_table_index(value).filter(|table| !table.is_external())),
+                    }
+                }
+            }
+        }
+        filled
     }
 
     /// Whether `expr` reads a field of another file's list: one the workspace scan
@@ -3167,10 +3288,22 @@ impl Ir {
         }
     }
 
+    /// Whether `expr`, or an operand of the `or` chain it is, is a call returning a
+    /// `T[K]` it leaves unbound ([`Self::unbound_access_calls`]).
+    pub fn holds_unbound_access(&self, expr: ExprId) -> bool {
+        if self.unbound_access_calls.is_empty() {
+            return false;
+        }
+        let mut operands = vec![expr];
+        self.or_operands(expr, &mut operands);
+        operands.iter().any(|e| self.unbound_access_calls.contains(e))
+    }
+
     /// The parts of the value `expr` that say more than `any`, as the slot harvest
     /// takes a write: the value itself, or of an `or` chain the operands that do
     /// (`t.f = t.f or {}`, the field read in its own write untyped or unresolved),
-    /// else none.
+    /// else none. A `T[K]` a call leaves unbound counts too: the slot holds a value of
+    /// any type beside the others.
     pub fn typed_operands(&self, expr: ExprId, resolve: &mut impl FnMut(ExprId) -> Option<ValueType>) -> Vec<ExprId> {
         if self.self_reads.contains(&expr) {
             return Vec::new();
@@ -3180,7 +3313,7 @@ impl Ir {
             self.or_operands(expr, &mut operands);
             operands.iter().any(|e| self.self_reads.contains(e))
         };
-        if resolve(expr).is_some_and(|ty| !ty.contains_any()) && !reads_itself() {
+        if resolve(expr).is_some_and(|ty| !ty.contains_any() || self.unbound_access_calls.contains(&expr)) && !reads_itself() {
             return vec![expr];
         }
         match *self.expr(expr) {
@@ -3916,6 +4049,25 @@ impl Ir {
         self.get_field(idx, "__call").or_else(|| table.parent_classes.iter().find_map(|&p| self.get_field(p, "__call")))
     }
 
+    /// The field a write of `field_name` to `table_idx` is checked against: what
+    /// [`Self::get_field`] reads, past a type only another write's `---@type` gave it
+    /// (`Self::cast_fields`).
+    pub fn declared_field(&self, table_idx: TableIndex, field_name: &str) -> Option<&FieldInfo> {
+        let is_cast = |owner: TableIndex| self.cast_fields.contains(&(owner, field_name.to_string()));
+        let owners = || std::iter::once(table_idx).chain(self.table(table_idx).parent_classes.iter().copied());
+        if self.cast_fields.is_empty() || !owners().any(is_cast) {
+            return self.get_field(table_idx, field_name);
+        }
+        owners().find_map(|owner| {
+            let own = self.table(owner).fields.get(field_name);
+            match (is_cast(owner), owner.is_external()) {
+                (true, false) => None,
+                (true, true) => own,
+                (false, _) => self.overlay_fields.get(&owner).and_then(|fields| fields.get(field_name)).or(own),
+            }
+        })
+    }
+
     /// The field `field_name` this file writes on its own table of the workspace
     /// class `table_idx` (`Self::class_stand_ins`), which a read through the class
     /// reads once the writes are settled (`Self::stand_ins_settled`).
@@ -4136,6 +4288,27 @@ impl Ir {
             && fi.extra_exprs.is_empty()
             && fi.annotation.is_none()
             && table.parent_classes.iter().any(|&p| self.get_field(p, field_name).is_some_and(|pf| pf.expr == fi.expr))
+    }
+
+    /// Whether writing `value` to `field_name` through the class table `table_idx` is a
+    /// write of a field a parent class declares (`@field`), which gives the class no
+    /// field of its own, typed by the value. So it is where the declared type says all
+    /// there is of a value (`ValueType::is_plain_value`); a subclass's table or function
+    /// may be more than the parent declares (`self.frame = CreateFrame("Button")` for a
+    /// `Frame`), and gives the class its own field. A later value of a list (`a.x, a.y =
+    /// f()`) never does on another file's class.
+    pub fn writes_inherited_field(&self, table_idx: TableIndex, field_name: &str, value: ExprId) -> bool {
+        if self.table(table_idx).fields.contains_key(field_name)
+            || self.overlay_fields.get(&table_idx).is_some_and(|fields| fields.contains_key(field_name))
+        {
+            return false;
+        }
+        let Some(field) = self.get_field(table_idx, field_name).filter(|f| !f.scan_inferred()) else { return false };
+        let Some(declared) = &field.annotation else { return false };
+        declared.is_plain_value(&|idx| self.table(idx).enum_kind)
+            || *declared != ValueType::Any
+                && table_idx.is_external()
+                && matches!(self.expr(value), Expr::FunctionCall { ret_index: 1.., .. } | Expr::VarArgs(1.., _))
     }
 
     /// Collapse a field-type union by dropping any table member whose field set
@@ -4444,7 +4617,7 @@ impl Ir {
                 Expr::SymbolRef(..) => src,
                 Expr::StripNil(inner) | Expr::StripFalsy(inner) | Expr::StripTruthy(inner)
                 | Expr::CastRemove(inner, _) | Expr::TypeFilter(inner, _) => *inner,
-                Expr::AssignNarrow { inner, .. } => *inner,
+                Expr::AssignNarrow { inner, .. } | Expr::OverloadNarrow { inner, .. } => *inner,
                 _ => return None,
             };
             // Each step goes to an earlier version, so the walk ends.
@@ -4455,8 +4628,225 @@ impl Ir {
         }
     }
 
+    /// What each value the version `ver` of `sym_idx` can hold gets its type args
+    /// from, where `version_type_args` finds none: the reads, calls and declared
+    /// locals it was copied from (`local q = self.q`, `local r = q`), one per
+    /// branch or operand where several may have given it (`a or b`, the writes an
+    /// upvalue can see). A `nil` says nothing. `None` when a value has no args to
+    /// give, or the version doesn't hold a generic class.
+    pub fn copied_type_arg_sources(
+        &self,
+        sym_idx: SymbolIndex,
+        ver: usize,
+        call_type_args: &HashMap<ExprId, Vec<ValueType>>,
+    ) -> Option<Vec<TypeArgSource>> {
+        let ty = self.sym(sym_idx).versions.get(ver)?.resolved_type.as_ref()?;
+        if !self.holds_generic_class(ty) {
+            return None;
+        }
+        let mut sources = Vec::new();
+        let mut seen: HashSet<(SymbolIndex, usize)> = HashSet::from_iter([(sym_idx, ver)]);
+        let mut pending = vec![self.sym(sym_idx).versions[ver].type_source?];
+        while let Some(expr) = pending.pop() {
+            if call_type_args.contains_key(&expr) {
+                sources.push(TypeArgSource::Read(expr));
+                continue;
+            }
+            match self.expr(expr) {
+                Expr::SymbolRef(s, v) => {
+                    if !seen.insert((*s, *v)) {
+                        continue;
+                    }
+                    let version = self.sym(*s).versions.get(*v)?;
+                    if !version.type_args.is_empty() {
+                        sources.push(TypeArgSource::Declared(version.type_args.clone()));
+                    } else if let Some(source) = version.type_source {
+                        pending.push(source);
+                    } else if !self.local_decl_symbols.contains(s) {
+                        return None;
+                    }
+                }
+                Expr::Grouped(inner) | Expr::StripNil(inner) | Expr::StripFalsy(inner) | Expr::StripTruthy(inner)
+                | Expr::CastRemove(inner, _) | Expr::TypeFilter(inner, _) | Expr::AssignNarrow { inner, .. } => pending.push(*inner),
+                Expr::BranchMerge(values) => pending.extend(values),
+                Expr::BinaryOp { op: crate::ast::Operator::Or, lhs, rhs } => pending.extend([*lhs, *rhs]),
+                Expr::BinaryOp { op: crate::ast::Operator::And, rhs, .. } => pending.push(*rhs),
+                Expr::Literal(ValueType::Nil | ValueType::Boolean(Some(false))) => {}
+                Expr::FieldAccess { .. } => sources.push(TypeArgSource::Read(expr)),
+                _ => return None,
+            }
+        }
+        Some(sources)
+    }
+
+    /// The type args the calls written to a field (`self.pool = NewPool("Button")`)
+    /// give its value: none where two writes give different ones, since a read may see
+    /// either. A write whose args aren't known says nothing, nor one bound to `nil`: a
+    /// value starting out empty (`self.stream = NewStream(function() return nil end)`)
+    /// is given others later. Those of the other files writing it count too
+    /// (`slot_others`, `class_slots`).
+    pub fn written_type_args<'a>(
+        &'a self,
+        field: &FieldInfo,
+        call_type_args: &'a HashMap<ExprId, Vec<ValueType>>,
+    ) -> Option<&'a Vec<ValueType>> {
+        let others = self.slot_others.get(&field.expr).or_else(|| self.class_slots.get(&field.expr)).copied().flatten();
+        let mut called = false;
+        let mut known: Vec<&Vec<ValueType>> = Vec::new();
+        for write in std::iter::once(field.expr).chain(field.extra_exprs.iter().copied()).chain(others) {
+            let Some(values) = self.write_type_args(write, call_type_args) else { continue };
+            for (args, from_call) in values {
+                if !args.contains(&ValueType::Nil) {
+                    called |= from_call;
+                    known.push(args);
+                }
+            }
+        }
+        let (&args, rest) = known.split_first()?;
+        (called && rest.iter().all(|&other| other == args)).then_some(args)
+    }
+
+    /// The type args of each value the write `write` of a field may give it, and whether
+    /// a call gives them: of an `and`/`or` chain (`self.pool = self.pool or NewPool()`),
+    /// each operand, but for one reading the field back. `None` when one's aren't known.
+    fn write_type_args<'a>(
+        &'a self,
+        write: ExprId,
+        call_type_args: &'a HashMap<ExprId, Vec<ValueType>>,
+    ) -> Option<Vec<(&'a Vec<ValueType>, bool)>> {
+        let mut values = Vec::new();
+        let mut pending = vec![write];
+        while let Some(value) = pending.pop() {
+            if let Some(args) = call_type_args.get(&value) {
+                values.push((args, true));
+                continue;
+            }
+            match self.expr(value) {
+                Expr::Grouped(inner) => pending.push(*inner),
+                Expr::BinaryOp { op: crate::ast::Operator::Or, lhs, rhs } => pending.extend([*lhs, *rhs]),
+                Expr::BinaryOp { op: crate::ast::Operator::And, rhs, .. } => pending.push(*rhs),
+                Expr::Literal(_) | Expr::TableConstructor(_) => {}
+                Expr::SymbolRef(sym, ver) => values.push((self.version_type_args(*sym, *ver, call_type_args)?, false)),
+                Expr::FieldAccess { table, field, .. } if value != write && self.writes_field_back(write, *table, field) => {}
+                _ => return None,
+            }
+        }
+        Some(values)
+    }
+
+    /// Whether the field written `write` is the one `table.field` reads
+    /// (`self.pool = self.pool or NewPool()`).
+    pub fn writes_field_back(&self, write: ExprId, table: ExprId, field: &str) -> bool {
+        let Expr::SymbolRef(root, _) = *self.expr(table) else { return false };
+        self.field_assignments.iter()
+            .any(|fa| fa.actual_expr == write && fa.root_symbol == Some(root) && fa.field_name == field)
+    }
+
+    /// `ty` as the type of a value on its own: a generic class standing in another type
+    /// for one with its args (`TableInfo::instance_of`: an element of `Query<Row>[]`) is
+    /// the class, and its args come beside it. Members of a union of one class with
+    /// different args are the class with none, as is one beside any other table: an
+    /// object of a class inheriting it (`Ev<string> | NumberEv`) has args of its own.
+    pub fn split_instance(&self, ty: ValueType) -> (ValueType, Vec<ValueType>) {
+        // The class of an instance and its args. A map class's own key and value types
+        // are in its table, which stays.
+        let instance = |ty: &'_ ValueType| match ty {
+            ValueType::Table(Some(idx)) => {
+                let table = self.table(*idx);
+                let instance = table.instance_of.as_deref()?;
+                Some((if table.value_type.is_some() { *idx } else { instance.class }, instance.type_args.clone()))
+            }
+            ValueType::TableShape(shape) => shape.instance_of.as_deref().map(|instance| (instance.class, instance.type_args.clone())),
+            _ => None,
+        };
+        match ty {
+            ValueType::Union(ref members) | ValueType::Intersection(ref members) if members.iter().any(|m| instance(m).is_some()) => {
+                let mut args: Option<Vec<ValueType>> = None;
+                let mut agree = matches!(ty, ValueType::Union(_));
+                let mut split = Vec::with_capacity(members.len());
+                for member in members {
+                    let member = match instance(member) {
+                        Some((class, own)) => {
+                            agree &= args.as_ref().is_none_or(|args| self.same_type_args(args, &own));
+                            args = Some(own);
+                            ValueType::Table(Some(class))
+                        }
+                        None => {
+                            agree &= !matches!(member, ValueType::Table(_) | ValueType::TableShape(_) | ValueType::Intersection(_));
+                            member.clone()
+                        }
+                    };
+                    if !split.contains(&member) {
+                        split.push(member);
+                    }
+                }
+                agree &= split.iter().filter(|m| self.holds_generic_class(m)).count() == 1;
+                let args = args.filter(|_| agree).unwrap_or_default();
+                let ty = match (split.len(), &ty) {
+                    (1, _) => split.remove(0),
+                    (_, ValueType::Union(_)) => ValueType::Union(split),
+                    _ => ValueType::Intersection(split),
+                };
+                (ty, args)
+            }
+            ValueType::Secret(inner) => {
+                let (inner, args) = self.split_instance(*inner);
+                (ValueType::secret_of(inner), args)
+            }
+            ty => match instance(&ty) {
+                Some((class, args)) => (ValueType::Table(Some(class)), args),
+                None => (ty, Vec::new()),
+            },
+        }
+    }
+
+    /// Whether `a` and `b` are the same type, a generic class with the same args
+    /// standing for itself in two tables (another file's and this one's) included.
+    pub(super) fn same_type(&self, a: &ValueType, b: &ValueType) -> bool {
+        a == b || match (a, b) {
+            (ValueType::Table(Some(a)), ValueType::Table(Some(b))) => self.same_class(*a, *b)
+                && self.table(*a).instance_of.as_ref().zip(self.table(*b).instance_of.as_ref())
+                    .is_some_and(|(a, b)| self.same_type_args(&a.type_args, &b.type_args)),
+            _ => false,
+        }
+    }
+
+    fn same_type_args(&self, a: &[ValueType], b: &[ValueType]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| crate::syntax::stack::ensure_sufficient_stack(|| self.same_type(a, b)))
+    }
+
+    /// Whether `ty` is, or has as a member, a class with type args
+    /// (`TableInfo::instance_of`).
+    pub(super) fn holds_instance(&self, ty: &ValueType) -> bool {
+        match ty {
+            ValueType::Table(Some(idx)) => self.table(*idx).instance_of.is_some(),
+            ValueType::TableShape(shape) => shape.instance_of.is_some(),
+            ValueType::Union(members) | ValueType::Intersection(members) => members.iter().any(|m| self.holds_instance(m)),
+            _ => false,
+        }
+    }
+
+    /// Type the parameter at `pos` of local function `func_idx` by `ty`, taken from a
+    /// `fun(...)` type.
+    pub(super) fn set_param_decl_type(&mut self, func_idx: FunctionIndex, pos: usize, ty: ValueType) {
+        let (ty, args) = self.split_instance(ty);
+        if let Some(version) = self.param_decl_version_mut(func_idx, pos) {
+            version.resolved_type = Some(ty);
+            version.type_args = args;
+        }
+    }
+
+    /// Whether `ty` is a class with type params, or has one among its members.
+    fn holds_generic_class(&self, ty: &ValueType) -> bool {
+        match ty {
+            ValueType::Table(Some(idx)) => !self.table(*idx).class_type_params.is_empty(),
+            ValueType::Union(members) | ValueType::Intersection(members) => members.iter().any(|m| self.holds_generic_class(m)),
+            _ => false,
+        }
+    }
+
     /// The type args a value typed by `at` carries for its class's params:
-    /// `[number]` for `Box<number>` or `Box<number>?`, and for a parameterized
+    /// `[number]` for `Box<number>`, `Box<number>?` or `Box<number>!`, and for a parameterized
     /// `@alias` the args of the class it stands for, in that class's order
     /// (`---@alias StrStore<V> Store<string, V>`: `StrStore<number>` carries
     /// `[string, number]`). `ext_first` looks aliases up as
@@ -4476,7 +4866,7 @@ impl Ir {
                 return Some(args.to_vec());
             }
             // `secret<Box<number>>` is a `Box<number>`; its argument isn't the class's.
-            if let Some(inner) = expanded.as_ref().unwrap_or(at).secret_arg() {
+            if let ("secret", [inner]) = (base, args) {
                 expanded = Some(inner.clone());
                 continue;
             }
@@ -5557,6 +5947,23 @@ pub enum WriteReceiver {
 
 // ── Main struct ──────────────────────────────────────────────────────────────
 
+/// A call's arguments without a type whose parameters name generics of the callee, and
+/// those generics.
+#[derive(Default)]
+struct UntypedGenericArgs {
+    args: Vec<ExprId>,
+    generics: Vec<String>,
+}
+
+/// What a file adds to a list its constructor started (`Analysis::added_elements`).
+#[derive(Default, Clone)]
+struct AddedElements {
+    /// The values written in brackets.
+    values: Vec<ExprId>,
+    /// The calls passing the list, by (call, argument position).
+    calls: Vec<(ExprId, usize)>,
+}
+
 pub struct Analysis<'a> {
     pub tree: &'a SyntaxTree,
     pub ir: Ir,
@@ -5577,9 +5984,10 @@ pub struct Analysis<'a> {
     /// (`M.title.text = v`) — which `split_shared_instance_fields` gives each
     /// object its own view of.
     pub overlay_object_writes: Vec<OverlayObjectWrite>,
-    /// Scan placeholder reads that waited on a local a write of the field reads,
-    /// untyped yet (`Analysis::wait_on_local_write`): what is resolved through one
-    /// stays pending and uncached, to take the local's type once it is typed.
+    /// Field reads that waited on a write not typed yet: a scan placeholder's on a
+    /// local the write reads (`Analysis::wait_on_local_write`), another's where the
+    /// writes typed so far only reset the field. What is resolved through one stays
+    /// pending and uncached, to take the write's type once it is typed.
     pub placeholder_waits: usize,
     /// `@narrows-arg` mixins applied to field targets (`Mixin(self.Child, M)`);
     /// resolved after the fixpoint by `resolve_deferred_field_mixins`.
@@ -5646,10 +6054,23 @@ pub struct Analysis<'a> {
     /// carry type arguments from a call's return to the assigned receiver, so
     /// that subsequent method calls on that receiver can re-substitute T.
     pub call_type_args: HashMap<ExprId, Vec<ValueType>>,
+    /// The arguments that had no type yet when a call's generics were bound, where the
+    /// parameter names a generic (keyed by func_expr): it has its constraint there, or
+    /// nothing.
+    untyped_generic_args: HashMap<ExprId, UntypedGenericArgs>,
+    /// The calls resolved again once such an argument had a type
+    /// (`Analysis::take_calls_of_typed_arguments`).
+    retyped_argument_calls: HashSet<ExprId>,
+    /// The expressions whose `call_type_args` come from the type they read
+    /// (`Ir::split_instance`), not from a call's return.
+    element_type_args: HashSet<ExprId>,
     /// Generic substitutions computed at each call site (keyed by func_expr).
     /// Used by `resolve_overload_narrow` to substitute implicit generics
     /// (pass-through param TypeVariables) during sibling narrowing.
     pub call_site_generic_subs: HashMap<ExprId, HashMap<String, ValueType>>,
+    /// The call whose values a call's `returns<F>` stands for, by the outer call's callee
+    /// expression (one per call site, shared by its return slots).
+    projected_calls: HashMap<ExprId, resolve_call::ProjectedCall>,
     /// Cache of materialized field type args (Gap 1). Keyed by (enclosing
     /// table, field name); value is the resolved type-argument list.
     /// Populated lazily in `get_expr_type_args`'s FieldAccess branch so that
@@ -5657,6 +6078,17 @@ pub struct Analysis<'a> {
     /// re-materialize a fresh `Function(Some(idx))` per call site. Transient
     /// (per-Analysis), not serialized — dies with IR rebuild.
     pub field_type_args_cache: HashMap<(TableIndex, String), Vec<ValueType>>,
+    /// The type args of the reads a local was copied from, while
+    /// `copied_version_type_args` works out one local's: `None` for a read being
+    /// worked out, which may be read through the local (`node = node.next`), and for
+    /// one whose args only such a read has (`copied_args_pending`).
+    /// Without it, `node = c and node.left or node.right` a few times over would
+    /// visit every path. Emptied after each local, as a read's args may refine.
+    copied_read_args: HashMap<ExprId, Option<Vec<ValueType>>>,
+    /// Set by `copied_version_type_args` when a local was copied only from reads
+    /// still being worked out (`b = a.next`, asked for while working out `a = b.next`):
+    /// it has no args to give yet, rather than none.
+    copied_args_pending: bool,
     /// Class-level type-param substitutions (e.g. `T → string`) computed at each
     /// method call site, keyed by the method-name token's byte range. Carried to
     /// `AnalysisResult` so hover can show concrete bound types in the method
@@ -5684,6 +6116,19 @@ pub struct Analysis<'a> {
     /// table → (call, argument position). Collected when the fixpoint starts,
     /// read by `call_element_writes`.
     table_call_args: HashMap<TableIndex, Vec<(ExprId, usize)>>,
+    /// What's added later to the lists built with positional elements, which alone type
+    /// them. Only the type args of an element are checked against it
+    /// (`with_agreed_type_args`).
+    added_elements: HashMap<TableIndex, AddedElements>,
+    /// The functions written to fields (`view.onClick = function(row) end`).
+    function_writes: Vec<declared_functions::FunctionWrite>,
+    /// The type a function's `...` is declared to hold, by the function's scope.
+    vararg_types: HashMap<ScopeIndex, ValueType>,
+    /// The declaration of a field a function this file defines on it took the place of
+    /// (`define_function_field`): its expression and its type.
+    replaced_declarations: HashMap<(TableIndex, String), (ExprId, ValueType)>,
+    /// [`Ir::foreign_filled_tables`], as the fixpoint starts.
+    foreign_filled_tables: HashSet<TableIndex>,
     /// The (call, argument position) of each argument indexed in `table_call_args`.
     table_arg_calls: HashMap<ExprId, (ExprId, usize)>,
     /// The calls passing each table of `table_call_args` as an argument, which may fill
@@ -5706,11 +6151,19 @@ pub struct Analysis<'a> {
     /// a type `resolve_expr` doesn't cache.
     unlike_records: HashSet<TableIndex>,
     /// Set once the fixpoint has nothing left to try: reads that waited on
-    /// element types that never resolved then take what they can
-    /// (`Ir::unknown_element_tables`, a table's named fields).
+    /// element types or field writes that never resolved then take what they can
+    /// (`Ir::unknown_element_tables`, a table's named fields, a field's resets).
     elements_settled: bool,
     /// The expressions whose types `clear_expr_cache` dropped.
     dropped_reads: HashSet<ExprId>,
+    /// The variables a condition in a loop's body leaves set there, by the body's scope,
+    /// with the version from before the loop: it stands past a loop that never ran
+    /// (`Analysis::merge_values_past_loop`).
+    values_past_loops: HashMap<ScopeIndex, Vec<(SymbolIndex, usize)>>,
+    /// Whether, since the expression cache was last cleared, a field read gave
+    /// nothing because the writes typed so far only reset the field
+    /// (`resolve_field_of`).
+    reset_read_waited: bool,
     /// The keys and values of element writes that read the table they write into
     /// (`t[a] = t[b]`, `for _, v in ipairs(t) do t[v] = true end`), by that table.
     own_elements: HashSet<(TableIndex, ExprId)>,
@@ -5719,7 +6172,8 @@ pub struct Analysis<'a> {
     binding_awaits_elements: bool,
     /// The calls that waited on a variadic generic's argument with no type yet
     /// (`Mixin(f, M)` before `M` resolves), or on the field a `T[K]` they return
-    /// names (`indexed_access_waits`): the fixpoint and the deferred field
+    /// names (`indexed_access_waits`), or on what the unannotated function a
+    /// `returns<F>` stands for returns: the fixpoint and the deferred field
     /// writes go first, then they resolve again with `variadic_settled`, giving
     /// what never resolved `any`.
     variadic_waiting_calls: HashSet<ExprId>,
@@ -6011,6 +6465,7 @@ impl<'a> Analysis<'a> {
                 pending_enum_classes: HashMap::default(),
                 bracket_index_sites: Vec::new(),
                 bracket_table_sites: Vec::new(),
+                element_write_sites: Vec::new(),
                 binary_op_sites: Vec::new(),
                 condition_sites: Vec::new(),
                 unary_op_sites: Vec::new(),
@@ -6051,7 +6506,10 @@ impl<'a> Analysis<'a> {
                 narrowed_fields: HashSet::default(),
                 rewritten_upvalues: HashSet::default(),
                 outside_facts: HashSet::default(),
+                cast_fields: HashSet::default(),
                 call_resolutions: HashMap::default(),
+                unbound_access_calls: HashSet::default(),
+                harvested_return_type_args: HashMap::default(),
                 and_guarded_call_exprs: HashSet::default(),
                 assigned_method_callees: HashMap::default(),
                 and_guarded_flavor_exprs: HashMap::default(),
@@ -6061,12 +6519,14 @@ impl<'a> Analysis<'a> {
                 and_guarded_nil_check_exprs: HashSet::default(),
                 assign_nil_check_bases: Vec::new(),
                 symbol_type_annotations: HashMap::default(),
+                written_type_annotations: HashMap::default(),
                 lateinit_symbols: HashSet::default(),
                 upvalue_entries: HashMap::default(),
                 upvalue_merges: HashSet::default(),
                 local_redeclarations: HashSet::default(),
                 write_keyed_tables: HashSet::default(),
                 varargs_scope: HashMap::default(),
+                declared_vararg_reads: HashSet::default(),
                 event_type_display: HashMap::default(),
                 addon_table_override,
                 addon_ns_views: HashSet::default(),
@@ -6138,8 +6598,14 @@ impl<'a> Analysis<'a> {
             merged_builders: HashMap::default(),
             nameless_built: HashMap::default(),
             call_type_args: HashMap::default(),
+            untyped_generic_args: HashMap::default(),
+            retyped_argument_calls: HashSet::default(),
+            element_type_args: HashSet::default(),
             call_site_generic_subs: HashMap::default(),
+            projected_calls: HashMap::default(),
             field_type_args_cache: HashMap::default(),
+            copied_read_args: HashMap::default(),
+            copied_args_pending: false,
             method_decl_subs: HashMap::default(),
             multi_return_siblings: HashMap::default(),
             chain_prefixes: narrowing::ChainPrefixCaches::default(),
@@ -6147,6 +6613,11 @@ impl<'a> Analysis<'a> {
             deferred_sibling_narrowings: Vec::new(),
             passthrough_candidates: None,
             table_call_args: HashMap::default(),
+            added_elements: HashMap::default(),
+            function_writes: Vec::new(),
+            vararg_types: HashMap::default(),
+            replaced_declarations: HashMap::default(),
+            foreign_filled_tables: HashSet::default(),
             table_arg_calls: HashMap::default(),
             table_fill_calls: HashMap::default(),
             call_element_write_memo: HashMap::default(),
@@ -6157,6 +6628,8 @@ impl<'a> Analysis<'a> {
             unlike_records: HashSet::default(),
             elements_settled: false,
             dropped_reads: HashSet::default(),
+            values_past_loops: HashMap::default(),
+            reset_read_waited: false,
             own_elements: HashSet::default(),
             binding_awaits_elements: false,
             variadic_waiting_calls: HashSet::default(),
@@ -6507,6 +6980,12 @@ pub fn is_table_subtype_impl(
     actual: &ValueType,
     expected: &ValueType,
 ) -> bool {
+    if let Some(class) = actual.carried_class() {
+        return is_table_subtype_impl(ir, resolved_expr_cache, &class, expected);
+    }
+    if let Some(class) = expected.carried_class() {
+        return is_table_subtype_impl(ir, resolved_expr_cache, actual, &class);
+    }
     match (actual, expected) {
         // Opaque aliases: different names are never assignable
         (ValueType::OpaqueAlias(a, _), ValueType::OpaqueAlias(b, _)) if a != b => false,

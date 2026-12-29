@@ -113,16 +113,13 @@ fn union_receiver_declares_field(
     ident_start: u32,
     field_name: &str,
 ) -> bool {
-    let Some(sym) = root_symbol else { return false };
-    let Some(rt) = analysis.symbol_resolved_type_at(sym, ident_start) else { return false };
     // `any & Template` (a frame of a type no stub declares): the unknown part may
     // be what has the field.
-    if matches!(rt, ValueType::Intersection(parts) if parts.iter().any(super::is_type_permissive)) { return true; }
-    if !matches!(rt, ValueType::Union(_)) { return false; }
-    let mut indices = Vec::new();
-    super::collect_class_indices(rt, &mut indices);
-    // A single-table union (`Foo | string`, `T | nil`) already resolves to that
-    // one member and is checked normally; only a real multi-table union is lenient.
-    if indices.len() < 2 { return false; }
-    indices.iter().any(|&idx| analysis.class_has_annotated_field(idx, field_name))
+    if root_symbol.and_then(|sym| analysis.symbol_resolved_type_at(sym, ident_start))
+        .is_some_and(|rt| matches!(rt, ValueType::Intersection(parts) if parts.iter().any(super::is_type_permissive)))
+    {
+        return true;
+    }
+    super::union_receiver_tables(analysis, root_symbol, ident_start).iter()
+        .any(|&idx| analysis.class_has_annotated_field(idx, field_name))
 }

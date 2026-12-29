@@ -8,6 +8,7 @@ use crate::types::*;
 use super::Analysis;
 use super::{NarrowMap, NarrowTarget};
 use super::{AccessKind, ConditionKind, ExitElse};
+use super::overrides::MethodOf;
 use crate::syntax::stack::ensure_sufficient_stack;
 
 // ── IR Building (Phase 1) ──────────────────────────────────────────────────────
@@ -42,6 +43,11 @@ pub fn trimmed_node_end(node: SyntaxNode<'_>) -> u32 {
         tok = t.prev_token();
     }
     u32::from(node_range.end())
+}
+
+/// The range of `node`, up to its [`trimmed_node_end`].
+fn trimmed_range(node: SyntaxNode<'_>) -> (u32, u32) {
+    (u32::from(node.text_range().start()), trimmed_node_end(node))
 }
 
 
@@ -384,6 +390,7 @@ impl<'a> Analysis<'a> {
                 let new_scope_idx = self.insert_function_definition(func, scope_idx, false);
                 let func_idx = FunctionIndex(self.ir.functions.len() - 1);
                 self.apply_annotations(func_idx, scope_idx, assign.syntax());
+                self.type_params_by_written_type(func_idx, assign.syntax(), index, expression);
                 let expr_id = self.ir.push_expr(Expr::FunctionDef(func_idx));
                 self.ir.set_type_source(symbol_idx, expr_id);
                 if let Some(inner_block) = func.block() {
@@ -916,8 +923,18 @@ impl<'a> Analysis<'a> {
                 let mut guard_candidates = Vec::new();
                 Self::extract_nil_guard_symbols(&cond, &mut guard_candidates, &self.ir, scope_idx);
                 if let Some(inner_block) = branches[0].block() {
+                    let mut ungrouped = cond;
+                    while let Expression::GroupedExpression(g) = ungrouped {
+                        let Some(inner) = g.get_expression() else { break };
+                        ungrouped = inner;
+                    }
+                    let one_of_several = matches!(ungrouped, Expression::BinaryExpression(bin) if bin.kind() == Operator::Or);
                     for (sym_idx, strip_falsy, var_name) in guard_candidates {
                         if self.block_ensures_assigned_or_exits(&inner_block, &var_name, scope_idx) {
+                            // `if not best or v > best then best = v end` in a loop: set in
+                            // the rest of the body, but past the loop `best` may still hold
+                            // the `nil` from before.
+                            if one_of_several { self.note_values_past_loops(sym_idx, scope_idx); }
                             implicit_else_strip_nil.push((sym_idx, strip_falsy));
                         }
                     }
@@ -955,6 +972,56 @@ impl<'a> Analysis<'a> {
             });
         }
         exit_narrowing
+    }
+
+    /// Note the value `sym_idx` holds in `scope_idx` for the loops `scope_idx` is in that
+    /// it was set outside of, which may not run (`Analysis::values_past_loops`).
+    fn note_values_past_loops(&mut self, sym_idx: SymbolIndex, scope_idx: ScopeIndex) {
+        let versions = &self.ir.sym(sym_idx).versions;
+        let mut ver = self.ir.version_for_scope_ancestors_only(sym_idx, scope_idx);
+        // The condition's own terms narrow it for the ones after them, then restore it,
+        // each a version made of the one before.
+        while let Some(mut source) = versions[ver].type_source {
+            while let Expr::StripNil(inner) | Expr::StripFalsy(inner) = self.ir.expr(source) {
+                source = *inner;
+            }
+            match self.ir.expr(source) {
+                Expr::SymbolRef(sym, before) if *sym == sym_idx && *before < ver => ver = *before,
+                _ => break,
+            }
+        }
+        let set_in = versions[ver].created_in_scope;
+        let loops: Vec<ScopeIndex> = self.ir.ancestor_scopes(scope_idx)
+            .take_while(|&s| s != set_in)
+            .filter(|&s| self.ir.scope(s).is_loop)
+            .collect();
+        for body in loops {
+            let noted = self.values_past_loops.entry(body).or_default();
+            if !noted.contains(&(sym_idx, ver)) { noted.push((sym_idx, ver)); }
+        }
+    }
+
+    /// Past the loop with the body `body`, the variables noted for it hold the value from
+    /// before it or the one its body leaves.
+    fn merge_values_past_loop(&mut self, body: ScopeIndex) {
+        let Some(noted) = self.values_past_loops.remove(&body) else { return };
+        let Some(outer) = self.ir.scope(body).parent else { return };
+        for (sym_idx, before) in noted {
+            let after = self.ir.version_for_scope(sym_idx, body);
+            let paths = [before, after].map(|ver| self.ir.push_expr(Expr::SymbolRef(sym_idx, ver)));
+            let merged = self.ir.push_expr(Expr::BranchMerge(paths.to_vec()));
+            let def_node = self.ir.symbols[sym_idx.val()].versions[before].def_node;
+            let creation_order = self.ir.next_order();
+            self.ir.symbols[sym_idx.val()].versions.push(SymbolVersion {
+                def_node,
+                type_source: Some(merged),
+                resolved_type: None,
+                type_args: Vec::new(),
+                created_in_scope: outer,
+                creation_order,
+                original_type_source: None,
+            });
+        }
     }
 
     /// Apply the exit narrowings of the if-chains in `scope_idx` whose branch
@@ -1328,7 +1395,7 @@ impl<'a> Analysis<'a> {
                 } else {
                     None
                 };
-                let method = self.method_class(&names, scope_idx).map(|class| (class, field_name.as_str()));
+                let method = self.method_class(&names, scope_idx).map(|class| MethodOf { class, name: field_name.as_str(), on_value: false });
                 self.apply_annotations_with_owner(func_idx, scope_idx, func.syntax(), owner_class_owned.as_deref(), method);
                 let func_def_expr = self.ir.push_expr(Expr::FunctionDef(func_idx));
                 // The definition is a write of the field, as the workspace sees it
@@ -1440,7 +1507,7 @@ impl<'a> Analysis<'a> {
                         };
                         // Defined in a function, it may be on an object whose class is only
                         // known later (`local self = setmetatable({}, Class)`).
-                        if self.define_function_field(table_idx, &names, scope_idx, fi) || func_id.is_some() {
+                        if self.define_function_field(table_idx, &names, scope_idx, fi, false) || func_id.is_some() {
                             self.record_function_write(&names, scope_idx, func_def_expr);
                         }
                         let func_r = func.syntax().text_range();
@@ -1958,7 +2025,7 @@ impl<'a> Analysis<'a> {
         } else if let Some(expr) = expression {
             declared = self.build_field_value(ctx, target, expr, cached_multi_ret_call, &mut narrow_rhs_expr_id);
         } else if index >= expressions.len() {
-            self.build_field_multi_return(ctx, target, cached_multi_ret_call, &mut narrow_rhs_expr_id);
+            declared = self.build_field_later_value(ctx, target, *cached_multi_ret_call, &mut narrow_rhs_expr_id);
         }
         // Narrow the field after assignment so subsequent
         // accesses don't warn about nil. The narrowing is
@@ -2012,6 +2079,35 @@ impl<'a> Analysis<'a> {
         }
     }
 
+    /// The author's `---@type` for the value `target` is written: after the value, or at
+    /// the target's place in a trailing `---@type T1, T2`, heading a table constructor,
+    /// or on the line before.
+    fn written_type_annotation(ctx: &AssignCtx<'a, '_>, target: &AssignTarget<'a, '_>) -> Option<AnnotationType> {
+        let trailing = if ctx.trailing_types.is_empty() {
+            target.expression.and_then(|expr| Self::extract_inline_type(expr.syntax()))
+        } else {
+            ctx.trailing_types.get(target.index).cloned()
+        };
+        trailing
+            .or_else(|| match target.expression {
+                Some(Expression::TableConstructor(tc)) => Self::extract_table_constructor_type(tc.syntax()),
+                _ => None,
+            })
+            .or_else(|| ctx.annotations.var_type_at(target.index).cloned())
+    }
+
+    /// Whether `at` is `table`, or that and nil.
+    fn is_bare_table(at: &AnnotationType) -> bool {
+        match at {
+            AnnotationType::Simple(name) => name == "table",
+            AnnotationType::NonNil(inner) => Self::is_bare_table(inner),
+            AnnotationType::Union(members) => {
+                members.iter().all(|m| Self::is_bare_table(m) || matches!(m, AnnotationType::Simple(name) if name == "nil"))
+            }
+            _ => false,
+        }
+    }
+
     /// Whether an author annotation types the value `target` is written, as
     /// `build_field_value` reads one: a `---@class`/`---@enum` or `---@type` on the
     /// statement, one after the value, or one heading a table constructor.
@@ -2035,19 +2131,13 @@ impl<'a> Analysis<'a> {
         cached_multi_ret_call: &mut Option<ExprId>,
     ) {
         let AssignCtx { scope_idx, .. } = ctx;
-        let AssignTarget { ident, index, expressions, identifiers_len, names, .. } = target;
+        let AssignTarget { ident, names, .. } = target;
         // The field holding the element (`t.f` in `t.f[k] = v`) is read here.
         if names.len() >= 2 {
             self.ir.field_write_targets.push((scope_idx, names.to_vec()));
         }
-        if let Some(expr) = expressions.get(index) {
-            let expr_id = self.lower_expression(expr, scope_idx);
-            // Cache for multi-return if applicable
-            if index == expressions.len() - 1 && identifiers_len > expressions.len()
-                && matches!(self.ir.expr(expr_id), Expr::FunctionCall { .. }) {
-                    *cached_multi_ret_call = Some(expr_id);
-                }
-            self.record_field_element_write(ident, scope_idx, expr_id);
+        if let Some(expr_id) = self.lower_element_value(ctx, &target, cached_multi_ret_call) {
+            self.record_field_element_write(&ctx, &target, expr_id);
         }
         self.record_indexed_write_sites(ident, names, scope_idx);
     }
@@ -2055,16 +2145,101 @@ impl<'a> Analysis<'a> {
     /// Record `a.b[key] = value` as an element write into the table `a.b` holds,
     /// found when the fixpoint starts (`Ir::deferred_element_writes`): a list or
     /// map built in a field (`self.items[#self.items + 1] = v`).
-    fn record_field_element_write(&mut self, ident: Identifier<'a>, scope_idx: ScopeIndex, value: ExprId) {
-        let node = ident.syntax();
-        if node.kind() != SyntaxKind::BracketAccess {
-            return;
+    fn record_field_element_write(
+        &mut self,
+        ctx: &AssignCtx<'a, '_>,
+        target: &AssignTarget<'a, '_>,
+        value: ExprId,
+    ) {
+        let node = target.ident.syntax();
+        if node.kind() == SyntaxKind::BracketAccess
+            && let Some(key) = self.target_key(node)
+            && let Some(table) = node.children().next().and_then(|base| self.field_chain_expr(base, ctx.scope_idx))
+        {
+            self.ir.deferred_element_writes.push((table, key, value));
         }
-        let Some(key) = self.target_key(node) else { return };
-        let Some(table) = node.children().next().and_then(|base| self.field_chain_expr(base, scope_idx)) else {
-            return;
+        self.record_named_element_write(ctx, target, value);
+    }
+
+    /// Record the write `t.name = value` or `t[key] = value`, an element write where `t`
+    /// is a map or list, reading `t` anew.
+    fn record_named_element_write(
+        &mut self,
+        ctx: &AssignCtx<'a, '_>,
+        target: &AssignTarget<'a, '_>,
+        value: ExprId,
+    ) {
+        let node = target.ident.syntax();
+        let (key, key_range) = match node.kind() {
+            SyntaxKind::BracketAccess => {
+                let (Some(key), Some(key_node)) = (self.target_key(node), node.children().nth(1)) else { return };
+                (key, trimmed_range(key_node))
+            }
+            SyntaxKind::DotAccess => {
+                let Some(name) = node.children_with_tokens()
+                    .filter_map(|c| c.into_token())
+                    .filter(|t| t.kind() == SyntaxKind::Name)
+                    .last()
+                else {
+                    return;
+                };
+                let key = self.ir.push_expr(Expr::Literal(ValueType::String(Some(name.text().to_string()))));
+                (key, (u32::from(name.text_range().start()), u32::from(name.text_range().end())))
+            }
+            _ => return,
         };
-        self.ir.deferred_element_writes.push((table, key, value));
+        if let Some(table) = node.children().next().and_then(|base| self.field_chain_expr(base, ctx.scope_idx)) {
+            self.record_element_write_site(ctx, target, (table, key, value), key_range);
+        }
+    }
+
+    /// The source of what `target` is written: its expression, or the last one giving it a
+    /// further value (`a, b = f()`).
+    fn written_range(target: &AssignTarget<'a, '_>) -> (u32, u32) {
+        let expr = target.expression.or(target.expressions.last());
+        trimmed_range(expr.map_or(target.ident.syntax(), |expr| expr.syntax()))
+    }
+
+    /// Lower the value written to the element `target`: its expression, or a further
+    /// return value of the last one's call (`t[1], t[2] = f()`).
+    fn lower_element_value(
+        &mut self,
+        ctx: AssignCtx<'a, '_>,
+        target: &AssignTarget<'a, '_>,
+        cached_multi_ret_call: &mut Option<ExprId>,
+    ) -> Option<ExprId> {
+        let AssignCtx { scope_idx, .. } = ctx;
+        let AssignTarget { index, expressions, identifiers_len, .. } = *target;
+        let Some(expr) = target.expression else {
+            return self.later_value(ctx, expressions, index, *cached_multi_ret_call);
+        };
+        let expr_id = self.lower_expression(expr, scope_idx);
+        // Cache for multi-return if applicable
+        if index == expressions.len() - 1 && identifiers_len > expressions.len()
+            && matches!(self.ir.expr(expr_id), Expr::FunctionCall { .. }) {
+                *cached_multi_ret_call = Some(expr_id);
+            }
+        Some(expr_id)
+    }
+
+    /// Record the write of `value` to `target`, the element of `table` under `key`.
+    fn record_element_write_site(
+        &mut self,
+        ctx: &AssignCtx<'a, '_>,
+        target: &AssignTarget<'a, '_>,
+        (table, key, value): (ExprId, ExprId, ExprId),
+        key_range: (u32, u32),
+    ) {
+        let Some(base) = target.ident.syntax().children().next() else { return };
+        self.ir.element_write_sites.push(ElementWriteSite {
+            table,
+            key,
+            value,
+            value_annotated: Self::write_is_annotated(ctx, target),
+            table_range: trimmed_range(base),
+            key_range,
+            value_range: Self::written_range(target),
+        });
     }
 
     /// The key of the bracket access `node` in a write's target, which was lowered with
@@ -2073,6 +2248,17 @@ impl<'a> Analysis<'a> {
         let r = node.children().nth(1)?.text_range();
         let range = (u32::from(r.start()), u32::from(r.end()));
         self.ir.bracket_index_sites.iter().rev().find(|&&(_, s, e)| (s, e) == range).map(|&(key, _, _)| key)
+    }
+
+    /// Record `value`, a function or what may hold one, assigned to the field `ident`
+    /// names, whose table may declare its type (`type_declared_function_params`).
+    fn record_declared_function_write(&mut self, ident: Identifier<'a>, value: ExprId, scope_idx: ScopeIndex) {
+        if ident.has_prefix_expr_base() || ident.calls_anything() { return; }
+        let names = ident.names();
+        if let Some(table) = ident.syntax().children().next().and_then(|base| self.field_chain_expr(base, scope_idx)) {
+            let field = if ident.has_non_string_bracket_tail() { None } else { names.last().cloned() };
+            self.function_writes.push(super::declared_functions::FunctionWrite { table, field, value });
+        }
     }
 
     /// The read of a write target's `a.b.c` or `a.b[k]` chain, built without recording a
@@ -2202,16 +2388,22 @@ impl<'a> Analysis<'a> {
         narrow_rhs_expr_id: &mut Option<ExprId>,
     ) {
         let AssignCtx { assign, scope_idx, func_id, constructor_of, stmt_index, .. } = ctx;
-        let AssignTarget { ident, names, .. } = target;
+        let AssignTarget { ident, names, index, expression, .. } = target;
         let root_name = &names[0];
         let field_name = &names[names.len() - 1];
         let new_scope_idx = self.insert_function_definition(func, scope_idx, false);
         let func_idx = FunctionIndex(self.ir.functions.len() - 1);
         let method = (!ident.is_indexed_expression()).then(|| self.method_class(names, scope_idx)).flatten()
-            .map(|class| (class, field_name.as_str()));
+            .map(|class| MethodOf {
+                class,
+                name: field_name.as_str(),
+                on_value: !self.names_class_table(&names[..names.len() - 1], scope_idx),
+            });
         self.apply_annotations_with_owner(func_idx, scope_idx, assign.syntax(), None, method);
+        self.type_params_by_written_type(func_idx, assign.syntax(), index, expression);
         let func_def_expr = self.ir.push_expr(Expr::FunctionDef(func_idx));
         *narrow_rhs_expr_id = Some(func_def_expr);
+        self.record_declared_function_write(ident, func_def_expr, scope_idx);
         self.record_sub_field_write(ident, names, func_def_expr, scope_idx);
         if let Some(table_idx) = self.ir.find_method_receiver_table(root_name, scope_idx) {
             if names.len() > 2 {
@@ -2244,7 +2436,7 @@ impl<'a> Analysis<'a> {
                     description: None,
                     from_scan: false,
                 };
-                self.define_function_field(table_idx, names, scope_idx, fi);
+                self.define_function_field(table_idx, names, scope_idx, fi, true);
                 let ident_r = ident.syntax().text_range();
                 let func_r = func.syntax().text_range();
                 let root_sym = self.ir.get_symbol(&SymbolIdentifier::Name(root_name.to_string()), scope_idx);
@@ -2367,9 +2559,21 @@ impl<'a> Analysis<'a> {
     /// its hover, signature and definition show. Defined on the class's own table, which every
     /// instance reads it from, the function does replace the type, but a table literal
     /// still may leave it out (`Ir::omittable_functions`).
+    /// The parameters of a function `assigned` there, a value given for the declaration,
+    /// are typed by it; a method defined there is what it describes, and stays as written
+    /// (as `inherit_param_annotations` leaves it).
     /// Returns whether the declaration was kept.
-    fn define_function_field(&mut self, table_idx: TableIndex, names: &[String], scope_idx: ScopeIndex, mut fi: FieldInfo) -> bool {
+    fn define_function_field(&mut self, table_idx: TableIndex, names: &[String], scope_idx: ScopeIndex, mut fi: FieldInfo, assigned: bool) -> bool {
         let field_name = &names[names.len() - 1];
+        if let Some((expr, declared)) = self.ir.get_field(table_idx, field_name)
+            .filter(|f| !f.scan_inferred())
+            .and_then(|f| Some((f.expr, f.annotation.clone()?)))
+        {
+            if assigned && let Expr::FunctionDef(func) = *self.ir.expr(fi.expr) {
+                self.type_params_as_declared(func, &declared, Some(&ValueType::Table(Some(table_idx))));
+            }
+            self.replaced_declarations.entry((table_idx, field_name.clone())).or_insert((expr, declared));
+        }
         let declared = self.ir.get_field(table_idx, field_name)
             .filter(|f| !f.scan_inferred()
                 && f.annotation.as_ref().is_some_and(|ann| f.lateinit || ann.contains_nil()))
@@ -2424,15 +2628,9 @@ impl<'a> Analysis<'a> {
         narrow_rhs_expr_id: &mut Option<ExprId>,
     ) -> Option<ValueType> {
         let AssignCtx {
-            assign, scope_idx, func_id, constructor_of, stmt_index,
-            annotations: assign_annotations, trailing_types, flavor_guard: annotated_flavor_guard, ..
+            assign, scope_idx, annotations: assign_annotations, ..
         } = ctx;
-        let AssignTarget { ident, index, expressions, identifiers_len, names, .. } = target;
-        // An explicit inline `@private`/`@protected` on the assignment sets the
-        // field's visibility (Copy, so it survives later moves of the block).
-        let assign_visibility = assign_annotations.visibility;
-        let root_name = &names[0];
-        let field_name = &names[names.len() - 1];
+        let AssignTarget { index, expressions, identifiers_len, .. } = target;
         let mut expr_id = self.lower_expression(expr, scope_idx);
         *narrow_rhs_expr_id = Some(expr_id);
         // Cache for multi-return if this is the last RHS and
@@ -2465,19 +2663,34 @@ impl<'a> Analysis<'a> {
         // target's position in a trailing `---@type T1, T2` list)
         // Also checks inside table constructor opening: `{ ---@type Foo ... }`
         // Falls back to the target's position in a preceding-line ---@type.
-        let inline_type = if trailing_types.is_empty() {
-            Self::extract_inline_type(expr.syntax())
-        } else {
-            trailing_types.get(index).cloned()
-        }
-            .or_else(|| {
-                if let Expression::TableConstructor(tc) = expr {
-                    Self::extract_table_constructor_type(tc.syntax())
-                } else {
-                    None
-                }
-            })
-            .or_else(|| assign_annotations.var_type_at(index).cloned());
+        let inline_type = Self::written_type_annotation(&ctx, &target);
+        self.record_field_write(ctx, target, expr, expr_id, inline_type, declared_class)
+    }
+
+    /// Register the field write `target = expr_id`, on the table its receiver holds or
+    /// deferred until that is known. `expr` is the expression the value comes from: the
+    /// target's own, or the call (or `...`) at the end of the list giving it a later
+    /// value. `inline_type` is the write's `---@type`, `declared_class` its `---@class`.
+    /// Returns the type they give it, where it resolves.
+    fn record_field_write(
+        &mut self,
+        ctx: AssignCtx<'a, '_>,
+        target: AssignTarget<'a, '_>,
+        expr: &Expression<'a>,
+        expr_id: ExprId,
+        inline_type: Option<AnnotationType>,
+        declared_class: Option<ValueType>,
+    ) -> Option<ValueType> {
+        let AssignCtx {
+            scope_idx, func_id, constructor_of, stmt_index,
+            annotations: assign_annotations, flavor_guard: annotated_flavor_guard, ..
+        } = ctx;
+        let AssignTarget { ident, names, .. } = target;
+        // An explicit inline `@private`/`@protected` on the assignment sets the
+        // field's visibility (Copy, so it survives later moves of the block).
+        let assign_visibility = assign_annotations.visibility;
+        let root_name = &names[0];
+        let field_name = &names[names.len() - 1];
         let inline_is_lateinit = inline_type.as_ref().is_some_and(|at| matches!(at, AnnotationType::NonNil(_)));
         let inline_annotation_text = inline_type.as_ref()
             .map(crate::annotations::format_annotation_type);
@@ -2488,8 +2701,16 @@ impl<'a> Analysis<'a> {
         // falls back to the expression type, creating a misleading display.
         let inline_annotation_text = if inline_annotation.is_some() { inline_annotation_text } else { None };
         let declared = inline_annotation.clone().or(declared_class);
+        if matches!(expr, Expression::TableConstructor(_) | Expression::BinaryExpression(_))
+            && expr.syntax().descendants().any(|node| node.kind() == SyntaxKind::FunctionDefinition)
+        {
+            self.record_declared_function_write(ident, expr_id, scope_idx);
+        }
         self.record_sub_field_write(ident, names, expr_id, scope_idx);
         self.fill_defaulted_constructor(ident, names, expr_id, scope_idx);
+        if names.len() > 2 {
+            self.record_named_element_write(&ctx, &target, expr_id);
+        }
         if let Some(table_idx) = self.ir.find_write_receiver_table(root_name, scope_idx) {
           if names.len() > 2 {
             // Deep chain (e.g. ns.sub.field = expr): try to
@@ -2655,7 +2876,10 @@ impl<'a> Analysis<'a> {
                     if inline_is_lateinit { field_info.lateinit = true; }
                     field_info.flavor_guard = self.inferred_flavor_guards
                         .field_write(table_idx, field_name, field_info.flavor_guard, annotated_flavor_guard, expr);
-                } else {
+                } else if inline_annotation.is_some()
+                    || assign_visibility != Visibility::Public
+                    || !self.ir.writes_inherited_field(table_idx, field_name, expr_id)
+                {
                     let assign_range = ident.syntax().text_range();
                     self.ir.tables[table_idx.val()].fields.insert(field_name.clone(), FieldInfo {
                         expr: expr_id,
@@ -2755,7 +2979,10 @@ impl<'a> Analysis<'a> {
                     // A table other files fill, written here a value saying no more
                     // of it (`App.Settings = CopyTable(...)`): the table stands.
                     self.ir.insert_overlay_field(table_idx, field_name.clone(), fi);
-                } else {
+                } else if inline_annotation.is_some()
+                    || assign_visibility != Visibility::Public
+                    || !self.ir.writes_inherited_field(table_idx, field_name, expr_id)
+                {
                     let assign_range = ident.syntax().text_range();
                     let overlay_vis = if assign_visibility != Visibility::Public {
                         assign_visibility
@@ -2840,6 +3067,7 @@ impl<'a> Analysis<'a> {
         } else if names.len() == 2 {
             // Table not found during Phase 1 (e.g. type comes from
             // function return) — defer to post-fixpoint resolution.
+            self.record_named_element_write(&ctx, &target, expr_id);
             let r = ident.syntax().text_range();
             let expr_r = expr.syntax().text_range();
             let receiver_version = self.deferred_receiver_version(root_name, scope_idx);
@@ -2878,72 +3106,52 @@ impl<'a> Analysis<'a> {
         Some(self.ir.push_expr(Expr::FunctionCall { func, args, arg_ranges, ret_index, call_range, discarded, is_method_call }))
     }
 
-    /// Lower a multi-return field assignment (`t.a, t.b = f()`): reuses the cached
-    /// call's args at the appropriate return index and registers the field, typed
-    /// by the target's position in a `---@type T1, T2` list.
-    fn build_field_multi_return(
+    /// The value an assignment's target at `index`, past the last expression, gets of
+    /// it: a later return of a call (`cached_multi_ret_call`, as lowered for the
+    /// target before) or a later `...`. `None` where the expression gives one value.
+    fn later_value(
+        &mut self,
+        ctx: AssignCtx<'a, '_>,
+        expressions: &[Expression<'a>],
+        index: usize,
+        cached_multi_ret_call: Option<ExprId>,
+    ) -> Option<ExprId> {
+        let AssignCtx { scope_idx, func_id, .. } = ctx;
+        let ret_index = (index + 1).checked_sub(expressions.len()).filter(|&i| i > 0)?;
+        match expressions.last()? {
+            // Reuses the cached call's args instead of re-lowering them.
+            Expression::FunctionCall(_) => cached_multi_ret_call.and_then(|id| self.call_return_slot(id, ret_index)),
+            // WoW passes (addonName, addonTable) at file scope
+            Expression::VarArgs(_) if func_id.is_none() && ret_index == 1 => {
+                let table_idx = self.ir.push_addon_ns_view();
+                Some(self.ir.push_expr(Expr::TableConstructor(table_idx)))
+            }
+            Expression::VarArgs(_) => {
+                let eid = self.ir.push_expr(Expr::VarArgs(ret_index, func_id.is_none()));
+                self.ir.varargs_scope.insert(eid, scope_idx);
+                Some(eid)
+            }
+            _ => None,
+        }
+    }
+
+    /// Build a field write past the assignment's last expression (`t.a, t.b = f()`),
+    /// typed by the target's position in a `---@type T1, T2` list. Returns the type
+    /// that gives the write, where it resolves.
+    fn build_field_later_value(
         &mut self,
         ctx: AssignCtx<'a, '_>,
         target: AssignTarget<'a, '_>,
-        cached_multi_ret_call: &mut Option<ExprId>,
+        cached_multi_ret_call: Option<ExprId>,
         narrow_rhs_expr_id: &mut Option<ExprId>,
-    ) {
-        let AssignCtx { scope_idx, annotations, trailing_types, .. } = ctx;
-        let AssignTarget { ident, index, expressions, names, .. } = target;
-        let root_name = &names[0];
-        let field_name = &names[names.len() - 1];
-        // Multi-return field assignment (e.g. self._h, self._s, self._l = func())
-        // Create a FunctionCall expr with the appropriate ret_index and
-        // update the field type so it reflects the function's @return types.
-        let mut slot = None;
-        if let Some(Expression::FunctionCall(_)) = expressions.last() {
-            let ret_index = index - (expressions.len() - 1);
-            slot = cached_multi_ret_call.and_then(|id| self.call_return_slot(id, ret_index));
-            if let Some(expr_id) = slot {
-                self.fill_defaulted_constructor(ident, names, expr_id, scope_idx);
-            }
-            if let Some(expr_id) = slot
-                && let Some(table_idx) = self.ir.find_table_for_symbol(root_name, scope_idx)
-                    && names.len() <= 2 {
-                            let raw = trailing_types.get(index).or_else(|| annotations.var_type_at(index)).cloned();
-                            let annotation = raw.as_ref().and_then(|at| self.resolve_declared_annotation_gen(at, &[]));
-                            // Like `build_field_value`, keep the text only for a resolved annotation.
-                            let text = raw.as_ref().filter(|_| annotation.is_some())
-                                .map(crate::annotations::format_annotation_type);
-                            let lateinit = matches!(raw, Some(AnnotationType::NonNil(_)));
-                            if !table_idx.is_external() {
-                                if let Some(field_info) = self.ir.tables[table_idx.val()].fields.get_mut(field_name) {
-                                    field_info.extra_exprs.push(expr_id);
-                                    Self::annotate_written_field(field_info, annotation, text, raw, lateinit);
-                                } else {
-                                    let vis = if root_name == "self" {
-                                        crate::annotations::default_visibility_for_name(field_name, self.implicit_protected_prefix)
-                                    } else {
-                                        Visibility::Public
-                                    };
-                                    let assign_range = ident.syntax().text_range();
-                                    self.ir.tables[table_idx.val()].fields.insert(field_name.clone(), FieldInfo {
-                                        expr: expr_id,
-                                        extra_exprs: Vec::new(),
-                                        visibility: vis,
-                                        annotation,
-                                        annotation_text: text,
-                                        annotation_type_raw: raw,
-                                        lateinit,
-                                        def_range: Some((u32::from(assign_range.start()), u32::from(assign_range.end()))),
-                                        flavor_guard: 0,
-                                        description: None,
-                                        from_scan: false,
-                                    });
-                                }
-                            } else if let Some(overlay_fi) = self.ir.get_overlay_field_mut(table_idx, field_name) {
-                                overlay_fi.extra_exprs.push(expr_id);
-                                Self::annotate_written_field(overlay_fi, annotation, text, raw, lateinit);
-                            }
-                        }
-        }
-        // What the write's narrowing reads: the slot, else a nil or a vararg's value.
-        *narrow_rhs_expr_id = Some(slot.unwrap_or_else(|| self.ir.push_expr(Expr::Unknown)));
+    ) -> Option<ValueType> {
+        let AssignCtx { annotations, trailing_types, .. } = ctx;
+        let AssignTarget { index, expressions, .. } = target;
+        let value = self.later_value(ctx, expressions, index, cached_multi_ret_call);
+        // What the write's narrowing reads: the value, else a nil.
+        *narrow_rhs_expr_id = Some(value.unwrap_or_else(|| self.ir.push_expr(Expr::Unknown)));
+        let inline_type = trailing_types.get(index).or_else(|| annotations.var_type_at(index)).cloned();
+        self.record_field_write(ctx, target, expressions.last()?, value?, inline_type, None)
     }
 
     /// Note a field write through a local holding `value or { ... }` on the
@@ -2987,29 +3195,6 @@ impl<'a> Analysis<'a> {
         }
     }
 
-    /// Give a field its write's `---@type` when it declares none yet.
-    fn annotate_written_field(
-        field_info: &mut FieldInfo,
-        annotation: Option<ValueType>,
-        text: Option<String>,
-        raw: Option<AnnotationType>,
-        lateinit: bool,
-    ) {
-        if field_info.annotation.is_none() {
-            if annotation.is_some() {
-                field_info.annotation = annotation;
-            }
-            if text.is_some() {
-                field_info.annotation_text = text;
-            }
-            if field_info.annotation_type_raw.is_none() {
-                field_info.annotation_type_raw = raw;
-            }
-        }
-        field_info.lateinit |= lateinit;
-    }
-
-
     /// Handle a bracket-indexed assignment on a single-name variable
     /// (`tbl[1] = expr`): lowers the RHS for side effects and records bracket
     /// table/key sites, without creating a new symbol version for the table.
@@ -3020,26 +3205,22 @@ impl<'a> Analysis<'a> {
         cached_multi_ret_call: &mut Option<ExprId>,
     ) {
         let AssignCtx { scope_idx, .. } = ctx;
-        let AssignTarget { ident, names, index, expressions, identifiers_len, .. } = target;
+        let AssignTarget { ident, names, .. } = target;
         let root_name = &names[0];
         // Bracket-indexed assignment on a single-name variable
         // (e.g. tbl[1] = "hello"): lower the RHS for side effects
         // but do NOT create a new symbol version — the assignment
         // targets an element, not the table variable itself.
-        if let Some(expr) = expressions.get(index) {
-            let expr_id = self.lower_expression(expr, scope_idx);
-            // Cache for multi-return if applicable
-            if index == expressions.len() - 1 && identifiers_len > expressions.len()
-                && matches!(self.ir.expr(expr_id), Expr::FunctionCall { .. }) {
-                    *cached_multi_ret_call = Some(expr_id);
-                }
+        if let Some(expr_id) = self.lower_element_value(ctx, &target, cached_multi_ret_call) {
             // Record bracket table site for need-check-nil on
             // single-name bases (e.g. `tbl[k] = v` where tbl is nullable).
+            let mut root_ref = None;
             if let Some(sym_idx) = self.get_symbol(&SymbolIdentifier::Name(root_name.clone()), scope_idx)
                 && let Some(base_node) = ident.syntax().children().next()
             {
                 let r = base_node.text_range();
                 let sym_ref = self.ir.push_expr(Expr::SymbolRef(sym_idx, self.ir.version_for_scope(sym_idx, scope_idx)));
+                root_ref = Some(sym_ref);
                 let dummy_key = self.ir.push_expr(Expr::Unknown);
                 let bracket_expr = self.ir.push_expr(Expr::BracketIndex { table: sym_ref, key: dummy_key, literal_key: None });
                 self.ir.bracket_table_sites.push((bracket_expr, sym_ref, u32::from(r.start()), u32::from(r.end())));
@@ -3066,6 +3247,9 @@ impl<'a> Analysis<'a> {
                     && let Some(key_node) = children.next()
                     && let Some(key_expr) = Expression::cast(key_node) {
                         let key_id = self.lower_expression(&key_expr, scope_idx);
+                        if let Some(table) = root_ref {
+                            self.record_element_write_site(&ctx, &target, (table, key_id, expr_id), trimmed_range(key_node));
+                        }
                         if let Some(table_idx) = self.ir.find_table_for_symbol(root_name, scope_idx)
                             && !table_idx.is_external() {
                                 self.ir.bracket_key_fields
@@ -3087,7 +3271,7 @@ impl<'a> Analysis<'a> {
                     }
                 // An element of an element (`name[a][b] = value`).
                 if !base_is_root_name {
-                    self.record_field_element_write(ident, scope_idx, expr_id);
+                    self.record_field_element_write(&ctx, &target, expr_id);
                 }
             }
         }
@@ -3148,6 +3332,7 @@ impl<'a> Analysis<'a> {
             let new_scope_idx = self.insert_function_definition(func, scope_idx, false);
             let func_idx = FunctionIndex(self.ir.functions.len() - 1);
             self.apply_annotations(func_idx, scope_idx, assign.syntax());
+            self.type_params_by_written_type(func_idx, assign.syntax(), index, expression);
             let expr_id = self.ir.push_expr(Expr::FunctionDef(func_idx));
             self.ir.set_type_source(symbol_idx, expr_id);
             self.record_target_value(ident, expr_id, Self::write_is_annotated(&ctx, &target), None);
@@ -3174,31 +3359,8 @@ impl<'a> Analysis<'a> {
                             *cached_multi_ret_call = Some(expr_id);
                         }
                 lowered
-            } else if let Some(Expression::FunctionCall(_)) = expressions.last() {
-                if index >= expressions.len() {
-                    let ret_index = index - (expressions.len() - 1);
-                    // Reuse the cached call's args instead of re-lowering
-                    cached_multi_ret_call.and_then(|id| self.call_return_slot(id, ret_index))
-                } else {
-                    None
-                }
-            } else if matches!(expressions.last(), Some(Expression::VarArgs(_))) {
-                if index >= expressions.len() {
-                    let ret_index = index - (expressions.len() - 1);
-                    if func_id.is_none() && ret_index == 1 {
-                        // WoW passes (addonName, addonTable) at file scope
-                        let table_idx = self.ir.push_addon_ns_view();
-                        Some(self.ir.push_expr(Expr::TableConstructor(table_idx)))
-                    } else {
-                        let eid = self.ir.push_expr(Expr::VarArgs(ret_index, func_id.is_none()));
-                        self.ir.varargs_scope.insert(eid, scope_idx);
-                        Some(eid)
-                    }
-                } else {
-                    None
-                }
             } else {
-                None
+                self.later_value(ctx, expressions, index, *cached_multi_ret_call)
             };
             let symbol_idx = self.ir.insert_or_version_global(SymbolIdentifier::Name(root_name.clone()), scope_idx, node, func_id.is_some());
             let current_guard = self.ir.symbols[symbol_idx.val()].flavor_guard;
@@ -3287,6 +3449,17 @@ impl<'a> Analysis<'a> {
                         ver.original_type_source = ver.type_source;
                     }
                 }
+                // The author's type for the value, as on a declaration. A bare `table` says
+                // less than most values do (`DB = DB or { ... }`), and a `@class` types its
+                // definition below.
+                if (index > 0 || assign_annotations.class.is_none())
+                    && let Some(at) = Self::written_type_annotation(&ctx, &target)
+                    && !Self::is_bare_table(&at)
+                    && let Some(vt) = self.apply_written_type(symbol_idx, &at)
+                {
+                    let version = self.ir.symbols[symbol_idx.val()].versions.len() - 1;
+                    self.ir.written_type_annotations.insert((symbol_idx, version), vt);
+                }
             }
             // Apply @class annotation on global assignments
             // (e.g. `---@class Foo\nMyMixin = {}`)
@@ -3312,14 +3485,6 @@ impl<'a> Analysis<'a> {
                     if !has_type_ann {
                         self.ir.class_def_symbols.insert(symbol_idx, class_table_idx);
                     }
-            }
-
-            // A `---@type` on the write types the value it assigns, as on a field's.
-            // The variable isn't declared by it: later writes keep their own types.
-            if assign_annotations.class.is_none()
-                && let Some(at) = Self::plain_write_type(&ctx, &target)
-            {
-                self.apply_write_type(symbol_idx, &at);
             }
 
             // `Derived = CreateFromMixins(Base, …)` for a global that is
@@ -3938,6 +4103,13 @@ impl<'a> Analysis<'a> {
                 self.expand_tail_call_returns(fid);
                 self.synthesize_correlated_return_overloads(fid);
             }
+        // A `repeat` body always runs, and a while loop's own merge below covers its
+        // variables.
+        if popped_block.syntax().parent().is_some_and(|node| node.kind() == SyntaxKind::RepeatUntilLoop)
+            || pending_while_narrowings.iter().any(|narrowing| narrowing.body_scope == popped_scope)
+        {
+            self.values_past_loops.remove(&popped_scope);
+        }
         // Apply pending while-loop exit narrowings when a while body scope pops.
         // First, merge body-reassigned symbols with their pre-loop types —
         // the loop body may not execute (condition false on entry), so the
@@ -4036,6 +4208,8 @@ impl<'a> Analysis<'a> {
             && let Some(parent_scope) = self.ir.scopes[popped_scope.val()].parent {
                 self.forward_versions_to_parent(popped_scope, parent_scope);
             }
+        // Over what was forwarded, which leaves out the value from before the loop.
+        self.merge_values_past_loop(popped_scope);
     }
 
     /// Forward symbol versions from `popped_scope` to `parent_scope`.
@@ -4180,15 +4354,15 @@ impl<'a> Analysis<'a> {
     }
 
     /// Give the function `func_idx` the annotations written on it. `method` is the
-    /// class it is a method of and its name there, whose parents' method it overrides
+    /// one of a class it defines, whose parents' method it overrides
     /// (`inherit_param_annotations`).
-    pub(super) fn apply_annotations_with_owner(&mut self, func_idx: FunctionIndex, _scope_idx: ScopeIndex, node: SyntaxNode<'_>, owner_class_name: Option<&str>, method: Option<(TableIndex, &str)>) {
+    pub(super) fn apply_annotations_with_owner(&mut self, func_idx: FunctionIndex, _scope_idx: ScopeIndex, node: SyntaxNode<'_>, owner_class_name: Option<&str>, method: Option<MethodOf<'_>>) {
         if let Some(name) = owner_class_name {
             self.function_owner_class.insert(func_idx, name.to_string());
         }
         let mut annotations = extract_annotations(node);
-        if let Some((class, name)) = method {
-            self.inherit_param_annotations(func_idx, class, name, &mut annotations);
+        if let Some(method) = method {
+            self.inherit_param_annotations(func_idx, method, &mut annotations);
         }
         if annotations.public {
             self.ir.public_functions.insert(func_idx);
@@ -4252,6 +4426,14 @@ impl<'a> Analysis<'a> {
                 if !self.ir.param_is_inherited(func_idx, func_args.len()) {
                     self.vararg_user_annotated_fns.insert(func_idx);
                 }
+                // `params<E>` is `any` here: what it gives depends on the event.
+                let says_any = matches!(&p.typ, AnnotationType::Simple(name) if name == "any");
+                if let Some(vt) = self.resolve_nested_annotation(&p.typ, generics)
+                    && (says_any || !matches!(vt, ValueType::Any))
+                {
+                    let vt = if p.optional { ValueType::union(vt, ValueType::Nil) } else { vt };
+                    self.vararg_types.insert(self.ir.functions[func_idx.val()].scope, vt);
+                }
                 continue;
             }
             // Positional `@param x params<F>` is rejected — `params<F>` only
@@ -4272,7 +4454,7 @@ impl<'a> Analysis<'a> {
                         // Store resolved type args for parameterized param annotations
                         if let Some(type_arg_annotations) = self.ir.class_type_arg_anns(&p.typ, self.annotation_names_ext_first) {
                             let type_args: Vec<ValueType> = type_arg_annotations.iter()
-                                .filter_map(|ta| self.resolve_annotation_type_gen(ta, generics))
+                                .filter_map(|ta| self.resolve_nested_annotation(ta, generics))
                                 .collect();
                             if !type_args.is_empty()
                                 && let Some(ver) = self.ir.param_decl_version_mut(func_idx, i) {
@@ -4790,7 +4972,8 @@ impl<'a> Analysis<'a> {
             };
             if sym_idx.is_external() { continue; }
             let ann_type = crate::annotations::parse_type(type_str);
-            let Some(cast_vt) = self.resolve_declared_annotation_gen(&ann_type, &[]) else { continue };
+            let Some(cast_vt) = self.with_declared_shapes(true, |a| a.resolve_nested_annotation(&ann_type, &[])) else { continue };
+            let (cast_vt, type_args) = self.ir.split_instance(cast_vt);
             match mode {
                 CastMode::Replace => {
                     let prev_ver = self.ir.version_for_scope(sym_idx, scope_idx);
@@ -4800,6 +4983,9 @@ impl<'a> Analysis<'a> {
                         symbol: sym_idx, value, target: cast_vt.clone(), start, end: start + type_str.len() as u32,
                     });
                     self.push_type_narrowed_version(sym_idx, cast_vt, scope_idx);
+                    if let Some(version) = self.ir.symbols[sym_idx.val()].versions.last_mut() {
+                        version.type_args = type_args;
+                    }
                 }
                 CastMode::Add => {
                     let prev_ver = self.ir.version_for_scope(sym_idx, scope_idx);
@@ -4990,6 +5176,12 @@ impl<'a> Analysis<'a> {
         let arg_exprs = ast_args.expressions();
         let Some(arg_expr) = arg_exprs.get(narrows_param - 1) else { return };
         let crate::ast::Expression::Identifier(arg_ident) = arg_expr else { return };
+        // An element (`Mixin(list[1], M)`) has no version or field of its own to narrow:
+        // `undefined-field` reads the call for what the list's elements have.
+        if arg_ident.has_non_string_bracket_in_chain() {
+            self.ir.narrowing_calls.insert(call_expr_id, narrows_param - 1);
+            return;
+        }
         let arg_names = arg_ident.names();
         if arg_names.len() == 1 {
             // Plain-local target (`Mixin(f, M)`): push a new symbol version whose
@@ -5085,32 +5277,25 @@ impl<'a> Analysis<'a> {
         names.len() == 1 && names[0] == "CreateFromMixins"
     }
 
-    /// The `---@type` written for a plain-name target (`x = expr`), by the rules
-    /// `build_field_value` reads a field's: the target's position in a trailing list,
-    /// one after the value or heading its constructor, else its position in a
-    /// preceding one.
-    fn plain_write_type(ctx: &AssignCtx<'a, '_>, target: &AssignTarget<'a, '_>) -> Option<AnnotationType> {
-        let trailing = match target.expression {
-            _ if !ctx.trailing_types.is_empty() => ctx.trailing_types.get(target.index).cloned(),
-            Some(expr) => Self::extract_inline_type(expr.syntax()).or_else(|| match expr {
-                Expression::TableConstructor(tc) => Self::extract_table_constructor_type(tc.syntax()),
-                _ => None,
-            }),
-            None => None,
-        };
-        trailing.or_else(|| ctx.annotations.var_type_at(target.index).cloned())
+    /// Type the undeclared parameters of `func`, target `index`'s value `value` in `assign`,
+    /// by a `---@type fun(...)` on it.
+    fn type_params_by_written_type(&mut self, func: FunctionIndex, assign: SyntaxNode<'_>, index: usize, value: Option<&Expression<'_>>) {
+        let types = crate::annotations::annotation_scanning::AssignTargetTypes::new(assign);
+        if let Some(declared) = types.get(index, value).and_then(|at| self.resolve_declared_annotation_gen(&at, &[])) {
+            self.type_params_as_declared(func, &declared, None);
+        }
     }
 
     /// Apply a preceding `---@type` annotation to a `local` name.
     fn apply_local_var_type(&mut self, symbol_idx: SymbolIndex, at: &AnnotationType) {
-        if let Some(vt) = self.apply_write_type(symbol_idx, at) {
+        if let Some(vt) = self.apply_written_type(symbol_idx, at) {
             self.record_symbol_annotation(symbol_idx, at, vt);
         }
     }
 
-    /// Type the latest version of a symbol by the annotation on its write, and
-    /// return the type. `None` when the annotation doesn't resolve.
-    fn apply_write_type(&mut self, symbol_idx: SymbolIndex, at: &AnnotationType) -> Option<ValueType> {
+    /// Type the value just written to `symbol_idx` as its `---@type` says, returning that
+    /// type where it resolves.
+    fn apply_written_type(&mut self, symbol_idx: SymbolIndex, at: &AnnotationType) -> Option<ValueType> {
         let vt = self.resolve_declared_annotation_gen(at, &[])?;
         let expr_id = self.ir.push_expr(Expr::Literal(vt.clone()));
         self.ir.set_type_source(symbol_idx, expr_id);
@@ -5118,7 +5303,7 @@ impl<'a> Analysis<'a> {
         // (e.g. @type Future<number> → type_args = [Number])
         if let Some(type_arg_annotations) = self.ir.class_type_arg_anns(at, self.annotation_names_ext_first) {
             let type_args: Vec<ValueType> = type_arg_annotations.iter()
-                .filter_map(|ta| self.resolve_declared_annotation_gen(ta, &[]))
+                .filter_map(|ta| self.with_declared_shapes(true, |a| a.resolve_nested_annotation(ta, &[])))
                 .collect();
             if !type_args.is_empty()
                 && let Some(ver) = self.ir.symbols[symbol_idx.val()].versions.last_mut()

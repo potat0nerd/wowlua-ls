@@ -511,6 +511,11 @@ pub struct TableShape {
     /// `value_type`.
     #[serde(skip)]
     pub call: Option<Arc<FunctionShape>>,
+    /// The shape stands for a generic class with type args inside another type, as
+    /// [`TableInfo::instance_of`] does, and holds nothing else. Runtime-only, like
+    /// `value_type`.
+    #[serde(skip)]
+    pub instance_of: Option<Box<ClassInstance>>,
 }
 
 // Locations are navigation metadata, not part of the type's structural identity.
@@ -523,6 +528,7 @@ impl PartialEq for TableShape {
                 && self.key_type == other.key_type
                 && self.elements_by_key == other.elements_by_key
                 && self.call == other.call
+                && self.instance_of == other.instance_of
     }
 }
 
@@ -540,7 +546,17 @@ impl TableShape {
     ) -> Self {
         fields.sort_by(|a, b| a.0.cmp(&b.0));
         field_defs.sort_by(|a, b| a.0.cmp(&b.0));
-        TableShape { fields, field_defs, value_type: None, key_type: None, closed: false, filled: false, elements_by_key: None, call: None }
+        TableShape { fields, field_defs, value_type: None, key_type: None, closed: false, filled: false, elements_by_key: None, call: None, instance_of: None }
+    }
+
+    /// The shape standing for `class<type_args>`.
+    pub fn new_instance(class: TableIndex, type_args: Vec<ValueType>) -> Self {
+        TableShape { instance_of: Some(Box::new(ClassInstance { class, type_args })), ..Self::new(Vec::new()) }
+    }
+
+    /// Whether the shape is a record: named fields alone.
+    pub fn is_record(&self) -> bool {
+        self.value_type.is_none() && self.key_type.is_none() && self.instance_of.is_none()
     }
 
     /// Build a container shape carrying an array/map element type (and optionally
@@ -578,7 +594,7 @@ impl TableShape {
 
     /// Whether the shape says no more than "a table" (`{}` in the file lifted).
     pub fn is_empty(&self) -> bool {
-        self.fields.is_empty() && self.value_type.is_none() && self.key_type.is_none() && self.call.is_none()
+        self.fields.is_empty() && self.is_record() && self.call.is_none()
     }
 
     /// The declared type of `name`, if this shape carries it.
@@ -902,10 +918,34 @@ impl ValueType {
         }
     }
 
+    /// Whether every value of the type is plain — `nil`, a boolean, a number, a string,
+    /// a member of an enum — so none can hold more than the type says. A table, a
+    /// function or an unknown type can: a value's own type may say more of it.
+    pub fn is_plain_value(&self, enum_kind_of: &dyn Fn(TableIndex) -> EnumKind) -> bool {
+        match self {
+            ValueType::Nil | ValueType::Boolean(_) | ValueType::Number | ValueType::NumberLiteral(_)
+            | ValueType::String(_) | ValueType::KeyOf(_) => true,
+            ValueType::Table(Some(idx)) => enum_kind_of(*idx).is_enum(),
+            ValueType::Union(types) => types.iter().all(|t| t.is_plain_value(enum_kind_of)),
+            ValueType::OpaqueAlias(_, inner) | ValueType::Secret(inner) | ValueType::CaseInsensitive(inner) => inner.is_plain_value(enum_kind_of),
+            _ => false,
+        }
+    }
+
+    /// The class a shape stands for with type args (`TableShape::instance_of`).
+    pub fn carried_class(&self) -> Option<ValueType> {
+        match self {
+            ValueType::TableShape(shape) => shape.instance_of.as_ref().map(|instance| ValueType::Table(Some(instance.class))),
+            _ => None,
+        }
+    }
+
     /// Check if `self` (actual type) is assignable to `expected` (parameter type).
     /// Table subclass checks require Analysis context and are handled separately.
     pub fn is_assignable_to(&self, expected: &ValueType) -> bool {
         if self == expected { return true; }
+        if let Some(class) = self.carried_class() { return class.is_assignable_to(expected); }
+        if let Some(class) = expected.carried_class() { return self.is_assignable_to(&class); }
         match (self, expected) {
             // Any is assignable to everything and everything is assignable to Any
             (ValueType::Any, _) | (_, ValueType::Any) => true,
@@ -2017,6 +2057,11 @@ pub struct TableInfo {
     /// (`ClassDecl::map_signature`), which an instantiation `Class<A, B>`
     /// substitutes its arguments into.
     pub map_signature: Option<Box<(crate::annotations::AnnotationType, crate::annotations::AnnotationType)>>,
+    /// Set on a table standing for a generic class with type args (`Query<Row>`) where
+    /// it is part of another type (`Query<Row>[]`, `fun(q: Query<Row>)`), which has
+    /// nowhere else to keep them. An expression's own type is the class, its args kept
+    /// beside it: `Ir::split_instance`.
+    pub instance_of: Option<Box<ClassInstance>>,
     /// Original element type from table constructor array fields, before bracket
     /// assignment mutation replaced value_type.  Used for display (hover/inlay
     /// hints) so declarations like `{strsplit(","  , s)}` show `string[]` even
@@ -2106,7 +2151,30 @@ pub struct TableInfo {
     pub declared_shape: bool,
 }
 
+/// A generic class with type args for its params. See [`TableInfo::instance_of`].
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ClassInstance {
+    pub class: TableIndex,
+    pub type_args: Vec<ValueType>,
+}
+
 impl TableInfo {
+    /// `class<type_args>`, `self` being `class`: its members are the class's, found
+    /// through the parents.
+    pub fn instance(&self, class: TableIndex, type_args: Vec<ValueType>) -> TableInfo {
+        let mut parent_classes = vec![class];
+        parent_classes.extend(self.parent_classes.iter().copied());
+        TableInfo {
+            class_name: self.class_name.clone(),
+            class_type_params: self.class_type_params.clone(),
+            accessors: self.accessors.clone(),
+            parent_classes,
+            metatable_index: Some(class),
+            instance_of: Some(Box::new(ClassInstance { class, type_args })),
+            ..Default::default()
+        }
+    }
+
     /// Whether the table says no more than "a table": no class, fields, element
     /// types, parents, or metatable behavior (the workspace scan's table for a
     /// field written `{}`).
@@ -2145,6 +2213,19 @@ pub struct FieldAssignment {
     pub in_constructor: bool,
     pub in_function: bool,
     pub is_method_def: bool,
+}
+
+/// A write of an element, `t[k] = v` or `t.k = v`: its operands and their source ranges.
+/// `value_annotated` when the author typed the write (`t[k] = v ---@type T`).
+#[derive(Debug, Clone)]
+pub struct ElementWriteSite {
+    pub table: ExprId,
+    pub key: ExprId,
+    pub value: ExprId,
+    pub value_annotated: bool,
+    pub table_range: (u32, u32),
+    pub key_range: (u32, u32),
+    pub value_range: (u32, u32),
 }
 
 /// A write to a field of a table field (`self.header.cells = expr`, exactly three
@@ -2271,6 +2352,9 @@ pub struct CallResolution {
     /// `key_arguments` binds has an entry for each of its keys.
     pub generic_subs: Vec<GenericBinding>,
     pub key_arguments: Option<KeyArguments>,
+    /// The generics of the callee the call leaves unbound: neither an argument nor the
+    /// receiver says what they are.
+    pub unbound_generics: Vec<String>,
     pub projected_f_idx: Option<FunctionIndex>,
     /// For method calls on a parameterized receiver, the substitution of the
     /// receiver class's type params to concrete types (e.g. `{T: boolean}`).
@@ -2401,6 +2485,33 @@ pub enum Expr {
     Unknown,
 }
 
+impl Expr {
+    /// Add the expressions this one's type is computed from to `out`. A table
+    /// constructor's or function's are its fields' and returns', read from it.
+    pub fn push_operands(&self, out: &mut Vec<ExprId>) {
+        match self {
+            Expr::Literal(_) | Expr::SymbolRef(..) | Expr::FunctionDef(_) | Expr::TableConstructor(_)
+            | Expr::VarArgs(..) | Expr::Unknown => {}
+            Expr::BinaryOp { lhs, rhs, .. } => out.extend([*lhs, *rhs]),
+            Expr::UnaryOp { operand: inner, .. } | Expr::Grouped(inner) | Expr::FieldAccess { table: inner, .. }
+            | Expr::StripNil(inner) | Expr::StripFalsy(inner) | Expr::StripTruthy(inner)
+            | Expr::CastAdd(inner, _) | Expr::CastRemove(inner, _) | Expr::TypeFilter(inner, _) => out.push(*inner),
+            Expr::FunctionCall { func, args, .. } => {
+                out.push(*func);
+                out.extend(args);
+            }
+            Expr::BracketIndex { table, key, .. } => out.extend([*table, *key]),
+            Expr::AssignNarrow { inner, rhs } => out.extend([*inner, *rhs]),
+            Expr::OverloadNarrow { inner, func_expr, .. } => out.extend([*inner, *func_expr]),
+            Expr::ForInVar { iterator_call, state_expr, .. } => {
+                out.push(*iterator_call);
+                out.extend(state_expr);
+            }
+            Expr::BranchMerge(values) => out.extend(values),
+        }
+    }
+}
+
 /// Narrowing direction for a multi-return sibling, used by `Expr::OverloadNarrow`
 /// to filter return-only overloads at a given return position.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -2440,6 +2551,9 @@ pub struct DeferredSiblingNarrowing {
     pub siblings: Vec<(usize, SymbolIndex)>,
     pub scope: ScopeIndex,
     pub narrowed: Vec<(usize, NarrowKind)>,
+    /// The first expression lowered after the guard. A read lowered before it, in the
+    /// scope an early exit narrows the rest of, comes before the guard.
+    pub guarded_from: ExprId,
 }
 
 #[cfg(test)]

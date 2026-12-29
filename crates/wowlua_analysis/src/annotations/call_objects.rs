@@ -328,7 +328,8 @@ fn slot(g: &ExternalGlobal) -> Slot<'_> {
         ExternalGlobalKind::Method(path, field, _) | ExternalGlobalKind::TableField(path, field, _) | ExternalGlobalKind::ForeignField(path, field) => {
             path.iter().chain(std::iter::once(field)).map(String::as_str).collect()
         }
-        ExternalGlobalKind::Function | ExternalGlobalKind::Variable(_) | ExternalGlobalKind::Table | ExternalGlobalKind::FieldRef(..) => Vec::new(),
+        ExternalGlobalKind::Function | ExternalGlobalKind::Variable(_) | ExternalGlobalKind::Table | ExternalGlobalKind::FieldRef(..)
+        | ExternalGlobalKind::ElementStore { .. } => Vec::new(),
     };
     (g.name.as_str(), path)
 }
@@ -444,6 +445,8 @@ pub fn settle_call_slots<'g>(
                 }
                 g.name = class;
             }
+            // Has no name.
+            ExternalGlobalKind::ElementStore { .. } => {}
             ExternalGlobalKind::Table | ExternalGlobalKind::Function | ExternalGlobalKind::Variable(_) | ExternalGlobalKind::FieldRef(..) => {
                 g.returns = vec![AnnotationType::Simple(class)];
                 g.declares_class = true;

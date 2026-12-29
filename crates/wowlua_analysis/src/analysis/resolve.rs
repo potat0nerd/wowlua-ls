@@ -6,6 +6,7 @@ use crate::types::*;
 use super::Analysis;
 use crate::syntax::stack::ensure_sufficient_stack;
 use super::build_ir::OverloadCheck;
+use super::indexed_access::ReturnContext;
 
 // ── Type Resolution (Phase 2) ──────────────────────────────────────────────────
 
@@ -140,6 +141,7 @@ impl<'a> Analysis<'a> {
         self.resolving_exprs.resize(self.ir.exprs.len(), false);
         self.type_overlay_element_fields();
         let field_maps = self.collect_deferred_element_writes();
+        self.foreign_filled_tables = self.ir.foreign_filled_tables();
         self.collect_table_call_args(&field_maps);
 
         // Warm the per-file symbol overlay for any call-typed globals
@@ -417,10 +419,10 @@ impl<'a> Analysis<'a> {
                                     }
                     }
                 }
-                // Propagate param types from class field annotations to
-                // inline functions in table constructors (e.g. `---@type X`
-                // above `local x = { handler = function(self, arg) end }`).
-                if self.infer_table_constructor_field_params() {
+                // Type the params of functions written where a type declares one
+                // (`---@type X` above `local x = { handler = function(self, arg) end }`).
+                self.note_expected_constructor_classes();
+                if self.type_declared_function_params() {
                     new_resolution = true;
                 }
                 // Before giving up, try backward param-type inference
@@ -456,29 +458,43 @@ impl<'a> Analysis<'a> {
                 if self.propagate_passthrough_return_overloads() {
                     new_resolution = true;
                 }
+                let retyped_calls = self.take_calls_of_typed_arguments();
+                if !retyped_calls.is_empty() {
+                    new_resolution = true;
+                }
                 if !new_resolution {
-                    // Last, reads waiting on element types that never resolved
-                    // settle; only those still pending need another pass.
-                    if !self.elements_settled && (!pending.is_empty() || self.has_untyped_elements()) {
+                    // Last, reads waiting on element types or field writes that
+                    // never resolved settle; only those still pending need another
+                    // pass.
+                    if !self.elements_settled
+                        && (!pending.is_empty() || self.has_untyped_elements() || self.reset_read_waited)
+                    {
                         self.elements_settled = true;
                         // Before the reads waiting on them are tried again.
                         self.infer_bracket_field_types();
-                        continue;
+                        // What was resolved without the value of a waiting field read
+                        // is cached without it: everything is resolved again.
+                        if !self.reset_read_waited {
+                            continue;
+                        }
+                    } else {
+                        // Then the parameters nothing typed that a returned call's
+                        // generic binds become generics of their function — only once
+                        // backward inference has had every chance to type them.
+                        let stale = self.infer_returned_generic_params(declared_functions);
+                        if stale.is_empty() {
+                            break;
+                        }
+                        pending.splice(0..0, stale);
                     }
-                    // Then the parameters nothing typed that a returned call's
-                    // generic binds become generics of their function — only once
-                    // backward inference has had every chance to type them.
-                    let stale = self.infer_returned_generic_params(declared_functions);
-                    if stale.is_empty() {
-                        break;
-                    }
-                    pending.splice(0..0, stale);
                 }
                 // Clear expression cache so dependent expressions (e.g. field access
                 // on re-resolved params) get re-evaluated in the next fixpoint iteration.
                 // Builder chain call results are preserved via `builder_call_memo` so
                 // re-resolution doesn't duplicate the built tables.
                 self.clear_expr_cache();
+                self.reset_read_waited = false;
+                self.retype_calls_of_typed_arguments(&retyped_calls);
                 // Repopulate pending_calls and symbol-backed FunctionCalls so call-site
                 // diagnostics (type-mismatch, need-check-nil) re-emit against the refreshed
                 // param types. Without this, calls drained on their first resolution
@@ -496,6 +512,19 @@ impl<'a> Analysis<'a> {
                 // Field writes drained on their first resolution lost their cached
                 // type with the clear above; nothing else re-resolves them.
                 pending_field_exprs = self.collect_pending_field_exprs(&symbol_exprs);
+                // One value of several a call gives, whose cases may only now be known, and
+                // its narrowings: what reads them follows.
+                let case_versions = self.ir.symbols.iter().enumerate()
+                    .flat_map(|(si, sym)| (0..sym.versions.len()).map(move |vi| (SymbolIndex(si), vi)))
+                    .filter(|&(si, vi)| self.ir.symbols[si.val()].versions[vi].type_source.is_some_and(|expr_id| {
+                        match self.ir.exprs[expr_id.val()] {
+                            Expr::OverloadNarrow { .. } => true,
+                            Expr::FunctionCall { .. } => self.multi_return_siblings.contains_key(&si),
+                            _ => false,
+                        }
+                    }))
+                    .collect();
+                let case_readers = self.version_readers(case_versions);
                 for (si, sym) in self.ir.symbols.iter().enumerate() {
                     for (vi, ver) in sym.versions.iter().enumerate() {
                         if let Some(expr_id) = ver.type_source {
@@ -515,6 +544,14 @@ impl<'a> Analysis<'a> {
                                 | Expr::BinaryOp { .. }
                                 | Expr::BranchMerge(_))
                                 || self.narrows_own_version(SymbolIndex(si), expr_id)
+                                || case_readers.contains(&(SymbolIndex(si), vi))
+                                // A read of what a call resolved again gave.
+                                || !retyped_calls.is_empty() && matches!(self.ir.exprs[expr_id.val()],
+                                    Expr::FieldAccess { .. }
+                                    | Expr::BracketIndex { .. }
+                                    | Expr::ForInVar { .. }
+                                    | Expr::SymbolRef(..)
+                                    | Expr::Grouped(_))
                             {
                                 pending.push((SymbolIndex(si), vi));
                             }
@@ -1038,7 +1075,7 @@ impl<'a> Analysis<'a> {
                     && mb.iter().all(|y| ma.iter().any(|x| x == y || self.types_structurally_match(x, y, depth + 1)))
             }
             (ValueType::Table(Some(idx_a)), ValueType::Table(Some(idx_b))) => {
-                if idx_a == idx_b { return true; }
+                if self.ir.same_type(a, b) { return true; }
                 if depth > 8 { return false; }
                 let ta = self.ir.table(*idx_a);
                 let tb = self.ir.table(*idx_b);
@@ -1053,28 +1090,39 @@ impl<'a> Analysis<'a> {
                 let field_pairs: Vec<_> = ta.fields.iter()
                     .map(|(k, fa)| (fa.expr, tb.fields[k].expr))
                     .collect();
+                // Lists whose element type isn't set yet differ by the type args of what
+                // they hold (`{ NewPool("Frame") }`, `{ NewPool("Button") }`).
+                if va.is_none() && vb.is_none() && ka.is_none() && kb.is_none() {
+                    let (held_a, held_b) = (self.held_instances(*idx_a), self.held_instances(*idx_b));
+                    let within = |a: &[ValueType], b: &[ValueType]| a.iter().all(|x| b.iter().any(|y| self.ir.same_type(x, y)));
+                    if !within(&held_a, &held_b) || !within(&held_b, &held_a) {
+                        return false;
+                    }
+                }
                 // An array constructor whose `value_type` waits for
                 // `infer_bracket_field_types` holds its elements in `array_fields`.
                 let Some(va) = (match va {
                     Some(v) => Some(Some(v)),
                     None if aa.is_empty() => Some(None),
-                    None => self.positional_element_type(&aa).map(Some),
+                    None => self.positional_element_type(*idx_a, &aa).map(Some),
                 }) else {
                     return false;
                 };
                 let Some(vb) = (match vb {
                     Some(v) => Some(Some(v)),
                     None if ab.is_empty() => Some(None),
-                    None => self.positional_element_type(&ab).map(Some),
+                    None => self.positional_element_type(*idx_b, &ab).map(Some),
                 }) else {
                     return false;
                 };
                 let containers = [(ka, kb), (va, vb)];
                 // Resolve all field expressions first (needs &mut self),
                 // then compare — recursing for nested table types.
-                let resolved: Vec<_> = field_pairs.into_iter()
-                    .map(|(ea, eb)| (self.resolve_expr(ea), self.resolve_expr(eb)))
-                    .collect();
+                let mut resolved = Vec::with_capacity(field_pairs.len());
+                for (ea, eb) in field_pairs {
+                    let mut field = |e: ExprId| self.resolve_expr(e).map(|ty| self.with_type_args(e, ty));
+                    resolved.push((field(ea), field(eb)));
+                }
                 containers.into_iter().chain(resolved).all(|(ra, rb)| match (ra, rb) {
                     (Some(a), Some(b)) => a == b || self.types_structurally_match(&a, &b, depth + 1),
                     (None, None) => true,
@@ -1107,6 +1155,19 @@ impl<'a> Analysis<'a> {
             }
             _ => false,
         }
+    }
+
+    /// The classes with type args among the positional elements of `table`.
+    fn held_instances(&mut self, table: TableIndex) -> Vec<ValueType> {
+        let mut held: Vec<ValueType> = Vec::new();
+        for element in self.table(table).array_fields.clone() {
+            if let Some(ty) = self.resolve_expr(element).map(|ty| self.with_type_args(element, ty))
+                && self.ir.holds_instance(&ty) && !held.contains(&ty)
+            {
+                held.push(ty);
+            }
+        }
+        held
     }
 
     /// After the fixpoint loop, infer `key_type`/`value_type` for table constructors
@@ -1163,14 +1224,14 @@ impl<'a> Analysis<'a> {
                 let mut new_types: Vec<ValueType> = Vec::new();
                 let mut all_resolved = true;
                 for (_, val_expr) in &bracket_fields {
-                    if let Some(vt) = self.resolve_expr_to_broad_type(*val_expr) {
+                    if let Some(vt) = self.resolve_element_type(table_idx, *val_expr) {
                         if let Some(vt) = Self::written_element(vt) && !self.is_structurally_duplicate_type(&new_types, &vt) { new_types.push(vt); }
                     } else {
                         all_resolved = false;
                     }
                 }
                 for val_expr in call_writes {
-                    if let Some(vt) = self.resolve_expr_to_broad_type(val_expr) {
+                    if let Some(vt) = self.resolve_element_type(table_idx, val_expr) {
                         if let Some(vt) = Self::written_element(vt) && !self.is_structurally_duplicate_type(&new_types, &vt) { new_types.push(vt); }
                     } else {
                         all_resolved = false;
@@ -1179,6 +1240,7 @@ impl<'a> Analysis<'a> {
                 if all_resolved && !new_types.is_empty() {
                     let new_vt = if new_types.len() == 1 { new_types.pop().unwrap() }
                                  else { ValueType::make_union(new_types) };
+                    let new_vt = self.with_agreed_type_args(table_idx, new_vt);
                     if self.ir.tables[table_idx.val()].value_type.as_ref() != Some(&new_vt) {
                         self.ir.tables[table_idx.val()].value_type = Some(new_vt);
                         made_progress = true;
@@ -1225,7 +1287,7 @@ impl<'a> Analysis<'a> {
                     all_resolved = false;
                 }
                 keyed_by_writes |= i >= constructor_bracket_count && !self.is_append_key(table_idx, *key_expr);
-                if let Some(vt) = self.resolve_expr_to_broad_type(*val_expr) {
+                if let Some(vt) = self.resolve_element_type(table_idx, *val_expr) {
                     // Nil assignments clear a slot — don't include nil in the inferred element type
                     if let Some(vt) = Self::written_element(vt) && !self.is_structurally_duplicate_type(&val_types, &vt) { val_types.push(vt); }
                 } else {
@@ -1239,7 +1301,7 @@ impl<'a> Analysis<'a> {
                 key_types.push(ValueType::Number);
             }
             for val_expr in call_writes {
-                if let Some(vt) = self.resolve_expr_to_broad_type(val_expr) {
+                if let Some(vt) = self.resolve_element_type(table_idx, val_expr) {
                     if let Some(vt) = Self::written_element(vt) && !self.is_structurally_duplicate_type(&val_types, &vt) { val_types.push(vt); }
                 } else {
                     all_resolved = false;
@@ -1254,7 +1316,7 @@ impl<'a> Analysis<'a> {
                     key_types.push(ValueType::Number);
                 }
                 for af in &array_fields {
-                    if let Some(vt) = self.resolve_expr_to_broad_type(*af) {
+                    if let Some(vt) = self.resolve_element_type(table_idx, *af) {
                         if !self.is_structurally_duplicate_type(&val_types, &vt) { val_types.push(vt); }
                     } else {
                         all_resolved = false;
@@ -1275,7 +1337,7 @@ impl<'a> Analysis<'a> {
             if !array_fields.is_empty() && has_post_construction {
                 let mut initial_types: Vec<ValueType> = Vec::new();
                 for af in &array_fields {
-                    if let Some(vt) = self.resolve_expr_to_broad_type(*af)
+                    if let Some(vt) = self.resolve_element_type(table_idx, *af)
                         && !self.is_structurally_duplicate_type(&initial_types, &vt)
                     {
                         initial_types.push(vt);
@@ -1284,6 +1346,7 @@ impl<'a> Analysis<'a> {
                 if !initial_types.is_empty() {
                     let initial_vt = if initial_types.len() == 1 { initial_types.pop().unwrap() }
                                      else { ValueType::make_union(initial_types) };
+                    let initial_vt = self.with_agreed_type_args(table_idx, initial_vt);
                     self.ir.tables[table_idx.val()].initial_value_type = Some(initial_vt);
                 }
             }
@@ -1295,6 +1358,7 @@ impl<'a> Analysis<'a> {
             if matches!(&key, ValueType::Union(types) if types.is_empty()) { continue; }
             let val = if val_types.len() == 1 { val_types.pop().unwrap() }
                       else { ValueType::make_union(val_types) };
+            let val = self.with_agreed_type_args(table_idx, val);
             self.ir.tables[table_idx.val()].key_type = Some(key);
             self.ir.tables[table_idx.val()].value_type = Some(val);
             if keyed_by_writes {
@@ -1312,7 +1376,7 @@ impl<'a> Analysis<'a> {
     fn field_map_entries_agree(&mut self, table_idx: TableIndex) -> Option<bool> {
         let mut types = self.written_value_types(table_idx)?;
         for value in self.ir.tables[table_idx.val()].array_fields.clone() {
-            let vt = self.resolve_expr_to_broad_type(value)?;
+            let vt = self.resolve_element_type(table_idx, value)?;
             if !self.is_structurally_duplicate_type(&types, &vt) {
                 types.push(vt);
             }
@@ -1350,6 +1414,63 @@ impl<'a> Analysis<'a> {
         held
     }
 
+    /// The broad type of `expr_id` as an element of `table`, which it is written into,
+    /// with the type args its value has.
+    pub(super) fn resolve_element_type(&mut self, table: TableIndex, expr_id: ExprId) -> Option<ValueType> {
+        self.resolve_expr_to_broad_type(expr_id).map(|ty| self.with_element_type_args(table, expr_id, ty))
+    }
+
+    /// [`Self::with_type_args`] for `value` written into `table`: one keeping the element
+    /// already there (`t[k] = t[k] or New()`) has those of what it is otherwise.
+    pub(super) fn with_element_type_args(&mut self, table: TableIndex, value: ExprId, ty: ValueType) -> ValueType {
+        let mut own = value;
+        if let Expr::BinaryOp { op: Operator::Or, lhs, rhs } = *self.expr(self.ir.ungrouped(value))
+            && let Expr::BracketIndex { table: read, .. } | Expr::FieldAccess { table: read, .. } = *self.expr(self.ir.ungrouped(lhs))
+            && self.ir.find_table_index(read) == Some(table)
+        {
+            own = rhs;
+        }
+        self.with_type_args(own, ty)
+    }
+
+    /// `ty`, what the elements of `table` read as from some of the writes into it, with
+    /// its classes' type args only where every write has them: a list a constructor
+    /// starts (`{ NewPool("Frame") }`) is read by its elements, whatever is added later.
+    /// Without them where other files write into the table too.
+    pub(super) fn with_agreed_type_args(&mut self, table: TableIndex, ty: ValueType) -> ValueType {
+        if table.is_external() || !self.ir.holds_instance(&ty) {
+            return ty;
+        }
+        if self.foreign_filled_tables.contains(&table) {
+            return self.ir.split_instance(ty).0;
+        }
+        let mut writes = self.ir.tables[table.val()].array_fields.clone();
+        writes.extend(self.ir.bracket_key_fields.get(&table).into_iter().flatten().map(|&(_, value)| value));
+        writes.extend(self.call_element_writes(table));
+        if let Some(super::AddedElements { values, calls }) = self.added_elements.get(&table).cloned() {
+            writes.extend(values);
+            for (call, pos) in calls {
+                writes.extend(self.call_element_writes_at(call, pos));
+            }
+        }
+        let agree = writes.into_iter().all(|write| {
+            let Some(written) = self.resolve_element_type(table, write) else { return false };
+            let known = Self::type_members(&ty);
+            Self::type_members(&written).iter()
+                .filter(|m| matches!(m, ValueType::Table(_)))
+                .all(|m| known.iter().any(|k| self.ir.same_type(k, m)))
+        });
+        if agree { ty } else { self.ir.split_instance(ty).0 }
+    }
+
+    /// The members of a union, or the one type `ty` is.
+    fn type_members(ty: &ValueType) -> &[ValueType] {
+        match ty {
+            ValueType::Union(members) => members,
+            single => std::slice::from_ref(single),
+        }
+    }
+
     /// Strip specific literal values from a type, keeping only the broad category.
     fn broaden_type(vt: ValueType) -> ValueType {
         match vt {
@@ -1364,6 +1485,55 @@ impl<'a> Analysis<'a> {
             }
             other => other,
         }
+    }
+
+    /// The versions typed by reading one of `versions` (`local n = a`, `a.x`, `a + 1`, a
+    /// call of a function returning it, and what reads those in turn), which may have
+    /// settled on the type it had before: a narrowing added, or refined, after they
+    /// resolved.
+    fn version_readers(&self, versions: Vec<(SymbolIndex, usize)>) -> HashSet<(SymbolIndex, usize)> {
+        let mut found = HashSet::default();
+        if versions.is_empty() {
+            return found;
+        }
+        let mut readers: HashMap<(SymbolIndex, usize), Vec<(SymbolIndex, usize)>> = HashMap::default();
+        let mut callers: HashMap<SymbolIndex, Vec<(SymbolIndex, usize)>> = HashMap::default();
+        for (si, sym) in self.ir.symbols.iter().enumerate() {
+            for (vi, version) in sym.versions.iter().enumerate() {
+                let reader = (SymbolIndex(si), vi);
+                let mut exprs: Vec<ExprId> = version.type_source.into_iter().collect();
+                let mut tables: HashSet<TableIndex> = HashSet::default();
+                while let Some(expr) = exprs.pop() {
+                    match self.expr(expr) {
+                        Expr::SymbolRef(read, ver) => readers.entry((*read, *ver)).or_default().push(reader),
+                        // Its own type is the table, but what reads that reads its fields.
+                        Expr::TableConstructor(table) if !table.is_external() && tables.insert(*table) => {
+                            let table = self.table(*table);
+                            exprs.extend(table.fields.values().flat_map(|f| std::iter::once(f.expr).chain(f.extra_exprs.iter().copied())));
+                            exprs.extend(&table.array_fields);
+                        }
+                        other => other.push_operands(&mut exprs),
+                    }
+                    if let Some(call) = self.ir.call_resolutions.get(&expr)
+                        && !call.func_idx.is_external()
+                    {
+                        for &ret in &self.func(call.func_idx).rets {
+                            callers.entry(ret).or_default().push(reader);
+                        }
+                    }
+                }
+            }
+        }
+        let mut queue = versions;
+        while let Some(version) = queue.pop() {
+            let reading = readers.get(&version).into_iter().chain(callers.get(&version.0)).flatten();
+            for &reader in reading {
+                if found.insert(reader) {
+                    queue.push(reader);
+                }
+            }
+        }
+        found
     }
 
     /// Process deferred sibling narrowings from build_ir. These are multi-return siblings
@@ -1384,6 +1554,7 @@ impl<'a> Analysis<'a> {
         entries.sort_by_key(|e| e.narrowed.len());
         let mut remaining = Vec::new();
         let mut rewrote_any = false;
+        let mut narrowed_versions: Vec<(SymbolIndex, usize)> = Vec::new();
         for entry in entries {
             // Try to resolve the func expression to get the function type
             let func_type = self.resolve_expr(entry.func_expr);
@@ -1437,7 +1608,7 @@ impl<'a> Analysis<'a> {
                         // before this deferred narrowing ran and still point at the
                         // pre-narrow version. Redirect them to the OverloadNarrow
                         // version so downstream diagnostics see the narrowed type.
-                        if self.rewrite_sym_refs_in_subtree(sibling_idx, entry.scope, new_ver) {
+                        if self.rewrite_sym_refs_in_subtree(sibling_idx, entry.scope, new_ver, entry.guarded_from) {
                             rewrote_any = true;
                         }
                         // The post-block `BranchMerge` version was built in Phase 1
@@ -1449,6 +1620,7 @@ impl<'a> Analysis<'a> {
                             rewrote_any = true;
                         }
                         pending.push((sibling_idx, new_ver));
+                        narrowed_versions.push((sibling_idx, new_ver));
                     }
                 }
             } else if let Some(ValueType::Function(Some(func_idx))) = &func_type {
@@ -1471,6 +1643,12 @@ impl<'a> Analysis<'a> {
         // parent-pointer map in the IR.
         if rewrote_any {
             self.clear_expr_cache();
+            let stale = self.version_readers(narrowed_versions);
+            pending.retain(|version| !stale.contains(version));
+            // In the order they were declared, so mostly behind what they read.
+            let mut stale: Vec<_> = stale.into_iter().collect();
+            stale.sort_unstable();
+            pending.extend(stale);
         }
         self.deferred_sibling_narrowings = remaining;
     }
@@ -1629,6 +1807,8 @@ impl<'a> Analysis<'a> {
             })
             .max()
             .unwrap_or(0)
+            // `@return self` / `built` is no slot of either list.
+            .max(usize::from(func.returns_self || func.returns_built))
     }
 
     /// The trailing `returns<F>` projection of `callee` and the function the
@@ -1650,6 +1830,14 @@ impl<'a> Analysis<'a> {
         Some((slot, f_idx))
     }
 
+    /// The call `call`'s `returns<F>` stands for.
+    fn projected_call(&self, call: ExprId) -> Option<&super::resolve_call::ProjectedCall> {
+        match self.expr(call) {
+            Expr::FunctionCall { func, .. } => self.projected_calls.get(func),
+            _ => None,
+        }
+    }
+
     /// How many values the resolved call `call` returns when its callee ends in a
     /// `returns<F>` projection: the slots before the projection plus every value of
     /// the `F` this call bound. Likewise a value per key the call passes (`...T[K]`).
@@ -1658,7 +1846,8 @@ impl<'a> Analysis<'a> {
     /// `None` for a callee ending in neither.
     fn projected_call_arity(&self, call: ExprId, callee: FunctionIndex) -> Option<usize> {
         if let Some((slot, f_idx)) = self.call_projected_function(call, callee) {
-            return Some(slot + self.declared_return_arity(f_idx));
+            let keyed = self.projected_call(call).and_then(|c| c.keyed_arity);
+            return Some(slot + keyed.map_or_else(|| self.declared_return_arity(f_idx), |(arity, _)| arity));
         }
         let keys = self.ir.call_resolutions.get(&call)?.key_arguments.as_ref()?;
         self.ir.keyed_call_arity(self.func(callee), keys)
@@ -1679,19 +1868,28 @@ impl<'a> Analysis<'a> {
         if overloads.is_empty() { return overloads; }
         let resolution = self.ir.call_resolutions.get(&call);
         let subs: HashMap<String, ValueType> = resolution.map(CallResolution::generic_bindings).unwrap_or_default();
-        if let Some(keys) = resolution.and_then(|cr| cr.key_arguments.clone()) {
-            return self.call_cases(callee, Some(&keys), &subs);
+        let keys = resolution.and_then(|cr| cr.key_arguments.clone());
+        let unbound = resolution.map(|cr| cr.unbound_generics.clone()).unwrap_or_default();
+        let context = ReturnContext::new(keys.as_ref(), &unbound).nested();
+        if keys.is_some() {
+            return self.call_cases(callee, context, &subs);
         }
+        let callee_expr = match self.expr(call) {
+            Expr::FunctionCall { func, .. } => Some(*func),
+            _ => None,
+        };
+        let keyed = self.projected_call(call).and_then(|c| c.keyed_arity);
         let projected = self.call_projected_function(call, callee).and_then(|(slot, f_idx)| {
-            let f = self.func(f_idx);
-            let f_returns = if f.return_annotations.is_empty() {
-                (0..self.declared_return_arity(f_idx))
-                    .map(|k| super::queries::return_type_at_slot(&self.ir, &f.rets, k))
-                    .collect::<Option<Vec<_>>>()?
-            } else {
-                f.return_annotations.clone()
-            };
-            Some((slot, f_returns, f.has_vararg_return))
+            let arity = keyed.map_or_else(|| self.declared_return_arity(f_idx), |(arity, _)| arity);
+            let returns = (0..arity).map(|k| {
+                let of_call = callee_expr.and_then(|callee| self.projected_call_value(callee, f_idx, k, None)).flatten();
+                let f = self.func(f_idx);
+                of_call.or_else(|| match f.return_annotations.is_empty() {
+                    true => super::queries::return_type_at_slot(&self.ir, &f.rets, k),
+                    false => f.return_annotations.get(f.effective_return_index(k)).cloned(),
+                })
+            }).collect::<Option<Vec<_>>>()?;
+            Some((slot, returns, keyed.map_or_else(|| self.func(f_idx).has_vararg_return, |(_, open)| open)))
         });
         for ovl in &mut overloads {
             if let Some((slot, f_returns, f_vararg)) = &projected
@@ -1703,9 +1901,7 @@ impl<'a> Analysis<'a> {
                 ovl.has_vararg_tail |= *f_vararg;
                 ovl.returns_raw.clear();
             }
-            if !subs.is_empty() {
-                ovl.returns = ovl.returns.iter().map(|t| self.substitute_generics_deep(t, &subs)).collect();
-            }
+            ovl.returns = ovl.returns.iter().map(|t| self.bind_return_type(t, &subs, context)).collect();
         }
         overloads
     }
@@ -2170,7 +2366,7 @@ impl<'a> Analysis<'a> {
                     self.narrowing.narrowed.entry(scope_idx).or_default()
                         .insert(super::NarrowTarget::Symbol(sym_idx));
                     if let Some(new_ver) = self.ir.push_strip_nil_version(sym_idx, scope_idx) {
-                        self.rewrite_sym_refs_in_subtree(sym_idx, scope_idx, new_ver);
+                        self.rewrite_sym_refs_in_subtree(sym_idx, scope_idx, new_ver, ExprId(0));
                         pending.push((sym_idx, new_ver));
                     }
                 }
@@ -2201,7 +2397,7 @@ impl<'a> Analysis<'a> {
             // (the TypeFilter version was just pushed — direct the refs there).
             // Cache invalidation not needed: this runs within the standard fixpoint
             // iteration which re-resolves dependent expressions naturally.
-            self.rewrite_sym_refs_in_subtree(sym_idx, scope_idx, trigger_ver);
+            self.rewrite_sym_refs_in_subtree(sym_idx, scope_idx, trigger_ver, ExprId(0));
 
             // Propagate to multi-return siblings.
             let Some((call_func, MultiReturnGroup { members: siblings, .. })) = self.live_multi_return_group(sym_idx, scope_idx) else { continue };
@@ -2221,7 +2417,7 @@ impl<'a> Analysis<'a> {
                         if let Some(new_ver) = self.ir.push_overload_narrow_version(
                             sibling_idx, scope_idx, func_expr, ret_index, narrowed_info.clone(),
                         ) {
-                            self.rewrite_sym_refs_in_subtree(sibling_idx, scope_idx, new_ver);
+                            self.rewrite_sym_refs_in_subtree(sibling_idx, scope_idx, new_ver, ExprId(0));
                             pending.push((sibling_idx, new_ver));
                         }
                     }
@@ -2272,7 +2468,7 @@ impl<'a> Analysis<'a> {
                 self.push_type_narrowed_version(arg_sym_idx, vt.clone(), target_scope);
                 let new_ver = self.ir.symbols[arg_sym_idx.val()].versions.len() - 1;
                 self.ir.mark_narrowing_only_version(arg_sym_idx, new_ver);
-                self.rewrite_sym_refs_in_subtree(arg_sym_idx, target_scope, new_ver);
+                self.rewrite_sym_refs_in_subtree(arg_sym_idx, target_scope, new_ver, ExprId(0));
             }
             vararg_types.drain(..named.len().min(vararg_types.len()));
 
@@ -2351,13 +2547,16 @@ impl<'a> Analysis<'a> {
     /// invalidates the resolved-expression cache for each rewritten site, and prunes stale
     /// diagnostics that were emitted based on the pre-narrowing type.
     ///
+    /// Leaves the refs lowered before `from` as they are.
+    ///
     /// Only rewrites sites whose current version is STRICTLY LESS than `new_ver` so that
     /// re-invoking this helper is idempotent and so that assignment-created reassignment
     /// versions (which are newer) aren't clobbered by a narrowing update.
-    pub fn rewrite_sym_refs_in_subtree(&mut self, sym_idx: SymbolIndex, root_scope: ScopeIndex, new_ver: usize) -> bool {
+    pub fn rewrite_sym_refs_in_subtree(&mut self, sym_idx: SymbolIndex, root_scope: ScopeIndex, new_ver: usize, from: ExprId) -> bool {
         let Some(sites) = self.sym_ref_sites.get(&sym_idx).cloned() else { return false };
         let mut rewrote = false;
         for (expr_id, offset) in sites {
+            if expr_id < from { continue; }
             let Some(site_scope) = self.ir.scope_at_offset(offset) else { continue };
             if !self.is_scope_in_subtree(site_scope, root_scope) { continue; }
             let old_ver = if let Expr::SymbolRef(s, v) = self.ir.expr(expr_id) {
@@ -2558,7 +2757,9 @@ impl<'a> Analysis<'a> {
 
     /// Resolve an OverloadNarrow expression: filter return-only overloads by narrowed
     /// siblings and compute the union of types at `ret_index` across compatible overloads.
-    fn resolve_overload_narrow(&mut self, inner: ExprId, func_expr: ExprId, ret_index: usize, narrowed: &[(usize, NarrowKind)]) -> Option<ValueType> {
+    /// The type args the value carries for its class (`(true, Box<number>) | (false,
+    /// string)`) become `expr_id`'s.
+    fn resolve_overload_narrow(&mut self, expr_id: ExprId, inner: ExprId, func_expr: ExprId, ret_index: usize, narrowed: &[(usize, NarrowKind)]) -> Option<ValueType> {
         // Try to resolve the function to get its overloads
         let func_type = self.resolve_expr(func_expr);
         let func_idx = match &func_type {
@@ -2572,10 +2773,12 @@ impl<'a> Analysis<'a> {
             // non-deferred functions and already-warm slots.
             self.ir.ensure_overlay(func_idx);
             // With a value per key, the cases are the call's own.
-            let keyed = self.find_call_resolution_from_inner(inner, func_expr)
-                .and_then(|cr| Some((cr.key_arguments.clone()?, cr.generic_bindings())));
+            let resolution = self.find_call_resolution_from_inner(inner, func_expr);
+            let unbound = resolution.map(|cr| cr.unbound_generics.clone()).unwrap_or_default();
+            let keyed = resolution.and_then(|cr| Some((cr.key_arguments.clone()?, cr.generic_bindings())));
             let overloads: Vec<_> = if let Some((keys, subs)) = &keyed {
-                let (cases, waits) = self.noting_indexed_waits(|this| this.call_cases(func_idx, Some(keys), subs));
+                let context = ReturnContext::new(Some(keys), &unbound);
+                let (cases, waits) = self.noting_indexed_waits(|this| this.call_cases(func_idx, context, subs));
                 if waits {
                     return None;
                 }
@@ -2637,6 +2840,9 @@ impl<'a> Analysis<'a> {
                         // We have concrete types from compatible overloads.
                         // Skip Any values — they represent unrefined slots that
                         // will settle on later fixpoint iterations.
+                        let compatible_cases: Vec<bool> = overloads.iter()
+                            .map(|o| compatible.iter().any(|c| std::ptr::eq(*c, o)))
+                            .collect();
                         // Substitute implicit generics from the call site's
                         // argument types (cached during resolve_function_call).
                         // Try the func_expr cache first, then fall back to
@@ -2649,8 +2855,9 @@ impl<'a> Analysis<'a> {
                             })
                         };
                         if let Some(ref subs) = subs {
+                            let context = ReturnContext::new(None, &unbound).nested();
                             types = types.into_iter()
-                                .map(|t| self.substitute_generics_deep(&t, subs))
+                                .map(|t| self.bind_return_type(&t, subs, context))
                                 .collect();
                         }
                         // Resolve return projections for tuple positions that
@@ -2658,16 +2865,20 @@ impl<'a> Analysis<'a> {
                         // returns<F>) | (false, string)` where the success
                         // case's position 1+ needs F's projected return types.
                         let projs = self.func(func_idx).return_projections.clone();
-                        if !projs.is_empty() {
-                            types = types.into_iter().map(|t| {
-                                if !matches!(t, ValueType::Any | ValueType::Nil) {
-                                    return t;
-                                }
-                                self.resolve_projection_for_narrow(
-                                    &projs, ret_index, subs.as_ref(),
-                                ).unwrap_or(t)
-                            }).collect();
+                        if !projs.is_empty() && types.iter().any(|t| matches!(t, ValueType::Any | ValueType::Nil)) {
+                            let projected = match self.resolve_projection_for_narrow(expr_id, func_expr, &projs, ret_index, subs.as_ref()) {
+                                // The call `F` is made with has no type (yet).
+                                Some(None) => return None,
+                                projected => projected.flatten(),
+                            };
+                            if let Some(projected) = projected {
+                                types = types.into_iter()
+                                    .map(|t| if matches!(t, ValueType::Any | ValueType::Nil) { projected.clone() } else { t })
+                                    .collect();
+                            }
                         }
+                        let subs = subs.or(keyed.map(|(_, subs)| subs)).unwrap_or_default();
+                        self.cache_case_type_args(expr_id, func_idx, ret_index, &compatible_cases, &subs, ReturnContext::new(None, &unbound));
                         return Some(ValueType::make_union(types));
                     } else if has_any_synth {
                         // All compatible synthesized overloads have Any at this
@@ -2922,7 +3133,7 @@ impl<'a> Analysis<'a> {
             vec![sym_idx]
         };
         let resolution_at = |ts: ExprId| self.ir.call_resolutions.get(&ts)
-            .filter(|cr| !cr.generic_subs.is_empty() || cr.key_arguments.is_some());
+            .filter(|cr| !cr.generic_subs.is_empty() || cr.key_arguments.is_some() || !cr.unbound_generics.is_empty());
         // First pass: the sibling FunctionCall whose callee matches this
         // OverloadNarrow's `func_expr` is *this* call — its binding is the only
         // correct one. If found, commit to it (return None when its subs aren't
@@ -2965,11 +3176,13 @@ impl<'a> Analysis<'a> {
     /// at a given return index — the projection resolves to `Any` during generic
     /// substitution, so we look up F's concrete binding and extract its return type.
     fn resolve_projection_for_narrow(
-        &self,
+        &mut self,
+        expr_id: ExprId,
+        callee: ExprId,
         projs: &crate::collections::HashMap<usize, ProjectionKind>,
         ret_index: usize,
         subs: Option<&crate::collections::HashMap<String, ValueType>>,
-    ) -> Option<ValueType> {
+    ) -> Option<Option<ValueType>> {
         // Find the projection — direct hit at ret_index, or expansion from a lower index.
         let (proj, proj_base) = projs.get(&ret_index).map(|p| (p, ret_index))
             .or_else(|| {
@@ -2981,8 +3194,13 @@ impl<'a> Analysis<'a> {
         let ProjectionKind::Return(name, _) = proj else { return None };
         let bound = subs?.get(name)?;
         let ValueType::Function(Some(f_idx)) = bound else { return None };
-        let f = self.func(*f_idx);
         let effective_index = ret_index - proj_base;
+        if let Some(value) = self.projected_call_value(callee, *f_idx, effective_index, Some(expr_id))
+            && (value.is_some() || !self.func(*f_idx).return_annotations.is_empty() || !self.call_arguments_settled())
+        {
+            return Some(value);
+        }
+        let f = self.func(*f_idx);
         f.return_annotations.get(effective_index).cloned()
             .or_else(|| {
                 if f.has_vararg_return && !f.return_annotations.is_empty() {
@@ -2991,6 +3209,7 @@ impl<'a> Analysis<'a> {
                     None
                 }
             })
+            .map(Some)
     }
 
     /// After the fixpoint loop, resolve deep field injections (e.g. `self._plot.dot = expr`)
@@ -3091,7 +3310,7 @@ impl<'a> Analysis<'a> {
                         }
                     }
                     if has_unresolvable {
-                        super::widen_untyped_write(&mut types, skip_primary);
+                        super::widen_unknown_beside_reset(&mut types, 0, skip_primary);
                     }
                     if types.is_empty() { None } else { Some(ValueType::make_union(types)) }
                 });
@@ -3391,21 +3610,7 @@ impl<'a> Analysis<'a> {
         let mut extended_tables: HashSet<TableIndex> = HashSet::default();
         for assign in assignments {
             // Try to find the class table via the symbol's resolved type
-            let sym_idx = match self.ir.get_symbol(
-                &SymbolIdentifier::Name(assign.root_name.clone()),
-                assign.scope_idx,
-            ) {
-                Some(idx) => idx,
-                None => continue,
-            };
-            // Use the receiver version captured at the write site (build time),
-            // not the latest in-scope version — a symbol reassigned after the
-            // write (`frame = frame or CreateFrame(...)` then a branch
-            // `Mixin(frame, M)`) would otherwise misattribute the field to the
-            // post-mixin merge instead of the frame the write actually targeted.
-            let ver_idx = assign
-                .receiver_version
-                .min(self.ir.sym(sym_idx).versions.len().saturating_sub(1));
+            let Some((sym_idx, ver_idx)) = self.deferred_write_receiver(&assign) else { continue };
             let Some(mut table_idx) = self.deferred_write_table(sym_idx, ver_idx, &assign.field_name, assign.expr_id) else {
                 // A frame of several classes (`Frame & Template`) that has the field
                 // keeps its type: nothing else is written.
@@ -3461,6 +3666,21 @@ impl<'a> Analysis<'a> {
             extended_tables.extend(instance_target);
 
             let field_existed = self.class_has_field(table_idx, &assign.field_name);
+            // As at build time: a `---@type` on the write is a cast, not checked.
+            let declared = self.ir.declared_field(table_idx, &assign.field_name);
+            let is_declared = declared.is_some_and(|f| f.annotation.is_some());
+            let had_annotation = assign.inline_annotation.is_none() && is_declared;
+            let field_lateinit = declared.is_some_and(|f| f.lateinit);
+            // Another file's class takes the cast's type in this file's view of it, and
+            // a class of this file in a field of its own, over one a parent declares.
+            if assign.inline_annotation.is_some()
+                && self.ir.overlay_fields.get(&table_idx).and_then(|fields| fields.get(&assign.field_name))
+                    .is_none_or(|f| f.annotation.is_none())
+                && (table_idx.is_external()
+                    || is_declared && !self.ir.table(table_idx).fields.contains_key(&assign.field_name))
+            {
+                self.ir.cast_fields.insert((table_idx, assign.field_name.clone()));
+            }
             self.ir.field_assignments.push(FieldAssignment {
                 table_idx, root_name: assign.root_name.clone(), root_symbol: Some(sym_idx),
                 field_name: assign.field_name.clone(),
@@ -3469,8 +3689,8 @@ impl<'a> Analysis<'a> {
                 ident_start: assign.ident_start, ident_end: assign.ident_end,
                 expr_start: assign.expr_start, expr_end: assign.expr_end,
                 field_existed_at_build: field_existed,
-                had_annotation_at_build: false,
-                lateinit: false,
+                had_annotation_at_build: had_annotation,
+                lateinit: field_lateinit,
                 in_constructor: false,
                 in_function: true,
                 is_method_def: assign.is_method_def,
@@ -3501,7 +3721,9 @@ impl<'a> Analysis<'a> {
                         }
                     }
                     if assign.inline_is_lateinit { fi.lateinit = true; }
-                } else {
+                } else if assign.is_method_def || assign.inline_annotation.is_some()
+                    || !self.ir.writes_inherited_field(table_idx, &assign.field_name, assign.expr_id)
+                {
                     self.ir.tables[table_idx.val()].fields.insert(assign.field_name.clone(), FieldInfo {
                         expr: assign.expr_id,
                         extra_exprs: Vec::new(),
@@ -3544,7 +3766,9 @@ impl<'a> Analysis<'a> {
             {
                 self.ensure_slot_others(fi.expr, &fi.extra_exprs);
                 self.ir.insert_overlay_field(table_idx, assign.field_name.clone(), fi);
-            } else {
+            } else if assign.is_method_def || assign.inline_annotation.is_some()
+                || !self.ir.writes_inherited_field(table_idx, &assign.field_name, assign.expr_id)
+            {
                 // Inherit annotations: inline `---@type` > external `@field` > none
                 let source_fi = if assign.inline_annotation.is_some() {
                     Some((&assign.inline_annotation, &assign.inline_annotation_text,
@@ -3765,13 +3989,23 @@ impl<'a> Analysis<'a> {
             })
     }
 
+    /// The version of the variable a deferred write goes through: the one captured at
+    /// the write site (build time), not the latest in scope. A symbol reassigned after
+    /// the write (`frame = frame or CreateFrame(...)` then a branch `Mixin(frame, M)`)
+    /// would otherwise misattribute the field to the post-mixin merge instead of the
+    /// frame the write actually targeted.
+    pub(super) fn deferred_write_receiver(&self, write: &DeferredFieldAssignment) -> Option<(SymbolIndex, usize)> {
+        let sym_idx = self.ir.get_symbol(&SymbolIdentifier::Name(write.root_name.clone()), write.scope_idx)?;
+        Some((sym_idx, write.receiver_version.min(self.ir.sym(sym_idx).versions.len().saturating_sub(1))))
+    }
+
     /// The table a deferred write of `value` to `field` through the local `sym_idx`
     /// lands on: [`Self::deferred_receiver_table_idx`], or for a concrete frame
     /// (`Frame & Template`) the file's view of its first class, as for a plain frame
     /// — when the write adds a member: none of its classes has `field`, which the
     /// write would then change on every frame of the file, and it isn't `nil`, which
     /// clears what the frame's factory set (`f.SetValue = nil`).
-    fn deferred_write_table(&self, sym_idx: SymbolIndex, ver_idx: usize, field: &str, value: ExprId) -> Option<TableIndex> {
+    pub(super) fn deferred_write_table(&self, sym_idx: SymbolIndex, ver_idx: usize, field: &str, value: ExprId) -> Option<TableIndex> {
         // A narrowing call (`Mixin(t, M)`, `Lib:Embed(t)`) changes its argument in
         // place: a write through the version it made lands where one through the
         // argument would, not on a mixin the intersection holds — unless the
@@ -3828,18 +4062,10 @@ impl<'a> Analysis<'a> {
             if !assign.is_method_def || assign.root_name == "self" {
                 continue;
             }
-            let Some(sym_idx) = self.ir.get_symbol(
-                &SymbolIdentifier::Name(assign.root_name.clone()),
-                assign.scope_idx,
-            ) else {
-                continue;
-            };
+            let Some((sym_idx, ver_idx)) = self.deferred_write_receiver(assign) else { continue };
             if sym_idx.is_external() {
                 continue;
             }
-            let ver_idx = assign
-                .receiver_version
-                .min(self.ir.sym(sym_idx).versions.len().saturating_sub(1));
             let Some(class_idx) = self.deferred_write_table(sym_idx, ver_idx, &assign.field_name, assign.expr_id) else {
                 continue;
             };
@@ -4330,8 +4556,8 @@ impl<'a> Analysis<'a> {
             let combined = ValueType::Intersection(members);
 
             // Store as the field's annotation so every read resolves to the
-            // combined type. `had_annotation_at_build` is false for the base
-            // (deferred) assignment, so this does not trigger `field-type-mismatch`.
+            // combined type. `narrowed_fields` keeps the base assignment, which
+            // has only the first member's type, from being a `field-type-mismatch`.
             let target = if !is_external {
                 self.ir.tables[table_idx.val()].fields.get_mut(&m.field_name)
             } else {
@@ -4710,6 +4936,11 @@ impl<'a> Analysis<'a> {
                 let ta = self.table(*ai);
                 let tb = self.table(*bi);
                 ta.class_name == tb.class_name
+                    && match (&ta.instance_of, &tb.instance_of) {
+                        (Some(a), Some(b)) => a.type_args.len() == b.type_args.len()
+                            && a.type_args.iter().zip(&b.type_args).all(|(a, b)| self.types_equivalent_depth(a, b, depth + 1)),
+                        (a, b) => a.is_none() && b.is_none(),
+                    }
                     && self.opt_types_equivalent_depth(&ta.value_type, &tb.value_type, depth + 1)
                     && self.opt_types_equivalent_depth(&ta.key_type, &tb.key_type, depth + 1)
             }
@@ -4795,7 +5026,7 @@ impl<'a> Analysis<'a> {
         self.resolve_depth += 1;
         let waits = self.placeholder_waits;
         let cuts = self.element_cycle_cuts;
-        let result = ensure_sufficient_stack(|| self.resolve_expr_inner(expr_id));
+        let result = ensure_sufficient_stack(|| self.resolve_expr_inner(expr_id)).map(|ty| self.keep_type_args(expr_id, ty));
         self.resolve_depth -= 1;
         if let Some(slot) = self.resolving_exprs.get_mut(expr_id.val()) {
             *slot = false;
@@ -4911,6 +5142,19 @@ impl<'a> Analysis<'a> {
         }
     }
 
+    /// The type of the value `expr_id`, found to be `ty`, with the type args it comes
+    /// with (an element of `Query<Row>[]`) kept beside it (`Ir::split_instance`).
+    fn keep_type_args(&mut self, expr_id: ExprId, ty: ValueType) -> ValueType {
+        let (ty, args) = self.ir.split_instance(ty);
+        if !args.is_empty() {
+            self.call_type_args.insert(expr_id, args);
+            self.element_type_args.insert(expr_id);
+        } else if self.element_type_args.remove(&expr_id) {
+            self.call_type_args.remove(&expr_id);
+        }
+        ty
+    }
+
     fn resolve_expr_inner(&mut self, expr_id: ExprId) -> Option<ValueType> {
         // Fast path: leaf variants that don't need &mut self (avoids cloning heap data)
         match self.expr(expr_id) {
@@ -4951,7 +5195,7 @@ impl<'a> Analysis<'a> {
                 let func_expr = *func_expr;
                 let ret_index = *ret_index;
                 let narrowed = narrowed.clone();
-                return self.resolve_overload_narrow(inner, func_expr, ret_index, &narrowed);
+                return self.resolve_overload_narrow(expr_id, inner, func_expr, ret_index, &narrowed);
             }
             Expr::CastAdd(inner, cast_type) => {
                 let inner = *inner;
@@ -5214,7 +5458,14 @@ impl<'a> Analysis<'a> {
             }
             _ => {}
         }
-        let Expr::BracketIndex { table, literal_key, .. } = self.expr(element).clone() else { return false };
+        let (table, literal_key) = match self.expr(element) {
+            Expr::BracketIndex { table, literal_key, .. } => (*table, literal_key.clone()),
+            Expr::VarArgs(..) | Expr::FunctionCall { .. } => {
+                self.resolve_expr(element);
+                return self.ir.declared_vararg_reads.contains(&element);
+            }
+            _ => return false,
+        };
         match self.resolve_expr(table).map(|ty| ty.strip_nil().into_strip_opaque()) {
             Some(ValueType::Table(Some(idx))) => {
                 self.table(idx).value_type.is_some() && literal_key.is_none_or(|key| !self.ir.has_field(idx, &key))
@@ -5300,9 +5551,22 @@ impl<'a> Analysis<'a> {
     /// (`Ir::slot_others`), when this file writes it (`extras`).
     fn ensure_slot_others(&mut self, primary: ExprId, extras: &[ExprId]) {
         if !self.ir.slot_others.contains_key(&primary) && extras.iter().any(|e| !e.is_external()) {
-            let others = self.ir.slot_field_other_writes(primary).map(|ty| self.ir.push_expr(Expr::Literal(ty)));
+            let others = self.ir.slot_field_other_writes(primary).map(|ty| {
+                let args = if self.ir.holds_generic_class(&ty) { self.ir.slot_field_other_type_args(primary) } else { None };
+                self.push_others_write(ty, args)
+            });
             self.ir.slot_others.insert(primary, others);
         }
+    }
+
+    /// The write standing for what other files write a field: a value of the type `ty`,
+    /// with the type args of its class where they're known.
+    fn push_others_write(&mut self, ty: ValueType, type_args: Option<Vec<ValueType>>) -> ExprId {
+        let write = self.ir.push_expr(Expr::Literal(ty));
+        if let Some(args) = type_args {
+            self.call_type_args.insert(write, args);
+        }
+        write
     }
 
     /// Have this file's copies of the workspace `@class` fields it writes that other
@@ -5428,7 +5692,14 @@ impl<'a> Analysis<'a> {
             fi.annotation = None;
             fi.annotation_type_raw = None;
             let key = fi.expr;
-            let others = others.map(|ty| self.ir.push_expr(Expr::Literal(ty)));
+            let others = others.map(|ty| {
+                let args = if self.ir.holds_generic_class(&ty) {
+                    crate::analysis::deferred::resolve_deferred_class_field_other_type_args(&ext, &class, &field, &path)
+                } else {
+                    None
+                };
+                self.push_others_write(ty, args)
+            });
             self.ir.class_slots.insert(key, others);
             // Written on more than one of the file's copies of the class, each reads the
             // writes on all of them, as the harvest takes the file's writes.
@@ -5696,7 +5967,8 @@ impl<'a> Analysis<'a> {
             return;
         }
         let Some(ValueType::Table(Some(receiver))) = self.resolve_expr(table) else { return };
-        if self.table(receiver).fields.get(field).is_some_and(|fi| fi.annotation_type_raw.is_some()) {
+        // One this file writes, the query side reads the writes of itself.
+        if self.get_field(receiver, field).is_none_or(|fi| fi.annotation_type_raw.is_some() || !fi.written_in_file()) {
             self.get_expr_type_args(expr_id);
         }
     }
@@ -5838,10 +6110,12 @@ impl<'a> Analysis<'a> {
                     let nil_primary = has_extras && self.initializer_primary(primary, &extras);
                     let (all_exprs, skip_primary) = self.slot_union_exprs(primary, &extras, nil_primary);
                     let mut has_unresolvable = false;
+                    let mut in_own_write = false;
                     for expr_id in all_exprs {
                         // The field's own in-progress write (`t.f = t.f or X()`)
                         // is a cycle, not an unresolvable value — skip it.
                         if self.expr_in_progress(expr_id) {
+                            in_own_write = true;
                             continue;
                         }
                         // A literal this file writes a cross-file field — the
@@ -5856,10 +6130,19 @@ impl<'a> Analysis<'a> {
                             has_unresolvable = true;
                         }
                     }
+                    // Nothing but resets to `nil` beside a write not typed yet: a local
+                    // copying the field here would keep a type the field doesn't have,
+                    // so the read gives nothing until the write is typed — unless one of
+                    // the field's own writes makes it, or nothing will type that write
+                    // any more.
+                    let only_reset = field_types[pre_len..].iter().all(|vt| matches!(vt, ValueType::Nil | ValueType::Any))
+                        && (skip_primary || field_types[pre_len..].contains(&ValueType::Nil));
+                    if has_unresolvable && only_reset && !in_own_write && !self.elements_settled {
+                        self.reset_read_waited = true;
+                        return None;
+                    }
                     if has_unresolvable {
-                        let mut own = field_types.split_off(pre_len);
-                        super::widen_untyped_write(&mut own, skip_primary);
-                        field_types.extend(own);
+                        super::widen_unknown_beside_reset(&mut field_types, pre_len, skip_primary);
                     }
                     if has_unresolvable && has_extras && !skip_primary {
                         // The primary resolved (e.g. a `function() end`
@@ -6006,7 +6289,9 @@ impl<'a> Analysis<'a> {
         self.ir.explicit_map_value_type(&table_indices)
     }
 
-    /// Resolve `Expr::VarArgs`: file-level `...` (addonName/addonTable) or event-payload vararg types.
+    /// Resolve `Expr::VarArgs`: file-level `...` (addonName/addonTable), an event's payload,
+    /// or the type the function declares for its `...`. As an element read off a list, a
+    /// value the call may not have passed takes the declared type.
     fn resolve_varargs(&mut self, expr_id: ExprId, ret_index: usize, file_level: bool) -> Option<ValueType> {
         if file_level {
             // WoW passes (addonName: string, addonTable: table) at file scope
@@ -6024,12 +6309,13 @@ impl<'a> Analysis<'a> {
                 _ => Some(ValueType::Nil),
             }
         } else {
-            if let Some(&scope_idx) = self.ir.varargs_scope.get(&expr_id)
-                && let Some(vt) = self.find_event_vararg_type(scope_idx, ret_index)
-            {
+            let scope_idx = *self.ir.varargs_scope.get(&expr_id)?;
+            if let Some(vt) = self.find_event_vararg_type(scope_idx, ret_index) {
                 return Some(vt);
             }
-            None
+            let declared = self.declared_vararg_type(scope_idx)?;
+            self.ir.declared_vararg_reads.insert(expr_id);
+            Some(declared)
         }
     }
 
@@ -6483,7 +6769,12 @@ impl<'a> Analysis<'a> {
         };
         if let Some(table_arg) = table_arg_expr
             && let Some(arg_type) = self.resolve_expr(table_arg) {
-                let table_indices = super::table_indices_from_type(&arg_type);
+                let mut table_indices = super::table_indices_from_type(&arg_type);
+                // An addon's own iterator over a table of values most likely walks it, but
+                // one given an object (`Parents(frame)`) walks something else.
+                if state_eid.is_none() && !self.returns_generic_iterator(iter_call) {
+                    table_indices.retain(|&ti| !self.is_object_class(ti));
+                }
                 if !table_indices.is_empty() {
                     let list_only = self.iterates_list(iter_call);
                     match var_idx {
@@ -6511,6 +6802,29 @@ impl<'a> Analysis<'a> {
                 }
             }
         None
+    }
+
+    /// Whether `idx` is of a class whose values are objects rather than a table of values
+    /// that has a class (an `@enum`, a `---@class` constructor of constants, a map): it
+    /// has a parent, a declared field or a method.
+    fn is_object_class(&self, idx: TableIndex) -> bool {
+        let table = self.table(idx);
+        let Some(class) = &table.class_name else { return false };
+        table.value_type.is_none() && table.enum_kind == EnumKind::NotEnum
+            && (!table.parent_classes.is_empty()
+                || self.ir.ext.declared_class_fields.get(class).is_some_and(|fields| !fields.is_empty())
+                || table.fields.values().any(|fi| {
+                    fi.annotation_text.is_some()
+                        || matches!(fi.annotation, Some(ValueType::Function(_)))
+                        || matches!(self.expr(fi.expr), Expr::FunctionDef(_) | Expr::Literal(ValueType::Function(_)))
+                }))
+    }
+
+    /// Whether a loop's iterator call returns a function typed by its own type variables
+    /// (`pairs(t)`'s `fun(...): K, V`).
+    fn returns_generic_iterator(&mut self, iter_call: ExprId) -> bool {
+        matches!(self.resolve_expr(iter_call), Some(ValueType::Function(Some(func)))
+            if self.func(func).return_annotations.iter().any(ValueType::contains_type_variable))
     }
 
     /// Whether a loop's iterator call takes a list (`ipairs(t)`), meeting none of its
@@ -6652,6 +6966,22 @@ impl<'a> Analysis<'a> {
             }
         }
         None
+    }
+
+    /// The type the function around `scope_idx` declares for its `...`.
+    fn declared_vararg_type(&self, scope_idx: ScopeIndex) -> Option<ValueType> {
+        let function = self.ir.ancestor_scopes(scope_idx).find(|s| self.function_starts.contains_key(s))?;
+        self.vararg_types.get(&function).cloned()
+    }
+
+    /// The type of any value a call returns of the `...` it is given for a `---@param ...
+    /// returns<F>` (`select(i, ...)`): the one declared for the `...` it passes on.
+    pub(super) fn passed_on_vararg_type(&self, func_idx: FunctionIndex, args: &[ExprId], self_offset: usize) -> Option<ValueType> {
+        let func = self.func(func_idx);
+        if !matches!(func.vararg_projection, Some(ProjectionKind::Return(..))) { return None; }
+        let [passed] = args.get(func.args.len().checked_sub(self_offset)?..)? else { return None };
+        if !matches!(self.ir.expr(*passed), Expr::VarArgs(_, false)) { return None; }
+        self.declared_vararg_type(*self.ir.varargs_scope.get(passed)?)
     }
 
     fn find_event_vararg_type(&self, scope_idx: ScopeIndex, ret_index: usize) -> Option<ValueType> {
