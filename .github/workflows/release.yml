@@ -2,14 +2,60 @@ name: Release
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "v*"
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.ver.outputs.tag }}
+      cargo_version: ${{ steps.ver.outputs.cargo_version }}
+      vsix_version: ${{ steps.ver.outputs.vsix_version }}
+      jetbrains_version: ${{ steps.ver.outputs.jetbrains_version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          lfs: false
+
+      - name: Compute release version
+        id: ver
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.ref_type }}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            CARGO_VERSION="${TAG#v}"
+            VSIX_VERSION="$(echo "$CARGO_VERSION" | sed -E 's/^([0-9]+\.[0-9]+\.[0-9]+).*/\1/')"
+            JETBRAINS_VERSION="$CARGO_VERSION"
+          else
+            BASE="$(git log --grep='^Release notes for v' -n 1 --format='%s' | sed -E 's/^Release notes for v([0-9]+\.[0-9]+\.[0-9]+).*/\1/')"
+            if [[ ! "$BASE" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              BASE="0.0.0"
+            fi
+            MAJOR_MINOR="${BASE%.*}"
+            RUN_NUM="${{ github.run_number }}"
+            SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+            CARGO_VERSION="${BASE}-${RUN_NUM}.g${SHORT_SHA}"
+            TAG="v${CARGO_VERSION}"
+            VSIX_VERSION="${MAJOR_MINOR}.${RUN_NUM}"
+            JETBRAINS_VERSION="${CARGO_VERSION}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "cargo_version=${CARGO_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "vsix_version=${VSIX_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "jetbrains_version=${JETBRAINS_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG} cargo=${CARGO_VERSION} vsix=${VSIX_VERSION} jetbrains=${JETBRAINS_VERSION}"
+
   build:
+    needs: version
     strategy:
       matrix:
         include:
@@ -53,14 +99,14 @@ jobs:
           "$RUNNER_TEMP/zigbuild/bin/pip" install ziglang==0.17.1 cargo-zigbuild==0.24.1
           echo "$RUNNER_TEMP/zigbuild/bin" >> "$GITHUB_PATH"
 
-      - name: Set version from tag
+      - name: Set version
         shell: bash
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="${{ needs.version.outputs.cargo_version }}"
           TABLE='/^\[workspace\.package]/,/^\[/'
           sed -i.bak "${TABLE}s/^version = \".*\"/version = \"$VERSION\"/" Cargo.toml
           rm Cargo.toml.bak
-          sed -n "${TABLE}p" Cargo.toml | grep "^version = \"$VERSION\""
+          sed -n "${TABLE}p" Cargo.toml | grep -F "version = \"$VERSION\""
 
       - name: Build standalone binary (embedded stubs)
         run: cargo ${{ env.RELEASE_BUILD }} --release
@@ -85,20 +131,6 @@ jobs:
           else
             cp target/${{ matrix.target }}/release/${{ matrix.binary }} wowlua_ls-editor-${{ matrix.target }}
           fi
-
-      - name: Sign Windows binaries
-        if: contains(matrix.target, 'windows')
-        uses: azure/artifact-signing-action@v2
-        with:
-          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
-          endpoint: https://eus.codesigning.azure.net/
-          signing-account-name: TradeSkillMaster
-          certificate-profile-name: TradeSkillMasterDesktopApplication
-          files: |
-            ${{ github.workspace }}\wowlua_ls-${{ matrix.target }}.exe
-            ${{ github.workspace }}\wowlua_ls-editor-${{ matrix.target }}.exe
 
       - name: Check glibc floor
         if: contains(matrix.target, '-linux-gnu')
@@ -147,7 +179,7 @@ jobs:
           path: wowlua_ls-editor-${{ matrix.target }}*
 
   build-vsix:
-    needs: build
+    needs: [version, build]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -185,12 +217,12 @@ jobs:
         with:
           node-version: "20"
 
-      - name: Set version from tag
+      - name: Set version
         shell: bash
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="${{ needs.version.outputs.vsix_version }}"
           cd editors/vscode
-          npm version "$VERSION" --no-git-tag-version
+          npm version "$VERSION" --no-git-tag-version --allow-same-version
 
       - name: Package universal VSIX
         shell: bash
@@ -207,7 +239,7 @@ jobs:
           path: wowlua-ls.vsix
 
   build-jetbrains:
-    needs: build
+    needs: [version, build]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -227,9 +259,9 @@ jobs:
           merge-multiple: true
           path: binaries
 
-      - name: Set version from tag
+      - name: Set version
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="${{ needs.version.outputs.jetbrains_version }}"
           sed -i "s/^version = \".*\"/version = \"$VERSION\"/" editors/jetbrains/build.gradle.kts
 
       - name: Build plugin
@@ -266,10 +298,13 @@ jobs:
           path: editors/jetbrains/build/distributions/wowlua-ls-jetbrains.zip
 
   release:
-    needs: [build, build-vsix, build-jetbrains]
+    needs: [version, build, build-vsix, build-jetbrains]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          lfs: false
 
       - name: Download VSIX
         uses: actions/download-artifact@v4
@@ -290,92 +325,37 @@ jobs:
       - name: Generate checksums
         run: sha256sum *.vsix *.zip wowlua_ls-* > checksums.txt
 
+      - name: Prepare release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.ref_type }}" == "tag" ]]; then
+            cp RELEASE_NOTES.md release-notes.md
+          else
+            PREV_TAG="$(git describe --tags --first-parent --abbrev=0 HEAD^ 2>/dev/null || true)"
+            {
+              echo "**Commit:** \`$(git rev-parse --short HEAD)\`"
+              echo ""
+              git log -1 --format="### %s%n%n%b"
+              if [[ -n "$PREV_TAG" ]]; then
+                echo ""
+                echo "**Changes since \`${PREV_TAG}\`:**"
+                git log "${PREV_TAG}..HEAD" --first-parent --format="- %h %s"
+                echo ""
+                echo "**Full Changelog:** ${{ github.server_url }}/${{ github.repository }}/compare/${PREV_TAG}...${{ needs.version.outputs.tag }}"
+              fi
+            } > release-notes.md
+          fi
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.version.outputs.tag }}
+          name: ${{ needs.version.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           files: |
             *.vsix
             *.zip
             wowlua_ls-*
             checksums.txt
-          body_path: RELEASE_NOTES.md
-
-  notify-discord:
-    needs: release
-    runs-on: ubuntu-latest
-    env:
-      DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Post release notes to Discord
-        shell: bash
-        run: |
-          VERSION="${GITHUB_REF_NAME}"
-          RELEASE_URL="${{ github.server_url }}/${{ github.repository }}/releases/tag/${VERSION}"
-          FULL=$(cat RELEASE_NOTES.md)
-          if [ ${#FULL} -gt 3900 ]; then
-            BODY="${FULL:0:3900}"
-            BODY="${BODY%$'\n'*}"
-            BODY="${BODY}"$'\n\n'"[… view full release notes](${RELEASE_URL})"
-          else
-            BODY="$FULL"
-          fi
-
-          jq -n \
-            --arg title "wowlua_ls ${VERSION}" \
-            --arg desc "$BODY" \
-            --arg url "$RELEASE_URL" \
-            '{embeds: [{title: $title, description: $desc, url: $url, color: 5814783}]}' \
-          | curl -sf -H "Content-Type: application/json" -d @- "$DISCORD_WEBHOOK_URL"
-
-  publish:
-    needs: build-vsix
-    runs-on: ubuntu-latest
-    steps:
-      - name: Download VSIX
-        uses: actions/download-artifact@v4
-        with:
-          name: vsix
-
-      - name: Install vsce
-        run: npm install -g @vscode/vsce@^3
-
-      - name: Publish to VS Code Marketplace
-        run: vsce publish --packagePath wowlua-ls.vsix
-        env:
-          VSCE_PAT: ${{ secrets.VSCE_PAT }}
-
-  publish-openvsx:
-    needs: build-vsix
-    runs-on: ubuntu-latest
-    steps:
-      - name: Download VSIX
-        uses: actions/download-artifact@v4
-        with:
-          name: vsix
-
-      - name: Publish to Open VSX
-        run: npx ovsx@^0.10 publish wowlua-ls.vsix -p "$OVSX_PAT"
-        env:
-          OVSX_PAT: ${{ secrets.OVSX_PAT }}
-
-  publish-jetbrains:
-    needs: release
-    runs-on: ubuntu-latest
-    steps:
-      - name: Download JetBrains plugin
-        uses: actions/download-artifact@v4
-        with:
-          name: jetbrains-plugin
-
-      - name: Publish to JetBrains Marketplace
-        run: |
-          curl -sf \
-            -H "Authorization: Bearer ${JETBRAINS_MARKETPLACE_TOKEN}" \
-            -F "xmlId=com.tradeskillmaster.wowlua-ls" \
-            -F "file=@wowlua-ls-jetbrains.zip" \
-            -F "channel=stable" \
-            "https://plugins.jetbrains.com/api/updates/upload"
-        env:
-          JETBRAINS_MARKETPLACE_TOKEN: ${{ secrets.JETBRAINS_MARKETPLACE_TOKEN }}
+          body_path: release-notes.md
