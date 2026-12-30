@@ -23,7 +23,7 @@ A language server for World of Warcraft addon development. Built specifically fo
 
 Open a WoW addon folder. The extension automatically scans `.lua` files, loads WoW API stubs, and starts reporting diagnostics. No configuration required.
 
-If you have the **Lua** extension (`sumneko.lua`) or Ketho's **WoW API** extension installed, disable them for your addon's workspace so their hovers, completions and diagnostics don't duplicate wowlua-ls's. wowlua-ls doesn't read LuaLS's `.luarc.json`. [Coming from LuaLS](https://tradeskillmaster.github.io/wowlua-ls/guide/coming-from-luals) covers both, and what else differs.
+If you have the **Lua** extension (`sumneko.lua`) or Ketho's **WoW API** extension installed, disable them for your addon's workspace so their hovers, completions and diagnostics don't duplicate wowlua-ls's. wowlua-ls doesn't read LuaLS's `.luarc.json`. [Coming from LuaLS](https://github.com/potat0nerd/wowlua-ls/blob/main/docs/guide/coming-from-luals.md) covers both, and what else differs.
 
 To restart the language server, run **WoW Lua: Restart Language Server** from the Command Palette.
 
@@ -41,7 +41,7 @@ For project-specific settings, add a `.wowluarc.json` to your addon root:
 
 ## Supported platforms
 
-The extension bundles the language server for Windows (x64, and Arm through Windows 11's emulation), macOS (Intel and Apple silicon) and glibc-based Linux (x64 and arm64, including dev containers on Apple silicon Macs). On any other platform, [build the server](https://tradeskillmaster.github.io/wowlua-ls/guide/getting-started#platforms-without-a-bundled-server) and set its path:
+The extension bundles the language server for Windows (x64, and Arm through Windows 11's emulation) and glibc-based Linux (x64 and arm64, including dev containers on Apple silicon Macs). On macOS and any other platform, [build the server](https://github.com/potat0nerd/wowlua-ls/blob/main/docs/guide/getting-started.md#platforms-without-a-bundled-server) and set its path:
 
 | Setting | Description |
 |---------|-------------|
@@ -59,14 +59,14 @@ Plus WoW-specific extensions:
 
 ## Documentation
 
-Full documentation at **[tradeskillmaster.github.io/wowlua-ls](https://tradeskillmaster.github.io/wowlua-ls/)**
+Full documentation in **[this fork's `docs/` folder](https://github.com/potat0nerd/wowlua-ls/tree/main/docs)**
 
-- [Getting Started](https://tradeskillmaster.github.io/wowlua-ls/guide/getting-started)
-- [Annotation Guide](https://tradeskillmaster.github.io/wowlua-ls/guide/basic-annotations)
-- [Configuration Reference](https://tradeskillmaster.github.io/wowlua-ls/reference/configuration)
-- [Diagnostic List](https://tradeskillmaster.github.io/wowlua-ls/reference/diagnostics)
-- [Discord](https://discord.gg/XgqevqEqJK)
+- [Getting Started](https://github.com/potat0nerd/wowlua-ls/blob/main/docs/guide/getting-started.md)
+- [Annotation Guide](https://github.com/potat0nerd/wowlua-ls/blob/main/docs/guide/basic-annotations.md)
+- [Configuration Reference](https://github.com/potat0nerd/wowlua-ls/blob/main/docs/reference/configuration.md)
+- [Diagnostic List](https://github.com/potat0nerd/wowlua-ls/blob/main/docs/reference/diagnostics.md)
+- [Upstream's Discord](https://discord.gg/XgqevqEqJK)
 
 ## License
 
-GPL-3.0 - see [LICENSE](https://github.com/TradeSkillMaster/wowlua-ls/blob/main/LICENSE.md).
+GPL-3.0 - see [LICENSE](https://github.com/potat0nerd/wowlua-ls/blob/main/LICENSE.md).

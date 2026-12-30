@@ -1,6 +1,6 @@
 # WoW Lua Language Server - JetBrains Plugin
 
-IntelliJ-based plugin that connects any JetBrains IDE (IntelliJ IDEA, PyCharm, WebStorm, GoLand, etc.) to the [wowlua_ls](https://github.com/TradeSkillMaster/wowlua-ls) language server via LSP.
+IntelliJ-based plugin that connects any JetBrains IDE (IntelliJ IDEA, PyCharm, WebStorm, GoLand, etc.) to the [wowlua_ls](https://github.com/potat0nerd/wowlua-ls) language server via LSP.
 
 ## Features
 
@@ -25,19 +25,22 @@ The plugin adds:
 
 ## Installation
 
-Install **WoW Lua Language Server** from the [JetBrains Marketplace](https://plugins.jetbrains.com/plugin/31581-wow-lua-language-server), or from **Settings → Plugins → Marketplace** (search for "WoW Lua"). It works in any JetBrains IDE 2025.2 or newer.
+1. Install [LSP4IJ](https://plugins.jetbrains.com/plugin/23257-lsp4ij), a required dependency, from the JetBrains Marketplace.
+2. Download `wowlua-ls-jetbrains.zip` from [GitHub Releases](https://github.com/potat0nerd/wowlua-ls/releases).
+3. Open **Settings → Plugins → ⚙️ → Install Plugin from Disk...** and pick the downloaded file.
 
-The Marketplace pulls in [LSP4IJ](https://plugins.jetbrains.com/plugin/23257-lsp4ij), a required dependency, and the plugin bundles the `wowlua_ls` server for:
+It works in any JetBrains IDE 2025.2 or newer. The version on the JetBrains Marketplace is upstream's, without this fork's additions.
+
+The plugin bundles the `wowlua_ls` server for:
 
 - Windows on x64 (Windows 11 on Arm runs it through its built-in emulation)
-- macOS on Intel and Apple silicon
 - Linux on x64 and arm64, for glibc-based distributions
 
 On those platforms there's nothing else to install: open a `.lua` or `.toc` file of your addon and the server starts.
 
 ### Using your own server binary
 
-On any other platform (another CPU architecture, FreeBSD, or a musl-based Linux such as Alpine), [build the server](#building-from-source) on that machine, then set **Settings → Languages & Frameworks → WoW Lua LS → Server path** to the binary's absolute path, or put its directory on your PATH. Applying the setting restarts the server. The same setting runs a server you built yourself in place of the bundled one.
+On any other platform (macOS, another CPU architecture, FreeBSD, or a musl-based Linux such as Alpine), [build the server](#building-from-source) on that machine, then set **Settings → Languages & Frameworks → WoW Lua LS → Server path** to the binary's absolute path, or put its directory on your PATH. Applying the setting restarts the server. The same setting runs a server you built yourself in place of the bundled one.
 
 The plugin runs, in order: the server path from that setting, the binary bundled for this platform, then `wowlua_ls` on PATH. The setting is IDE-wide and machine-local (it doesn't sync through Backup and Sync), so no project can choose the program it runs. When none of them can run, the "Cannot start server" notification says why.
 
@@ -59,7 +62,7 @@ Building the plugin needs JDK 21+. A plugin you build yourself bundles no server
 Building needs [Git LFS](https://git-lfs.com), which stores the WoW API stubs; install it before you clone:
 
 ```bash
-git clone https://github.com/TradeSkillMaster/wowlua-ls.git
+git clone https://github.com/potat0nerd/wowlua-ls.git
 cd wowlua-ls
 cargo build --release
 ```

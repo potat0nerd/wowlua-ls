@@ -57,7 +57,7 @@ The harness fails on any diagnostic that no `diag:` assertion covers, so a chang
 
 ## Test file layout
 
-Tests are organized by feature, one area per file or directory. A few examples (the full catalog is [`.claude/TESTING.md`](https://github.com/TradeSkillMaster/wowlua-ls/blob/main/.claude/TESTING.md) in the repository):
+Tests are organized by feature, one area per file or directory. A few examples (the full catalog is [`.claude/TESTING.md`](https://github.com/potat0nerd/wowlua-ls/blob/main/.claude/TESTING.md) in the repository):
 
 | File | What it covers |
 |---|---|

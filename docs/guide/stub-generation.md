@@ -73,7 +73,7 @@ Hand-written override files in `stubs/overrides/` take precedence over vendor st
 
 An override whose filename stem matches a vendor file (such as `LibStub.lua`) also replaces that whole vendor file, along with the pipeline's in-place rewrites of it (wiki enrichment, secret-value annotations, tooltip data accessors), so an override that changes individual methods gets a stem of its own (such as `SetOwner.lua`).
 
-Overrides handle cases that require wowlua-ls-specific annotations not expressible in standard LuaLS (generics, intersections, variadic types, etc.). The full set (50 files, alphabetical - keep in sync with `ls stubs/overrides/*.lua`):
+Overrides handle cases that require wowlua-ls-specific annotations not expressible in standard LuaLS (generics, intersections, variadic types, etc.). The full set (61 files, alphabetical - keep in sync with `ls stubs/overrides/*.lua`):
 
 | File | Purpose |
 |------|---------|
@@ -84,24 +84,29 @@ Overrides handle cases that require wowlua-ls-specific annotations not expressib
 | `AceLocale-3.0.lua` | AceLocale library stubs; default-locale `NewLocale(app, locale, true)` returns a non-nil table so the `L[key] = true` idiom doesn't trip `need-check-nil` |
 | `AceTimer.lua` | AceTimer-3.0 `ScheduleTimer`/`ScheduleRepeatingTimer` with a method-name callback typed `keyof self` (the rest of AceTimer stays vendored) |
 | `BattlePetTooltip.lua` | Runtime-injected `AddLine` method that Ketho's vendor annotation omits |
+| `C_Timer.After.lua` | `C_Timer.After` calls its callback without arguments (Blizzard documents one callback type for all of `C_Timer`, which takes the timer) |
 | `CallbackRegistryMixin.lua` | `@generates-events` on `GenerateCallbackEvents` so the synthesized `.Event` enum table resolves |
 | `ClassicLegacyEnums.lua` | `LE_*` constants used by addons but not referenced by FrameXML (so not auto-discovered) |
 | `ClassicSignatures.lua` | Functions Blizzard doesn't document whose wiki page lists fewer returns or parameters than the clients have (`GetProfessions`, `GetSpellTabInfo`, `BNGetGameAccountInfo`, `GameTooltip:SetBagItem`, …): the wiki's signature plus what Blizzard's own UI code reads or passes, as optional entries |
 | `coroutine.lua` | Coroutine yield/resume types |
 | `CreateFont.lua` | `@creates-global` for `CreateFont`/`CreateFontFamily` named-font side effect |
 | `CreateFrame.lua` | Intersection types (`CreateFrame(..., template) → T & Tp`) and `@creates-global` for the named-frame side effect |
+| `date.lua` | `date("*t")` returns the table and every other format a string, rather than either of them for all formats |
 | `debugstack.lua` | Debug stack trace function |
 | `Embed.lua` | `Embed(target)` of the embeddable Ace3 libraries (AceBucket, AceComm, AceConsole, AceHook, AceSerializer, AceTimer) and LibSink-2.0: `@narrows-arg 1` returning `T & Lib`, so `LibStub("AceTimer-3.0"):Embed(obj)` gives `obj` the library's methods from there on, and `local obj = Lib:Embed({})` is typed |
 | `EnumUtil.lua` | `@returns-enum` on `EnumUtil.MakeEnum`, so `EnumUtil.MakeEnum("A", "B")` is typed as `{ A = 1, B = 2 }` |
 | `EquipmentManager.lua` | Full-arity `@return` for `EquipmentManager_UnpackLocation` (deprecated on retail with no `@return`, still live on Classic) so destructuring its result doesn't false-positive `unbalanced-assignments` |
 | `error.lua` | `@noreturn` on `error`, so a block ending in a call to it exits like `return` (narrowing, `missing-return`) |
 | `EventRegistry.lua` | `@class EventRegistry : CallbackRegistryMixin` with `FrameEvent`-typed callback params |
+| `FileAsset.lua` | `FileAsset` takes a file ID as well as a path |
 | `GetCursorInfo.lua` | Cursor info return type overloads |
 | `GetObjectType.lua` | `@returns-class-name` on `FrameScriptObject:GetObjectType` for equality-comparison receiver narrowing (`region:GetObjectType() == "FontString"`) |
 | `HookScript.lua` | Event handler hook typing |
 | `hooksecurefunc.lua` | Backtick-generic `@overload` for the table-less `hooksecurefunc(name, hook)` form |
 | `ipairs.lua` | Generic iterator with `K!, V!` (non-nil keys/values) |
 | `IsObjectType.lua` | `@type-narrows` for `IsObjectType()` → frame subclass narrowing |
+| `LE_SCRIPT_BINDING_TYPE.lua` | The constants' values, which `HookScript` and `GetScript` take, rather than their names |
+| `LibDataBroker.lua` | Data object icons take a file ID as well as a path |
 | `LibDBIcon-1.0.lua` | LibDBIcon stubs with the `db` options table fields optional (no false `missing-fields` on `Register`) |
 | `LibGetFrame-1.0.lua` | LibGetFrame, which the vendor annotations lack, with the callback methods CallbackHandler adds |
 | `LibSharedMedia-3.0.lua` | Full replacement of the vendored LibSharedMedia annotations: `mediatype` is `string` (not a closed enum) so custom media types registered via `:Register` type-check |
@@ -111,6 +116,8 @@ Overrides handle cases that require wowlua-ls-specific annotations not expressib
 | `NamePlateBaseMixin.lua` | Base mixin for name plates |
 | `newproxy.lua` | Userdata proxy creation |
 | `next.lua` | Generic next iterator with `K!, V!` |
+| `NilableReturns.lua` | Returns that can be nil, or that the sources leave out, each checked in the retail client (`UnitName`, `UnitGUID`, `GetGuildInfo`, …) |
+| `NineSlice.lua` | The textures `NineSliceUtil.ApplyLayout` creates from code, so no XML declares them |
 | `osdate.lua` | `date("*t")` fields typed `integer` rather than the vendor's integer-or-string |
 | `pairs.lua` | Generic iterator with `K!, V!` (non-nil keys/values) |
 | `pcall.lua` | Generic success/error tuple returns |
@@ -120,9 +127,12 @@ Overrides handle cases that require wowlua-ls-specific annotations not expressib
 | `Pools.lua` | Generic `ObjectPool<T>`/`FramePool`/`FramePoolCollection` types (FrameXML-defined, no upstream source) |
 | `RuntimeMissingGlobals.lua` | Globals used by addons but not in BlizzardInterfaceResources |
 | `SecretValues.lua` | `@secret-guard` on `issecretvalue`/`canaccessvalue`/`canaccessallvalues`/`hasanysecretvalues`, `secret<T>` returns for `secretwrap` and unwrapped returns for `secretunwrap`, and `@secret-args tainted` on the string functions Blizzard documents as accepting secrets |
+| `securecall.lua` | `params<F>` and `returns<F>` on `securecall`/`securecallfunction`, so callbacks can take arguments of different types |
 | `select.lua` | `returns<F>` projection for variadic return truncation |
+| `SendChatMessageType.lua` | Adds `"GUILD_DISCORD"`, the guild's Discord channel |
 | `SetOwner.lua` | `GameTooltip:SetOwner` with an untyped `owner`, so any region (including an addon mixin passing `self`) can own the tooltip |
 | `SetScript.lua` | Contextual callback typing with event-param narrowing |
+| `string_gsub.lua` | A replacement function gets the captures as strings |
 | `string_match.lua` | Pattern matching return types |
 | `table.lua` | Generic overloads for `insert`, `remove`, etc., and `@stores-into` on `insert` so inserting into `{}` types the list's elements |
 | `tonumber.lua` | `tonumber` base-argument overload + `@nodiscard` |

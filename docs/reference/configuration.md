@@ -8,7 +8,7 @@ A JSON Schema is provided for autocompletion and validation. The VS Code extensi
 
 ```json
 {
-  "$schema": "https://raw.githubusercontent.com/TradeSkillMaster/wowlua-ls/main/editors/vscode/wowluarc.schema.json",
+  "$schema": "https://raw.githubusercontent.com/potat0nerd/wowlua-ls/main/editors/vscode/wowluarc.schema.json",
   "flavors": ["retail"]
 }
 ```

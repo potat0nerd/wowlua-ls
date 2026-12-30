@@ -29,7 +29,7 @@ features:
   - title: Flavor filtering
     details: "Declare target flavors (retail, classic, classic_era, forever, ptr) and get warnings on APIs that don't exist in all your targets. WOW_PROJECT_ID guards and @flavor-narrows are understood."
   - title: Your editor, plus CI
-    details: "Install from the VS Code Marketplace, Open VSX, or the JetBrains Marketplace; Zed (as a dev extension), Neovim and any other LSP client work too. wowlua_ls check lints your addon from the command line and exits 1 on diagnostics, ready for CI."
+    details: "Install the VS Code extension or the JetBrains plugin from GitHub Releases; Zed (as a dev extension), Neovim and any other LSP client work too. wowlua_ls check lints your addon from the command line and exits 1 on diagnostics, ready for CI."
   - title: LuaLS annotation syntax
     details: "Uses the same ---@ annotation syntax you already know, so most of your annotations carry over, and adds WoW-specific extensions on top. It isn't a drop-in LuaLS replacement: see what to change when you switch."
     link: /guide/coming-from-luals

@@ -30,11 +30,10 @@ export default defineConfig({
       {
         text: 'Install',
         items: [
-          { text: 'VS Code', link: 'https://marketplace.visualstudio.com/items?itemName=TradeSkillMaster.wowlua-ls' },
-          { text: 'Open VSX', link: 'https://open-vsx.org/extension/TradeSkillMaster/wowlua-ls' },
-          { text: 'JetBrains IDEs', link: 'https://plugins.jetbrains.com/plugin/31581-wow-lua-language-server' },
+          { text: 'VS Code', link: '/guide/getting-started#vs-code' },
+          { text: 'JetBrains IDEs', link: '/guide/getting-started#jetbrains-ides' },
           { text: 'Zed, Neovim & others', link: '/guide/getting-started#installation' },
-          { text: 'Releases', link: 'https://github.com/TradeSkillMaster/wowlua-ls/releases' },
+          { text: 'Releases', link: 'https://github.com/potat0nerd/wowlua-ls/releases' },
         ],
       },
     ],
@@ -102,7 +101,7 @@ export default defineConfig({
 
     socialLinks: [
       { icon: 'discord', link: 'https://discord.gg/XgqevqEqJK' },
-      { icon: 'github', link: 'https://github.com/TradeSkillMaster/wowlua-ls' },
+      { icon: 'github', link: 'https://github.com/potat0nerd/wowlua-ls' },
     ],
 
     search: {

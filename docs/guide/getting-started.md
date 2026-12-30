@@ -4,9 +4,15 @@
 
 ### VS Code
 
-Install the **wowlua-ls** extension from the [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=TradeSkillMaster.wowlua-ls). It bundles the language server binary - no separate install needed. On a platform it has no bundled server for, see [Platforms without a bundled server](#platforms-without-a-bundled-server).
+Download `wowlua-ls.vsix` from [GitHub Releases](https://github.com/potat0nerd/wowlua-ls/releases) and install it:
 
-On editors that use the [Open VSX Registry](https://open-vsx.org/extension/TradeSkillMaster/wowlua-ls) instead of the Marketplace (VSCodium, Cursor, Gitpod, Eclipse Theia), install it from there - it's the same extension.
+```bash
+code --install-extension wowlua-ls.vsix
+```
+
+Or in the editor, open **Extensions → `...` → Install from VSIX...** and pick the downloaded file. The extension bundles the language server binary - no separate install needed. On a platform it has no bundled server for, see [Platforms without a bundled server](#platforms-without-a-bundled-server).
+
+The same file works in VSCodium, Cursor and other editors built on VS Code. The versions on the VS Code Marketplace and Open VSX are upstream's, without this fork's additions. An extension installed from a file doesn't update itself: to update, install the `.vsix` of a newer release the same way.
 
 If you have the **Lua** extension (`sumneko.lua`) or Ketho's **WoW API** extension installed, disable them for your addon's workspace so their hovers, completions and diagnostics don't duplicate wowlua-ls's: see [Turn off LuaLS](/guide/coming-from-luals#vs-code).
 
@@ -14,7 +20,11 @@ To restart the language server - after adding a [plugin](/guide/plugins), or if 
 
 ### JetBrains IDEs
 
-Install **WoW Lua Language Server** from the [JetBrains Marketplace](https://plugins.jetbrains.com/plugin/31581-wow-lua-language-server) (or **Settings → Plugins → Marketplace**, search for "WoW Lua"). Works in any JetBrains IDE 2025.2 or newer; it uses the [LSP4IJ](https://plugins.jetbrains.com/plugin/23257-lsp4ij) plugin as its LSP client, which the Marketplace installs automatically as a dependency. The plugin bundles the language server binary - no separate install needed. On a platform it has no bundled server for, see [Platforms without a bundled server](#platforms-without-a-bundled-server).
+1. Install the [LSP4IJ](https://plugins.jetbrains.com/plugin/23257-lsp4ij) plugin from the JetBrains Marketplace. wowlua-ls needs it as its LSP client.
+2. Download `wowlua-ls-jetbrains.zip` from [GitHub Releases](https://github.com/potat0nerd/wowlua-ls/releases).
+3. Open **Settings → Plugins → ⚙️ → Install Plugin from Disk...** and pick the downloaded file.
+
+This works in any JetBrains IDE 2025.2 or newer. The plugin bundles the language server binary - no separate install needed. On a platform it has no bundled server for, see [Platforms without a bundled server](#platforms-without-a-bundled-server). The version on the JetBrains Marketplace is upstream's, without this fork's additions.
 
 If another Lua plugin is installed, one that runs LuaLS or one like EmmyLua, disable it so its completions and inspections don't duplicate wowlua-ls's: see [Turn off LuaLS](/guide/coming-from-luals#jetbrains-ides).
 
@@ -26,7 +36,7 @@ The extension isn't in Zed's extension registry yet, so searching the extensions
 2. Clone the extension: `git clone https://github.com/TradeSkillMaster/wowlua-ls-zed.git`
 3. In Zed, run `zed: install dev extension` from the command palette and pick the cloned directory.
 
-The extension runs the server set in `lsp.wowlua-ls.binary.path`, else a `wowlua_ls` on your `$PATH`, else downloads the release binary for your platform on first use - no separate install needed. A downloaded server stays current on its own: each Zed session checks for a newer release when it first starts the server. To update the extension itself, `git pull` the clone and run `zed: rebuild dev extension`.
+This is upstream's extension. It runs the server set in `lsp.wowlua-ls.binary.path`, else a `wowlua_ls` on your `$PATH`, else it downloads upstream's server, which doesn't have this fork's additions. To use this fork's server, download the `wowlua_ls` binary for your platform from [GitHub Releases](https://github.com/potat0nerd/wowlua-ls/releases) or [build it from source](#other-editors), then put it on your `$PATH` as `wowlua_ls` or set its path as shown below. To update the extension itself, `git pull` the clone and run `zed: rebuild dev extension`.
 
 Zed gets its languages from extensions, so install two more:
 
@@ -45,7 +55,7 @@ The Lua extension also brings LuaLS, which reports its own (WoW-unaware) diagnos
 }
 ```
 
-To run a server you built yourself that isn't on your `$PATH`, point the extension at it:
+If the server isn't on your `$PATH`, point the extension at it:
 
 ```json
 {
@@ -63,7 +73,7 @@ Inlay hints are off by default in Zed; turn them on with `"inlay_hints": { "enab
 
 Neovim has built-in LSP client support - no plugin required, just configuration.
 
-**1. Get the binary.** Either download a release from [GitHub Releases](https://github.com/TradeSkillMaster/wowlua-ls/releases), or [build it from source](#other-editors).
+**1. Get the binary.** Either download a release from [GitHub Releases](https://github.com/potat0nerd/wowlua-ls/releases), or [build it from source](#other-editors).
 
 **2. Configure the LSP client.** Add this to your Neovim config (requires Neovim 0.11+):
 
@@ -146,7 +156,7 @@ If you also use lua_ls, disable it for your addon projects to avoid duplicate di
 Build the language server from source. Building needs [Git LFS](https://git-lfs.com), which stores the WoW API stubs; install it before you clone:
 
 ```bash
-git clone https://github.com/TradeSkillMaster/wowlua-ls.git
+git clone https://github.com/potat0nerd/wowlua-ls.git
 cd wowlua-ls
 cargo build --release
 ```
@@ -160,10 +170,9 @@ The binary is at `target/release/wowlua_ls`. Configure your editor to run it as 
 The VS Code extension and the JetBrains plugin bundle the server for:
 
 - Windows on x64. Windows 11 on Arm runs the x64 server through its built-in emulation.
-- macOS on Intel and Apple silicon.
 - Linux on x64 and arm64 (Arm64 covers dev containers on Apple silicon Macs and WSL on Windows on Arm), for glibc-based distributions.
 
-On any other platform - another CPU architecture, FreeBSD, or a musl-based Linux such as Alpine - the editor shows an error saying so instead of starting a server. Build the server on that machine (see [Other editors](#other-editors)) and point the editor at the binary:
+On any other platform - macOS, another CPU architecture, FreeBSD, or a musl-based Linux such as Alpine - the editor shows an error saying so instead of starting a server. Build the server on that machine (see [Other editors](#other-editors)) and point the editor at the binary:
 
 - **VS Code**: set `wowlua-ls.server.path` to the binary's absolute path in your User settings. When VS Code is connected to a dev container, WSL or an SSH host, set it in that window's Remote settings instead, since the binary has to be on the remote machine. The server restarts when the setting changes.
 - **JetBrains IDEs**: set **Settings → Languages & Frameworks → WoW Lua LS → Server path**, or put `wowlua_ls` on your `PATH`. Applying the setting restarts the server.

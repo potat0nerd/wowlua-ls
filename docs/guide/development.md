@@ -5,7 +5,7 @@
 Install [Git LFS](https://git-lfs.com) before you clone. The precomputed WoW API stubs (`stubs/precomputed.bin.zst` and `stubs/precomputed-files.bin.zst`) are LFS objects, and a checkout made without Git LFS holds small pointer files in their place.
 
 ```bash
-git clone https://github.com/TradeSkillMaster/wowlua-ls.git
+git clone https://github.com/potat0nerd/wowlua-ls.git
 cd wowlua-ls
 cargo build --release
 ```
@@ -65,7 +65,7 @@ src/                     # wowlua_ls binary
 └── lib.rs               # Re-exports every crate's modules as wowlua_ls::<module>
 ```
 
-For a file-by-file map, see [`CLAUDE.md`](https://github.com/TradeSkillMaster/wowlua-ls/blob/main/CLAUDE.md) in the repository, and for the internals, [`.claude/ARCHITECTURE.md`](https://github.com/TradeSkillMaster/wowlua-ls/blob/main/.claude/ARCHITECTURE.md).
+For a file-by-file map, see [`CLAUDE.md`](https://github.com/potat0nerd/wowlua-ls/blob/main/CLAUDE.md) in the repository, and for the internals, [`.claude/ARCHITECTURE.md`](https://github.com/potat0nerd/wowlua-ls/blob/main/.claude/ARCHITECTURE.md).
 
 ## How analysis works
 

@@ -12,16 +12,13 @@ This repository is a fork of [TradeSkillMaster/wowlua-ls](https://github.com/Tra
 
 On top of upstream `TradeSkillMaster/wowlua-ls`:
 
-- **PTR flavor (`ptr`)**: opt-in fifth flavor (`"flavors": ["retail", "ptr"]`) covering retail's Public Test Realm / next patch, flagging APIs added or removed in the upcoming patch. See [Flavor Filtering](docs/guide/flavor-filtering.md#public-test-realm).
-- **110+ diagnostics** (30+ beyond upstream):
-  - Opt-in strict checks for dynamic/untyped values: `secret-any`, `index-any`, `call-any`, `unchecked-index`, `non-boolean-condition`, `unnecessary-assert`.
-  - Bug-finding and LuaLS-style checks: `invalid-format`, `invalid-pattern`, `expanded-argument`, `method-without-self`, `overwritten-global`, `loop-variable-assignment`, `modified-in-loop`, `infinite-loop`, `infinite-recursion`, `duplicate-condition`, `identical-branches`, `constant-comparison`, `falsy-ternary`, `self-assignment`, `nil-in-list`, `invalid-sort-comparator`, `discarded-pcall`, `unknown-event`, `unknown-script`, `map-as-list`, `ambiguity-1`, `cast-type-mismatch`, `access-package`, `newline-call`.
-  - Syntax errors matched against the WoW client's actual Lua 5.1 `loadstring`.
-- **Built-in Lua formatter**: Format Document, Format Selection, and format-on-save (`format.enable`, on by default). Adjusts indentation and spacing within lines without breaking or joining lines or disturbing aligned columns, and leaves files with syntax errors untouched.
-- **Inline color swatches & picker**: previews and edits WoW `|cAARRGGBB` color escapes and hex color strings in `.lua` and `.toc` files.
-- **Postfix & keyword snippets**: type `@` after an expression (`frames@ipairs`, `Load()@pcall`, `count@++`) or use keyword snippets (`for`, `if`, `function`, …).
-- **Expanded LuaLS compatibility & inlay hints**: `@operator`, `@package`, `@public`, `@vararg`, `@class Name : number` opaque aliases, trailing reasons on `---@diagnostic`, expanded LuaLS comment aliases (`cast-local-type`, `lowercase-global`, `missing-global-doc`, `no-unknown`, `invisible`), and 8 inlay hint categories (adding `hint.arrayIndexes` and `hint.semicolons`).
-- **Broader inference & stub overrides**: follows objects created by `LibStub:NewLibrary` / `NewAddon` across files, supports cross-file `__call` tables, reduces false positives in unannotated addon code, and adds retail-verified nilable returns (with `"player"` overloads and `string|number` text parameters) plus stub overrides for `C_Timer.After`, `FileAsset`, `LibGetFrame-1.0`, `LibSharedMedia-3.0`, `LibDBIcon-1.0`, `NineSlice`, `date`, `securecall`, and `string.gsub`.
+- **[PTR flavor](docs/guide/flavor-filtering.md#public-test-realm)**: `"flavors": ["retail", "ptr"]` also checks your addon against the next patch and warns about APIs it adds or removes.
+- **[30+ more diagnostics](docs/reference/diagnostics.md)**: strict checks for untyped values (`secret-any`, `index-any`) and bug finders such as `invalid-format`, `infinite-loop` and `unknown-event`. Most are [off by default](docs/guide/configuration.md#diagnostics-disabled-by-default). Syntax errors match the game's own.
+- **[Formatter](docs/reference/configuration.md#formatenable)**: for Format Document, Format Selection and your editor's format on save. It only changes indentation and spacing within lines.
+- **Color swatches and picker**: for `|cAARRGGBB` escapes and hex color strings in `.lua` and `.toc` files.
+- **[Snippets](docs/reference/configuration.md#completionsnippets)**: type `@` after an expression (`frames@ipairs`, `Load()@pcall`, `count@++`) or a keyword such as `for` or `function`.
+- **[More of LuaLS](docs/guide/coming-from-luals.md)**: `@operator`, `@package`, `@public` and `@vararg`, and inlay hints for array indexes and semicolons.
+- **[Better API types](docs/guide/stub-generation.md#6-local-overrides)**: fixes for stubs that don't match the game, such as returns that can be nil. Objects made with `LibStub:NewLibrary` or `NewAddon` keep their type in other files.
 
 ## Why wowlua-ls
 
