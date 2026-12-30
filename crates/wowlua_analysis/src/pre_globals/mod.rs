@@ -318,6 +318,17 @@ pub struct PreResolvedGlobals {
     /// field-identity references (aligned with "find references" / code lens logic).
     #[serde(skip)]
     pub function_to_field: HashMap<FunctionIndex, (TableIndex, String)>,
+    /// Extra `(table, field, display_name)` mappings where a workspace method was
+    /// merged onto a class table whose `@field` kept a synthetic function (e.g.
+    /// `merge_addon_ns_into_classes` / `merge_addon_ns_subtable_methods`).
+    #[serde(skip)]
+    aliased_field_functions: Vec<(TableIndex, String, String)>,
+    /// Lazy reverse index: `owner_table → field_name → workspace method display names`.
+    /// Built from `function_to_field`, `function_names`, and `aliased_field_functions`
+    /// so `unused-function` can match calls/reads of `@field fun(...)`-typed members
+    /// back to the workspace method implementing them. Runtime only — `#[serde(skip)]`.
+    #[serde(skip)]
+    field_function_names: std::sync::OnceLock<HashMap<TableIndex, HashMap<String, Vec<String>>>>,
     /// String literal values for global symbols (SymbolIndex → string value)
     pub string_values: HashMap<SymbolIndex, String>,
     /// Number literal values for global symbols (SymbolIndex → number text)
@@ -2859,8 +2870,23 @@ impl BuildContext {
                 });
                 let use_deep_path = !path.is_empty() && (is_addon_ns || is_non_class_table || class_field_root.is_some());
                 // A constructor's entry, or a method of an exported local table, is never an
-                // `@accessor` method of the root.
+                // `@accessor` method of the root. A deep method through a `@type`-annotated
+                // local only lands on the root when the path names a declared `@accessor`.
                 if (g.ctor_method || g.export_method) && !path.is_empty() && !use_deep_path { continue; }
+                if g.through_type_local && !path.is_empty() && !use_deep_path {
+                    let is_accessor = self.classes.get(&g.name).is_some_and(|&idx| {
+                        let local = idx.ext_offset();
+                        path.iter().any(|seg| self.tables[local].accessors.contains_key(seg.as_str()))
+                            || self.tables[local].class_name.as_deref().is_some_and(|cn| {
+                                external_classes.iter().any(|c| c.name == cn && c.parents.iter().any(|p| {
+                                    self.classes.get(p.as_str()).is_some_and(|&pidx| {
+                                        path.iter().any(|seg| self.tables[pidx.ext_offset()].accessors.contains_key(seg.as_str()))
+                                    })
+                                }))
+                            })
+                    });
+                    if !is_accessor { continue; }
+                }
                 let target_idx = if use_deep_path {
                     let Some(&root_idx) = self.non_class_tables.get(&g.name).or(class_field_root.as_ref()) else { continue };
                     let Some((leaf_idx, _)) = walk_deep_path(
@@ -3778,6 +3804,8 @@ impl BuildContext {
             scope0_symbols: self.scope0_symbols, framexml_scope0_symbols,
             symbol_locations: self.symbol_locations, function_locations: self.function_locations,
             function_names: self.function_names, function_to_field: self.function_to_field,
+            aliased_field_functions: Vec::new(),
+            field_function_names: Default::default(),
             string_values: self.string_values, number_values: self.number_values,
             number_literals: self.number_literals, string_literals: self.string_literals,
             addon_table_idx: self.addon_table_idx, addon_tables: HashMap::default(),
@@ -3949,6 +3977,31 @@ impl PreResolvedGlobals {
             }
         }
         names
+    }
+
+    /// Display names of workspace methods registered on `(table, field)` (from
+    /// `function_to_field` + `aliased_field_functions`). Empty for fields without a
+    /// workspace method definition.
+    pub fn field_function_names(&self, table: TableIndex, field: &str) -> &[String] {
+        let map = self.field_function_names.get_or_init(|| {
+            let mut by_table: HashMap<TableIndex, HashMap<String, Vec<String>>> = HashMap::default();
+            for (&func_idx, (owner, name)) in &self.function_to_field {
+                if let Some(display_name) = self.function_names.get(&func_idx) {
+                    let entry = by_table.entry(*owner).or_default().entry(name.clone()).or_default();
+                    if !entry.contains(display_name) {
+                        entry.push(display_name.clone());
+                    }
+                }
+            }
+            for (owner, name, display_name) in &self.aliased_field_functions {
+                let entry = by_table.entry(*owner).or_default().entry(name.clone()).or_default();
+                if !entry.contains(display_name) {
+                    entry.push(display_name.clone());
+                }
+            }
+            by_table
+        });
+        map.get(&table).and_then(|fields| fields.get(field)).map_or(&[], Vec::as_slice)
     }
 
     /// The paths of the workspace's cross-file tables (`ext_table_paths`), which a
@@ -4356,6 +4409,8 @@ impl PreResolvedGlobals {
             function_locations: SharedMap::default(),
             function_names: HashMap::default(),
             function_to_field: HashMap::default(),
+            aliased_field_functions: Vec::new(),
+            field_function_names: Default::default(),
             string_values: HashMap::default(),
             number_values: HashMap::default(),
             number_literals: HashMap::default(),
@@ -4582,6 +4637,13 @@ impl PreResolvedGlobals {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
             for (name, sub_fi) in sub_fields {
+                if self.tables[class_local].fields.contains_key(&name)
+                    && sub_fi.expr.is_external()
+                    && let Expr::FunctionDef(func_idx) = self.exprs[sub_fi.expr.ext_offset()]
+                    && let Some(display_name) = self.function_names.get(&func_idx)
+                {
+                    self.aliased_field_functions.push((class_idx, name.clone(), display_name.clone()));
+                }
                 self.tables[class_local].fields.entry(name).or_insert(sub_fi);
             }
             // Redirect the addon namespace field to point to the class table
@@ -4688,7 +4750,14 @@ impl PreResolvedGlobals {
                     {
                         own.insert(fi);
                     }
-                    std::collections::hash_map::Entry::Occupied(_) => {}
+                    std::collections::hash_map::Entry::Occupied(own) => {
+                        if fi.expr.is_external()
+                            && let Expr::FunctionDef(func_idx) = self.exprs[fi.expr.ext_offset()]
+                            && let Some(display_name) = self.function_names.get(&func_idx)
+                        {
+                            self.aliased_field_functions.push((class_idx, own.key().clone(), display_name.clone()));
+                        }
+                    }
                     std::collections::hash_map::Entry::Vacant(v) => {
                         v.insert(fi);
                     }

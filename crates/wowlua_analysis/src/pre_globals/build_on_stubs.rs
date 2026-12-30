@@ -70,6 +70,7 @@ struct BuildOnStubsContext<'a> {
     function_locations: SharedMap<FunctionIndex, ExternalLocation>,
     function_names: HashMap<FunctionIndex, String>,
     function_to_field: HashMap<FunctionIndex, (TableIndex, String)>,
+    aliased_field_functions: Vec<(TableIndex, String, String)>,
     field_locations: SharedMap<TableIndex, HashMap<String, ExternalLocation>>,
     alias_locations: HashMap<String, ExternalLocation>,
 
@@ -173,6 +174,7 @@ impl<'a> BuildOnStubsContext<'a> {
             function_locations: stubs_base.function_locations.clone(),
             function_names: HashMap::default(),
             function_to_field: HashMap::default(),
+            aliased_field_functions: Vec::new(),
             field_locations: stubs_base.field_locations.clone(),
             alias_locations: stubs_base.alias_locations.clone(),
             string_values: stubs_base.string_values.clone(),
@@ -796,6 +798,27 @@ impl<'a> BuildOnStubsContext<'a> {
                         let type_literals = !self.harvest_covers(g, path);
                         merge_table_fields(sub_idx, sub_fields, &mut self.tables, &mut self.exprs, &mut self.number_literals, &mut self.string_literals, &mut self.ctor_entries, &mut self.nested_ctor_calls, type_literals);
                     }
+                    // When a `@field Sub MyClass` caused `walk_deep_path` to fork a per-field
+                    // instance table `sub_idx` off workspace class `MyClass` for methods
+                    // defined through `Root.Sub:Method()`, and a file initializes the field
+                    // with a table constructor typed as that same class (`---@type MyClass\n
+                    // Root.Sub = {}` or `---@class MyClass\nRoot.Sub = {}`), merge the
+                    // walked methods onto `MyClass` just as the unannotated-field path below
+                    // does, so references typed directly as `MyClass` see them too.
+                    if matches!(value_kind, FieldValueKind::Table(_))
+                        && let Some(ann) = g.returns.first()
+                        && let Some(ValueType::Table(Some(class_idx))) = self.resolve_write_annotation(ann)
+                        && class_idx.ext_offset() >= self.stubs_base.tables.len()
+                        && let Some(existing) = self.tables[local_idx].fields.get(field_name)
+                        && let Some(ValueType::Table(Some(sub_idx))) = existing.annotation
+                        && sub_idx != class_idx
+                        && super::instance_classes(&self.tables, sub_idx).is_some_and(|c| c[0] == class_idx)
+                    {
+                        let merge_path = format!("{leaf_parent_name}.{field_name}");
+                        self.record_merged_field_functions(sub_idx, class_idx);
+                        merge_walked_fields(sub_idx, class_idx, &merge_path, &mut self.tables, &self.exprs, &mut self.sub_tables, 0);
+                        self.retype_moved_receivers(sub_idx, class_idx);
+                    }
                     record_field_location(&mut self.field_locations, leaf_idx, field_name, g);
                     self.note_field_write(leaf_idx, field_name, g);
                     continue;
@@ -858,6 +881,7 @@ impl<'a> BuildOnStubsContext<'a> {
                                 self.addon_ns_field_tables.entry(field_name.clone()).or_default().push(sub_idx);
                             }
                             let path = format!("{leaf_parent_name}.{field_name}");
+                            self.record_merged_field_functions(sub_idx, class_idx);
                             merge_walked_fields(sub_idx, class_idx, &path, &mut self.tables, &self.exprs, &mut self.sub_tables, 0);
                             // The methods defined through the field (`function T.Field:M()`)
                             // are the class's when the write declares one (`---@class C`
@@ -976,6 +1000,20 @@ impl<'a> BuildOnStubsContext<'a> {
         }
     }
 
+    /// Record workspace methods on `from` as field-functions of `to` as well so
+    /// calls typed as `to` whose `@field fun(...)` kept a synthetic function still
+    /// credit the workspace method implementing that field (`unused-function`).
+    fn record_merged_field_functions(&mut self, from: TableIndex, to: TableIndex) {
+        for (name, fi) in &self.tables[from.ext_offset()].fields {
+            if fi.expr.is_external()
+                && let Expr::FunctionDef(func_idx) = self.exprs[fi.expr.ext_offset()]
+                && let Some(display_name) = self.function_names.get(&func_idx)
+            {
+                self.aliased_field_functions.push((to, name.clone(), display_name.clone()));
+            }
+        }
+    }
+
     /// Retype the implicit `self` of the methods `from`'s fields hold, typed as
     /// `from` (`shared::type_method_receiver`), as `to`, the table they moved into.
     fn retype_moved_receivers(&mut self, from: TableIndex, to: TableIndex) {
@@ -1015,8 +1053,23 @@ impl<'a> BuildOnStubsContext<'a> {
                 });
                 let use_deep_path = !path.is_empty() && (is_addon_ns || is_non_class_table || class_field_root.is_some());
                 // A constructor's entry, or a method of an exported local table, is never an
-                // `@accessor` method of the root.
+                // `@accessor` method of the root. A deep method through a `@type`-annotated
+                // local only lands on the root when the path names a declared `@accessor`.
                 if (g.ctor_method || g.export_method) && !path.is_empty() && !use_deep_path { continue; }
+                if g.through_type_local && !path.is_empty() && !use_deep_path {
+                    let is_accessor = self.classes.get(&g.name).is_some_and(|&idx| {
+                        let local = idx.ext_offset();
+                        path.iter().any(|seg| self.tables[local].accessors.contains_key(seg.as_str()))
+                            || self.tables[local].class_name.as_deref().is_some_and(|cn| {
+                                ws_classes.iter().any(|c| c.name == cn && c.parents.iter().any(|p| {
+                                    self.classes.get(p.as_str()).is_some_and(|&pidx| {
+                                        path.iter().any(|seg| self.tables[pidx.ext_offset()].accessors.contains_key(seg.as_str()))
+                                    })
+                                }))
+                            })
+                    });
+                    if !is_accessor { continue; }
+                }
                 let target_idx = if use_deep_path {
                     let Some(&root_idx) = self.non_class_tables.get(&g.name).or(class_field_root.as_ref()) else { continue };
                     let Some((leaf_idx, _)) = walk_deep_path(
@@ -2007,6 +2060,8 @@ impl<'a> BuildOnStubsContext<'a> {
             scope0_symbols: self.scope0_symbols, framexml_scope0_symbols: self.framexml_scope0_symbols,
             symbol_locations: self.symbol_locations, function_locations: self.function_locations,
             function_names: self.function_names, function_to_field: self.function_to_field,
+            aliased_field_functions: self.aliased_field_functions,
+            field_function_names: Default::default(),
             string_values: self.string_values, number_values: self.number_values,
             number_literals: self.number_literals, string_literals: self.string_literals,
             addon_table_idx: self.addon_table_idx, addon_tables: HashMap::default(),

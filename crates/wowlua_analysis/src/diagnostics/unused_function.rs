@@ -100,19 +100,107 @@ impl Collector<'_> {
     /// definition offset. Synthetic local functions (materialized `fun()`
     /// annotation types, clones of external generics) have no definition node —
     /// their dummy offset 0 would match a method defined at the start of the file.
-    fn record_function(&mut self, func_idx: FunctionIndex) {
+    /// Returns `true` if a workspace function key was recorded.
+    fn record_function(&mut self, func_idx: FunctionIndex) -> bool {
         if func_idx.is_external() {
             if let Some(key) = FunctionKey::of(&self.analysis.ir.ext, func_idx) {
                 self.refs.functions.insert(key);
+                return true;
             }
+            false
         } else {
             let def = self.analysis.func(func_idx).def_node;
             if def.node_id.is_some()
                 && let Some(keys) = self.own_functions.get(&def.start)
             {
                 self.refs.functions.extend(keys.iter().cloned());
+                return !keys.is_empty();
+            }
+            false
+        }
+    }
+
+    /// Record workspace methods implementing `(table, field)` on every table in
+    /// `base_type` (unwrapping `Union`/`Intersection`), walking each table's
+    /// inheritance chain as field lookup does. Needed when a class declares
+    /// `---@field Foo fun(...)` alongside `function obj:Foo()`: the `@field`'s
+    /// synthetic `FunctionIndex` stays on the table, while the workspace method
+    /// is registered in `ext.function_to_field` under its owning table and field.
+    fn record_field_methods(&mut self, base_type: &ValueType, field: &str) -> bool {
+        match base_type {
+            ValueType::Table(Some(table_idx)) => self.record_table_field_methods(*table_idx, field),
+            ValueType::Union(types) | ValueType::Intersection(types) => {
+                let mut recorded = false;
+                for t in types {
+                    recorded |= self.record_field_methods(t, field);
+                }
+                recorded
+            }
+            _ => false,
+        }
+    }
+
+    fn record_ext_table_field_methods(&mut self, ext_table: TableIndex, field: &str) -> bool {
+        let ext = &self.analysis.ir.ext;
+        let own = ext.field_function_names(ext_table, field);
+        if !own.is_empty() {
+            for name in own {
+                self.refs.functions.insert(FunctionKey(name.clone()));
+            }
+            return true;
+        }
+        // If `ext_table` itself owns a real `FunctionDef` for `field` (e.g. a stub
+        // method without a workspace override), stop rather than attributing the
+        // read to an ancestor's method. Otherwise walk `parent_classes` in order.
+        let owns_method = ext.try_table(ext_table)
+            .and_then(|t| t.fields.get(field))
+            .is_some_and(|fi| fi.expr.is_external() && matches!(ext.try_expr(fi.expr), Some(Expr::FunctionDef(_))));
+        if owns_method {
+            return false;
+        }
+        let Some(parents) = ext.try_table(ext_table).map(|t| t.parent_classes.as_slice()) else {
+            return false;
+        };
+        for &parent in parents {
+            if parent == ext_table || !parent.is_external() {
+                continue;
+            }
+            let names = ext.field_function_names(parent, field);
+            if !names.is_empty() {
+                for name in names {
+                    self.refs.functions.insert(FunctionKey(name.clone()));
+                }
+                return true;
+            }
+            let parent_owns_method = ext.try_table(parent)
+                .and_then(|t| t.fields.get(field))
+                .is_some_and(|fi| fi.expr.is_external() && matches!(ext.try_expr(fi.expr), Some(Expr::FunctionDef(_))));
+            if parent_owns_method {
+                break;
             }
         }
+        false
+    }
+
+    fn record_table_field_methods(&mut self, table_idx: TableIndex, field: &str) -> bool {
+        if table_idx.is_external() {
+            return self.record_ext_table_field_methods(table_idx, field);
+        }
+        let ir = &self.analysis.ir;
+        let table = ir.table(table_idx);
+        let ext_by_name = table.class_name.as_deref().and_then(|n| ir.ext.classes.get(n).copied());
+        let mut recorded = false;
+        if let Some(ext_table) = ext_by_name {
+            recorded |= self.record_ext_table_field_methods(ext_table, field);
+        }
+        let ext_parents: Vec<TableIndex> = table.parent_classes.iter()
+            .copied()
+            .filter(|p| p.is_external() && Some(*p) != ext_by_name)
+            .collect();
+        for parent in ext_parents {
+            recorded |= self.record_ext_table_field_methods(parent, field);
+        }
+        recorded
     }
 }
 
@@ -179,11 +267,18 @@ fn record_keyof_handler_ref(collector: &mut Collector<'_>, target: TableIndex, n
         .as_ref()
         .and_then(|n| ir.ext.classes.get(n).copied());
     for t in [Some(target), ext_by_name].into_iter().flatten() {
-        if let Some(field) = ir.get_field(t, name)
-            && let Expr::FunctionDef(func_idx) = ir.expr(field.expr)
-        {
-            collector.record_function(*func_idx);
-            if func_idx.is_external() {
+        if let Some(field) = ir.get_field(t, name) {
+            let recorded = match ir.expr(field.expr) {
+                Expr::FunctionDef(func_idx) => {
+                    let ok = collector.record_function(*func_idx);
+                    if func_idx.is_external() && ok {
+                        return;
+                    }
+                    ok
+                }
+                _ => false,
+            };
+            if !recorded && collector.record_table_field_methods(t, name) {
                 return;
             }
         }
@@ -329,12 +424,29 @@ pub fn collect_file_references(analysis: &AnalysisResult, own_functions: &OwnFun
         // every member so a method reached only through a union-typed receiver
         // isn't reported as unused.
         if let Some(cached) = analysis.resolved_expr_cache_get(eid) {
-            let mut recorded_external = false;
+            let mut recorded_named_external = false;
+            let mut saw_external_func = false;
+            let mut saw_unrecorded_func = false;
             visit_function_members(cached, &mut |func_idx| {
-                collector.record_function(func_idx);
-                recorded_external |= func_idx.is_external();
+                let recorded = collector.record_function(func_idx);
+                if func_idx.is_external() {
+                    saw_external_func = true;
+                    if recorded {
+                        recorded_named_external = true;
+                    } else {
+                        saw_unrecorded_func = true;
+                    }
+                } else if !recorded {
+                    saw_unrecorded_func = true;
+                }
             });
-            if recorded_external {
+            if saw_unrecorded_func
+                && let Some(base_ty) = analysis.resolved_expr_cache_get(*base_expr).cloned()
+                    .or_else(|| analysis.resolve_expr_type(*base_expr))
+            {
+                recorded_named_external |= collector.record_field_methods(&base_ty, field);
+            }
+            if recorded_named_external || saw_external_func {
                 continue;
             }
         }
@@ -344,12 +456,17 @@ pub fn collect_file_references(analysis: &AnalysisResult, own_functions: &OwnFun
         // same method (the field on the external table points to it).
         if let Some(func_idx) = resolve_field_func(&analysis.ir, *base_expr, field) {
             collector.record_function(func_idx);
+        } else if let Some(base_ty) = analysis.resolved_expr_cache_get(*base_expr).cloned()
+            .or_else(|| analysis.resolve_expr_type(*base_expr))
+            && collector.record_field_methods(&base_ty, field)
+        {
+            // Resolved via `@field fun(...)` → workspace method on the receiver table.
         } else if !collector.refs.unresolved_members.contains(field) {
             // Path 3: a read the fixpoint left alone, as the receiver got its fields
             // too late (a frame another function of the file builds and returns).
             match analysis.resolve_expr_type(eid) {
                 Some(ty) if !super::is_type_permissive(&ty) && !is_unidentified_function(&ty) => {
-                    visit_function_members(&ty, &mut |func_idx| collector.record_function(func_idx));
+                    visit_function_members(&ty, &mut |func_idx| { collector.record_function(func_idx); });
                 }
                 _ => { collector.refs.unresolved_members.insert(field.clone()); }
             }

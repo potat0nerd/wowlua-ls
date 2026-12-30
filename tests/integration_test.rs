@@ -10807,3 +10807,29 @@ fn embedded_library() {
         });
     }
 }
+
+/// Explicit `---@type` / `--[[@as T]]` on calls whose name collides with a stub
+/// `@defclass` (e.g. custom `NewModule`/`GetModule`) keeps methods on the
+/// annotated class, and cross-file calls through `@field fun(...)` credit the
+/// implementing workspace methods in `unused-function`.
+#[test]
+fn unused_function_typed_module() {
+    let unused: Vec<String> = unused_function_names("tests/unused-function-typed-module").into_iter().collect();
+    assert_eq!(unused, [
+        "CustomAlertsModule.Sub:UnusedSubMethod",
+        "CustomAlertsModule:NeverCalled",
+        "CustomAlertsModule:UnusedAliased",
+        "InlineMod:UnusedInline",
+        "OptionalLib:UnusedPing",
+    ]);
+    for lua_file in [
+        "tests/unused-function-typed-module/module.lua",
+        "tests/unused-function-typed-module/consumer.lua",
+    ] {
+        run_annotation_tests(&TestConfig {
+            lua_file,
+            with_stubs: true,
+            scan_dir: Some("tests/unused-function-typed-module"),
+        });
+    }
+}

@@ -353,6 +353,32 @@ struct WrittenValue {
 /// 1)` after `local MAJOR = "Lib"`) or to its addon's name (`NewAddon(addonName)`)
 /// names it too, as the per-file engine reads a backtick argument through that local.
 /// The name may follow the table the call makes the object (`NewAddon(ns, "Name")`).
+/// Extract the class name from a `@type` / inline `--[[@as T]]` annotation:
+/// a bare `T`, `T?` (`T | nil`), `T!`, or the simple class member of an
+/// intersection `T & U`. Ignores built-in Lua primitive names.
+pub(super) fn extract_type_class_name(vt: &AnnotationType) -> Option<String> {
+    match vt {
+        AnnotationType::Simple(s) if !matches!(
+            s.as_str(),
+            "table" | "any" | "unknown" | "string" | "number" | "integer" | "boolean" | "nil" | "function" | "userdata" | "thread"
+        ) => Some(s.clone()),
+        AnnotationType::NonNil(inner) => extract_type_class_name(inner),
+        AnnotationType::Intersection(members) => members.iter().find_map(|m| match m {
+            AnnotationType::Simple(_) => extract_type_class_name(m),
+            _ => None,
+        }),
+        AnnotationType::Union(members) => {
+            let mut non_nil = members.iter().filter(|m| !matches!(m, AnnotationType::Simple(s) if s == "nil"));
+            let first = non_nil.next()?;
+            if non_nil.next().is_some() {
+                return None;
+            }
+            extract_type_class_name(first)
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn call_named_class(call: &FunctionCall<'_>, names: &super::scan_defclass::ClassNameArgs<'_>) -> Option<String> {
     if funcall_has_chained_receiver(call) && !chain_is_string_keyed_navigation(call) && string_keyed_receiver_method(call).is_none() {
         return None;
@@ -1381,6 +1407,7 @@ impl CtorEntryScan<'_> {
             annotated: false,
             ctor_method: false,
             export_method: false,
+            through_type_local: false,
             name_start: key.0, name_end: key.1,
             mixin_parents: Vec::new(),
             returns_class_name: false,
@@ -1587,6 +1614,7 @@ fn build_func_external(
         annotated: false,
         ctor_method: false,
         export_method: false,
+        through_type_local: false,
         name_start,
         name_end,
         mixin_parents: Vec::new(),
@@ -1960,9 +1988,16 @@ pub fn scan_file_globals_with_synth(
                 let annotations = extract_annotations(assign.syntax());
                 let class_name = annotations.class
                     .or_else(|| super::extract_inline_class(assign.syntax()));
+                let var_type = annotations.var_type.clone().or_else(|| {
+                    if names.len() == 1 && exprs.len() == 1 {
+                        super::annotation_scanning::extract_inline_as(exprs[0].syntax())
+                    } else {
+                        None
+                    }
+                });
                 if let ([name], [Expression::FunctionCall(call)]) = (names.as_slice(), exprs.as_slice())
                     && class_name.is_none()
-                    && annotations.var_type.is_none()
+                    && var_type.is_none()
                     && first_local_offset.get(name) == Some(&decl_offset)
                 {
                     call_offsets.insert(name.clone(), u32::from(call.syntax().text_range().start()));
@@ -1981,20 +2016,11 @@ pub fn scan_file_globals_with_synth(
                         class_vars.insert(names[0].clone(), class_name);
                     }
                 } else if names.len() == 1 && !class_vars.contains_key(&names[0]) {
-                    // @type annotation → track as local_type_vars for overlay field emission.
+                    // @type / inline @as annotation → track as local_type_vars for overlay field emission.
                     // Also populate class_vars when the variable name matches the type name
-                    // (e.g. `---@type Glider \n local Glider = ns.GliderUI`), so methods
-                    // defined on the local are associated with the class cross-file.
-                    // Only Simple types (and the Simple member of Intersection) are matched.
-                    let type_name = match &annotations.var_type {
-                        Some(AnnotationType::Simple(s)) => Some(s.clone()),
-                        Some(AnnotationType::Intersection(members)) => {
-                            members.iter().find_map(|m| {
-                                if let AnnotationType::Simple(s) = m { Some(s.clone()) } else { None }
-                            })
-                        }
-                        _ => None,
-                    };
+                    // (e.g. `---@type Glider \n local Glider = ns.GliderUI`, or `---@type Lib? \n local Lib = LibStub:NewLibrary(...)`),
+                    // so methods defined on the local are associated with the class cross-file.
+                    let type_name = var_type.as_ref().and_then(extract_type_class_name);
                     if let Some(type_name) = type_name {
                         if names[0] == type_name {
                             class_vars.insert(names[0].clone(), type_name.clone());
@@ -2004,10 +2030,15 @@ pub fn scan_file_globals_with_synth(
                 }
                 // Defclass-style calls: `local X = Y:Init("ClassName")`, `local X = DefineClass("ClassName")`
                 // or `local X, old = Lib:New("ClassName")`, whose first result is the class.
+                // Never override an explicit `@class`, `@type`, or inline `--[[@as T]]` on the local:
+                // per-file analysis honors that annotation, so filing the local's methods under the
+                // call's string argument would split definitions from their callers.
                 if !annotated_class
+                    && var_type.is_none()
                     && exprs.len() == 1
                     && let Expression::FunctionCall(call) = &exprs[0]
                     && let Some(first) = names.first()
+                    && !local_type_vars.contains_key(first)
                     && (names.len() == 1 || !class_vars.contains_key(first))
                     && let Some(cn) = call_named_class(call, &class_name_args)
                 {
@@ -2023,7 +2054,7 @@ pub fn scan_file_globals_with_synth(
                 // annotation and outranks inference; a bare scalar literal
                 // (`local N = 1` → `number`) is the lowest-priority fallback.
                 if names.len() == 1 {
-                    if let Some(vt) = &annotations.var_type {
+                    if let Some(vt) = &var_type {
                         local_type_annotations.insert(names[0].clone(), vt.clone());
                     } else if let Some(simple) = local_scalar_kinds.get(&names[0]).and_then(scalar_kind_to_annotation) {
                         local_literal_types.insert(names[0].clone(), simple);
@@ -2084,7 +2115,12 @@ pub fn scan_file_globals_with_synth(
         if !class_vars.contains_key(name) {
             if let Some(class) = local.declared_class() {
                 class_vars.insert(name.clone(), class);
-            } else if let Some(class) = call_named_class(&local.call, &class_name_args) {
+            } else if !local_type_annotations.contains_key(name)
+                && !local_type_vars.contains_key(name)
+                && super::extract_annotations(local.assign.syntax()).var_type.is_none()
+                && super::annotation_scanning::extract_inline_as(local.call.syntax()).is_none()
+                && let Some(class) = call_named_class(&local.call, &class_name_args)
+            {
                 class_vars.insert(name.clone(), class);
                 call_classes.insert(name.clone());
                 if let Some(callee) = local.call.identifier().and_then(|ident| ident.names().pop()) {
@@ -2435,11 +2471,17 @@ pub fn scan_file_globals_with_synth(
                             || !local_at(root_name, func_offset)
                             || addon_ns_var.as_deref() == Some(root_name.as_str())
                             || class_vars.contains_key(root_name)
+                            || local_type_vars.contains_key(root_name)
                         {
-                            // A `@type` local's deeper path is dropped, as a field write's is.
+                            let through_type_local = !intermediates.is_empty()
+                                && local_at(root_name, func_offset)
+                                && addon_ns_var.as_deref() != Some(root_name.as_str())
+                                && !class_vars.contains_key(root_name)
+                                && local_type_vars.contains_key(root_name);
                             globals.push(ExternalGlobal {
                                 name: file_names.renamed_root(root_name),
                                 kind: ExternalGlobalKind::Method(intermediates, method_name.clone(), is_colon),
+                                through_type_local,
                                 ..base
                             });
                         }
@@ -2684,6 +2726,7 @@ pub fn scan_file_globals_with_synth(
                                 annotated: false,
                                 ctor_method: false,
                                 export_method: false,
+                                through_type_local: false,
                                 name_start: ns, name_end: ne,
                                 mixin_parents,
                                 returns_class_name: false,
@@ -2944,6 +2987,7 @@ pub fn scan_file_globals_with_synth(
                                 annotated: false,
                                 ctor_method: false,
                                 export_method: false,
+                                through_type_local: false,
                                 name_start: u32::from(range.start()),
                                 name_end: u32::from(range.end()),
                                 mixin_parents: Vec::new(),
@@ -3270,6 +3314,7 @@ pub fn scan_file_globals_with_synth(
                     annotated: false,
                     ctor_method: false,
                     export_method: false,
+                    through_type_local: false,
                     name_start: ns,
                     name_end: ne,
                     mixin_parents: Vec::new(),
@@ -3500,6 +3545,7 @@ pub fn scan_file_globals_with_synth(
                 annotated,
                 ctor_method: false,
                 export_method: false,
+                through_type_local: false,
                 name_start: ns,
                 name_end: ne,
                 mixin_parents: Vec::new(),
@@ -4106,6 +4152,7 @@ pub fn scan_created_globals(
                 annotated: false,
                 ctor_method: false,
                 export_method: false,
+                through_type_local: false,
                 name_start: u32::from(range.start()),
                 name_end: u32::from(range.end()),
                 mixin_parents: Vec::new(),

@@ -585,12 +585,18 @@ pub fn scan_defclass_calls_with_context(root: SyntaxNode<'_>, ctx: &DefclassCont
         };
         // Each with its definition location: the statement's text range (an entry's
         // call's below).
-        if rhs_call.is_some() && holder.is_some()
-            && let Some(class) = super::extract_annotations(stmt.syntax()).class
+        if rhs_call.is_some() && holder.is_some() {
+            let stmt_annotations = super::extract_annotations(stmt.syntax());
+            let type_class = stmt_annotations.var_type.as_ref().cloned()
+                .or_else(|| rhs_call.and_then(|call| super::annotation_scanning::extract_inline_as(call.syntax())))
+                .and_then(|vt| super::scan_globals::extract_type_class_name(&vt));
+            if let Some(class) = stmt_annotations.class
                 .or_else(|| super::extract_inline_class(stmt.syntax()))
                 .or_else(|| forward_calls.get(holder.as_deref()?)?.declared_class())
-        {
-            declared_classes.insert(stmt.syntax().text_range().start().into(), class);
+                .or(type_class)
+            {
+                declared_classes.insert(stmt.syntax().text_range().start().into(), class);
+            }
         }
         if let (None, Some(holder), Statement::LocalAssign(la)) = (&rhs_call, &holder, stmt)
             && let Some([value]) = la.expression_list().map(|el| el.expressions()).as_deref()

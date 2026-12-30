@@ -567,6 +567,12 @@ pub struct ExternalGlobal {
     /// the table they export. Runtime only — `#[serde(skip)]`.
     #[serde(skip)]
     pub export_method: bool,
+    /// A deep method defined through a `---@type`-annotated local (`function
+    /// mod.Sub:f()`): walks into a field the annotated class declares, but never
+    /// falls back to landing on the class root unless the path is a declared
+    /// `@accessor`. Runtime only — `#[serde(skip)]`.
+    #[serde(skip)]
+    pub through_type_local: bool,
     /// Byte range of the function/variable *name* token (for precise diagnostic
     /// positioning). Falls back to `def_start`/`def_end` when unavailable.
     #[serde(default)]
@@ -669,6 +675,7 @@ impl ExternalGlobal {
             annotated: false,
             ctor_method: false,
             export_method: false,
+            through_type_local: false,
             name_start: 0,
             name_end: 0,
             mixin_parents: Vec::new(),
@@ -1798,6 +1805,7 @@ pub fn scan_method_funcall_self_fields(
             annotated: false,
             ctor_method: false,
             export_method: false,
+            through_type_local: false,
             name_start: write.range.0,
             name_end: write.range.1,
             mixin_parents: Vec::new(),

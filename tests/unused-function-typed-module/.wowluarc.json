@@ -1,0 +1,7 @@
+{
+    "diagnostics": {
+        "severity": {
+            "unused-function": "info"
+        }
+    }
+}
