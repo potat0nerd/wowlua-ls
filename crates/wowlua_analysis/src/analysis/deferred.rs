@@ -74,10 +74,10 @@
 //!
 //! A field the workspace scan typed as no more than the empty table written there
 //! (`ns.list = {}`, `Global.list = {}`, filled by inserts) takes, cross-file, the type
-//! every file writing it gives it: the list each builds there, `nil` for one only
-//! clearing it ([`PreResolvedGlobals::deferred_table_fields`],
-//! `ensure_table_field_overlay`). Only top-level analyses read these, from a per-file
-//! harvest that runs outside the unit machinery below ([`file_table_fields`]).
+//! every file writing it gives it: the list or record each builds there, `nil` for one
+//! only clearing it ([`PreResolvedGlobals::deferred_table_fields`],
+//! `ensure_table_field_overlay`), harvested per file through the unit machinery below
+//! (`FileHarvest::table_fields`, `ReadPart::TableField`).
 //!
 //! Resolution is re-entrant: when the nested analysis reads a deferred return
 //! defined in *another* file it recurses, so multi-hop chains resolve precisely.
@@ -434,6 +434,7 @@ enum ReadPart {
     CallField(u32),
     FieldArgs(DeferredFieldKey),
     Slot(SlotKey),
+    TableField(ExprId),
     /// A workspace class's fields its only Lua file harvests (`FileHarvest::classes`).
     ClassOf(String),
     TableCall(TableIndex),
@@ -456,6 +457,7 @@ impl ReadPart {
             ReadPart::CallField(offset) => fa.and_then(|h| h.call_fields.get(offset)) == fb.and_then(|h| h.call_fields.get(offset)),
             ReadPart::FieldArgs(key) => fa.and_then(|h| h.field_args.get(key)) == fb.and_then(|h| h.field_args.get(key)),
             ReadPart::Slot(key) => fa.and_then(|h| h.slots.get(key)) == fb.and_then(|h| h.slots.get(key)),
+            ReadPart::TableField(expr) => fa.and_then(|h| h.table_fields.get(expr)) == fb.and_then(|h| h.table_fields.get(expr)),
             ReadPart::ClassOf(class) => fa.and_then(|h| h.classes.get(class)) == fb.and_then(|h| h.classes.get(class)),
             ReadPart::TableCall(table) => fa.and_then(|h| h.table_calls.get(table)) == fb.and_then(|h| h.table_calls.get(table)),
             ReadPart::Field(field) => {
@@ -483,6 +485,8 @@ struct FileHarvest {
     field_args: HashMap<DeferredFieldKey, Option<Vec<ValueType>>>,
     /// The values it writes every slot it writes (see [`DeferredSlot`]).
     slots: HashMap<SlotKey, SlotValues>,
+    /// The types it gives every deferred table field it writes (see [`harvest_table_fields`]).
+    table_fields: HashMap<ExprId, ValueType>,
     /// The fields of each workspace class it is the only Lua file of
     /// ([`single_lua_file`]), as a harvest of the class gives them.
     classes: HashMap<String, ClassFields>,
@@ -618,11 +622,6 @@ pub struct DeferredHarvests {
     /// Discovery analyses running on some thread, likewise (one never waits on
     /// anything, so neither can this).
     discovering: Flights<PathBuf>,
-    /// The deferred table fields each file writes, as [`file_table_fields`] harvests
-    /// them.
-    table_fields: RwLock<HashMap<PathBuf, Arc<TableFieldHarvest>>>,
-    /// Those harvests running on some thread, likewise.
-    harvesting_table_fields: Flights<PathBuf>,
     /// What each file's discovery analysis gives a harvest that would cut every read
     /// it made too ([`first_analysis`]).
     first: RwLock<HashMap<PathBuf, Arc<FirstAnalysis>>>,
@@ -647,14 +646,6 @@ impl std::fmt::Debug for FirstAnalysis {
     }
 }
 
-/// The types a file gives the deferred table fields it writes (see
-/// [`harvest_table_fields`]), and the files its analysis read.
-#[derive(Debug)]
-struct TableFieldHarvest {
-    deps: HashSet<PathBuf>,
-    fields: HashMap<ExprId, ValueType>,
-}
-
 impl DeferredHarvests {
     /// Drop what depends on `path`'s content: its discovery reads, and every entry
     /// harvested from it or from a component that includes it.
@@ -667,9 +658,6 @@ impl DeferredHarvests {
         }
         if let Ok(mut first) = self.first.write() {
             first.remove(path);
-        }
-        if let Ok(mut table_fields) = self.table_fields.write() {
-            table_fields.retain(|file, harvest| file != path && !harvest.deps.contains(path));
         }
         if let Ok(mut memo) = self.memo.write() {
             memo.retain(|_, entries| {
@@ -1919,14 +1907,20 @@ pub fn resolve_deferred_calls_type<'c>(
 /// it by its own writes, or they type it no more precisely than the scan does; the
 /// reader then keeps the scan's table.
 fn deferred_table_field_type(ext: &Arc<PreResolvedGlobals>, expr: ExprId, deps: &mut HashSet<PathBuf>) -> Option<ValueType> {
-    if harvesting() {
+    let paths = ext.deferred_table_fields.get(&expr)?;
+    // A discovery analysis records every writer, past the first read it cuts.
+    if discovering() {
+        for path in paths {
+            read_unit(ext, Unit::File(path.clone()), ReadPart::TableField(expr), |_| ());
+        }
         return None;
     }
     let mut tys: Vec<ValueType> = Vec::new();
-    for path in ext.deferred_table_fields.get(&expr)? {
-        let harvest = file_table_fields(ext, path)?;
-        deps.extend(harvest.deps.iter().cloned());
-        let ty = harvest.fields.get(&expr).cloned()?;
+    for path in paths {
+        let ty = read_unit(ext, Unit::File(path.clone()), ReadPart::TableField(expr), |h| {
+            h.file().and_then(|f| f.table_fields.get(&expr).cloned())
+        })??;
+        deps.insert(path.clone());
         if !tys.contains(&ty) {
             tys.push(ty);
         }
@@ -2469,33 +2463,6 @@ pub(crate) fn is_function_value(ty: &ValueType) -> bool {
         ValueType::Union(members) | ValueType::Intersection(members) => members.iter().any(is_function_value),
         _ => false,
     }
-}
-
-/// The types `path` gives the deferred table fields it writes (memoized). Only
-/// top-level analyses read them, so `path` is analyzed as one would be, with nothing
-/// in progress, rather than as a [`Unit`] harvest: a table field adds no edge to the
-/// discovery graph, and marking the file in progress would make every component
-/// reading back into it harvest again with it cut. As in a harvest, its reads of its
-/// own units are cut, and it reads no other file's table fields ([`harvesting`]).
-/// `None` if the file can't be read.
-fn file_table_fields(ext: &Arc<PreResolvedGlobals>, path: &Path) -> Option<Arc<TableFieldHarvest>> {
-    let harvests = &ext.deferred_harvests;
-    let known = || harvests.table_fields.read().ok().and_then(|all| all.get(path).cloned());
-    if let Some(harvest) = known() {
-        return Some(harvest);
-    }
-    let Some(_claim) = harvests.harvesting_table_fields.claim(path.to_path_buf()) else { return known() };
-    let scope = DepsScope::open();
-    let fields = {
-        let _analysis = AnalysisScope::enter(vec![path.to_path_buf()], None, None);
-        let (tree, result) = analyze_file(ext, path)?;
-        harvest_table_fields(ext, path, &tree, &result)
-    };
-    let harvest = Arc::new(TableFieldHarvest { deps: scope.close(), fields });
-    if let Ok(mut all) = harvests.table_fields.write() {
-        all.entry(path.to_path_buf()).or_insert_with(|| Arc::clone(&harvest));
-    }
-    Some(harvest)
 }
 
 /// Resolve the precise generic type arguments for a deferred constructor
@@ -3558,7 +3525,8 @@ fn file_harvest(
     tree: &crate::syntax::tree::SyntaxTree,
     result: &crate::analysis::AnalysisResult,
 ) -> FileHarvest {
-    let globals = global_tables(result, tree, ext);
+    let pairs = global_table_pairs(result, tree, ext);
+    let globals = shared_method_tables(result, ext, &pairs);
     let mut acc = HashMap::default();
     accumulate_class_fields_in_file(ext, path, tree, result, &mut acc);
     let mut classes = gate_class_fields(ext, &[(path.to_path_buf(), Arc::new(acc))]);
@@ -3576,6 +3544,7 @@ fn file_harvest(
         call_fields: harvest_call_fields(ext, path, tree, result, &globals),
         field_args: harvest_field_args(ext, path, result, &globals),
         slots: harvest_slots(ext, path, &writes, result, &globals),
+        table_fields: harvest_table_fields(ext, path, result, &pairs, &globals),
         classes,
         table_calls: harvest_table_calls(ext, path, tree, &writes, result, &globals),
     }
@@ -4147,12 +4116,14 @@ fn harvest_field_args(
 fn harvest_table_fields(
     ext: &Arc<PreResolvedGlobals>,
     path: &Path,
-    tree: &crate::syntax::tree::SyntaxTree,
     result: &crate::analysis::AnalysisResult,
+    pairs: &[(TableIndex, TableIndex)],
+    globals: &GlobalTables,
 ) -> HashMap<ExprId, ValueType> {
+    if ext.deferred_table_fields.is_empty() {
+        return HashMap::default();
+    }
     let ir = &result.ir;
-    let pairs = global_table_pairs(result, tree, ext);
-    let globals = shared_method_tables(result, ext, &pairs);
     let mut fields: Vec<(ExprId, OwnWrites<'_>)> = ir
         .scan_field_takeovers
         .iter()
@@ -4172,7 +4143,7 @@ fn harvest_table_fields(
             fields.extend(own_table_fields(ir, ext, table, scanned, overlay));
         }
     }
-    for &(local, ext_idx) in &pairs {
+    for &(local, ext_idx) in pairs {
         if let Some(scanned) = ext.try_table(ext_idx) {
             fields.extend(own_table_fields(ir, ext, local, scanned, &ir.table(local).fields));
         }
@@ -4183,7 +4154,7 @@ fn harvest_table_fields(
             let ty = match writes {
                 OwnWrites::Typed(fi) => result
                     .resolve_field_type(fi)
-                    .map(|ty| lift_local_type_to_ext_with(&ty, ir, ext, result, path, &globals))
+                    .map(|ty| lift_local_type_to_ext_with(&ty, ir, ext, result, path, globals))
                     .and_then(|lifted| gate_harvested_field(vec![lifted], false))?,
                 OwnWrites::Nil => ValueType::Nil,
             };

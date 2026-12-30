@@ -253,7 +253,7 @@ local function byBranch(cond)
     --       ^ hover: (local) b: string
     --          ^ hover: (local) c: number
     --             ^ hover: (local) d: string
-    --                ^ hover: (local) kind: number | string
+    --                ^ hover: (local) kind: string | number
     branched:GetMany("e")
     --               ^ diag: generic-constraint-mismatch
     local row = s:NewRow()

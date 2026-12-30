@@ -172,7 +172,7 @@ fn substitute_annotation_type_inner(
 /// or any serialized type changes shape — or when serialized data changes
 /// meaning, like a new flavor bit in the `flavors` masks.
 pub const BLOB_MAGIC: u32 = 0x574F575F; // "WOW_"
-pub const BLOB_VERSION: u32 = 56;
+pub const BLOB_VERSION: u32 = 57;
 
 /// Wrapper for the precomputed stubs blob: the PreResolvedGlobals, plus what the
 /// workspace scans read of the stub declarations it was built from.
@@ -361,6 +361,10 @@ pub struct PreResolvedGlobals {
     /// `build_per_addon_tables`.
     #[serde(skip)]
     pub addon_ns_class_peers: HashMap<PathBuf, Vec<PathBuf>>,
+    /// Per-addon-root `@class` names declared on the addon namespace table.
+    /// Runtime only — set by `build_per_addon_tables`.
+    #[serde(skip)]
+    pub addon_root_classes: HashMap<PathBuf, Vec<String>>,
     /// Global set of constructor method names from all @constructor annotations
     pub constructor_method_names: HashSet<String>,
     /// Source locations for external class definitions (class name → location)
@@ -1895,6 +1899,7 @@ pub struct FnMeta<'a> {
     pub see: Vec<String>,
     pub deprecated: bool,
     pub deprecated_message: Option<String>,
+    pub deprecated_flavors: u8,
     pub nodiscard: bool,
     pub noreturn: bool,
     pub defclass: Option<String>,
@@ -1946,6 +1951,7 @@ impl<'a> FnMeta<'a> {
             see: Vec::new(),
             deprecated: false,
             deprecated_message: None,
+            deprecated_flavors: 0,
             nodiscard: false,
             noreturn: false,
             defclass: None,
@@ -1994,6 +2000,7 @@ impl<'a> FnMeta<'a> {
             see: g.see.clone(),
             deprecated: g.deprecated,
             deprecated_message: g.deprecated_message.clone(),
+            deprecated_flavors: g.deprecated_flavors,
             nodiscard: g.nodiscard,
             noreturn: g.noreturn,
             defclass: g.defclass.clone(),
@@ -3815,6 +3822,7 @@ impl BuildContext {
             addon_table_idx: self.addon_table_idx, addon_tables: HashMap::default(),
             addon_ns_class_own_fields: HashMap::default(),
             addon_ns_class_peers: HashMap::default(),
+            addon_root_classes: HashMap::default(),
             constructor_method_names: self.constructor_method_names,
             class_locations: self.class_locations,
             alias_locations: self.alias_locations,
@@ -3878,7 +3886,80 @@ impl PreResolvedGlobals {
     /// construct the correct `AnalysisConfig` for each defining file. Set by
     /// the LSP server and CLI entry points; `None` falls back to defaults.
     pub fn set_project_configs(&mut self, configs: std::sync::Arc<crate::config::ProjectConfigs>) {
+        self.seed_private_saved_variables(&configs);
         self.project_configs = Some(configs);
+    }
+
+    /// Seed fields declared via `## PrivateSavedVariables: 1` onto each addon's
+    /// private namespace table (and its namespace `@class`es) when not already
+    /// declared or written in Lua, so reading `ns.MyDB` works without triggering
+    /// `undefined-field` while explicit `@field` / Lua types still take priority.
+    fn seed_private_saved_variables(&mut self, configs: &crate::config::ProjectConfigs) {
+        let private_vars = configs.toc_private_saved_variables();
+        if private_vars.is_empty() {
+            return;
+        }
+        let any_expr = ExprId(EXT_BASE + self.exprs.len());
+        self.exprs.push(Expr::Literal(ValueType::Any));
+        let make_field = || {
+            let mut fi = FieldInfo::written(any_expr, None);
+            fi.annotation = Some(ValueType::Any);
+            fi
+        };
+
+        let mut dirs: Vec<&PathBuf> = private_vars.keys().collect();
+        dirs.sort();
+        if self.addon_tables.is_empty() {
+            let addon_idx = match self.addon_table_idx {
+                Some(idx) => idx,
+                None => {
+                    let idx = TableIndex(EXT_BASE + self.tables.len());
+                    self.tables.push(TableInfo::default());
+                    self.addon_table_idx = Some(idx);
+                    idx
+                }
+            };
+            let addon_local = addon_idx.ext_offset();
+            let class_indices: Vec<usize> = self.addon_ns_class_own_fields.keys()
+                .filter_map(|name| self.classes.get(name).map(|idx| idx.ext_offset()))
+                .filter(|&local| local != addon_local)
+                .collect();
+            for dir in dirs {
+                for var in &private_vars[dir] {
+                    self.tables[addon_local].fields.entry(var.clone()).or_insert_with(make_field);
+                    for &class_local in &class_indices {
+                        self.tables[class_local].fields.entry(var.clone()).or_insert_with(make_field);
+                    }
+                }
+            }
+        } else {
+            for dir in dirs {
+                let root = configs.addon_root_for(&dir.join("_.lua"))
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| dir.clone());
+                let table_idx = if let Some(&idx) = self.addon_tables.get(&root) {
+                    idx
+                } else {
+                    let idx = TableIndex(EXT_BASE + self.tables.len());
+                    self.tables.push(TableInfo::default());
+                    self.addon_tables.insert(root.clone(), idx);
+                    idx
+                };
+                let addon_local = table_idx.ext_offset();
+                let class_indices: Vec<usize> = self.addon_root_classes.get(&root)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|name| self.classes.get(name).map(|idx| idx.ext_offset()))
+                    .filter(|&local| local != addon_local)
+                    .collect();
+                for var in &private_vars[dir] {
+                    self.tables[addon_local].fields.entry(var.clone()).or_insert_with(make_field);
+                    for &class_local in &class_indices {
+                        self.tables[class_local].fields.entry(var.clone()).or_insert_with(make_field);
+                    }
+                }
+            }
+        }
     }
 
     /// Share the LSP's open-document map (see `document_overrides`) so the
@@ -4422,6 +4503,7 @@ impl PreResolvedGlobals {
             addon_table_idx: None, addon_tables: HashMap::default(),
             addon_ns_class_own_fields: HashMap::default(),
             addon_ns_class_peers: HashMap::default(),
+            addon_root_classes: HashMap::default(),
             constructor_method_names: HashSet::default(),
             class_locations: HashMap::default(),
             alias_locations: HashMap::default(),
@@ -4803,6 +4885,13 @@ impl PreResolvedGlobals {
         let Some(combined_idx) = self.addon_table_idx else { return; };
         if file_addon_roots.is_empty() && per_addon_class_names.is_empty() { return; }
         self.addon_ns_class_peers = HashMap::default();
+        self.addon_root_classes = per_addon_class_names.iter()
+            .map(|(root, names)| {
+                let mut list: Vec<String> = names.iter().cloned().collect();
+                list.sort();
+                (root.clone(), list)
+            })
+            .collect();
         for (root, names) in per_addon_class_names {
             let mut peers: Vec<PathBuf> = per_addon_class_names.iter()
                 .filter(|(other, other_names)| *other != root && !other_names.is_disjoint(names))
@@ -5895,6 +5984,7 @@ impl PreResolvedGlobals {
             doc: None,
             deprecated: false,
             deprecated_message: None,
+            deprecated_flavors: 0,
             nodiscard: false,
             noreturn: false,
             generics: Vec::new(),
@@ -5958,6 +6048,7 @@ impl PreResolvedGlobals {
             see,
             deprecated,
             deprecated_message,
+            deprecated_flavors,
             nodiscard,
             noreturn,
             defclass,
@@ -6313,6 +6404,7 @@ impl PreResolvedGlobals {
             doc,
             deprecated,
             deprecated_message,
+            deprecated_flavors,
             nodiscard,
             noreturn,
             generics: resolved_generics,

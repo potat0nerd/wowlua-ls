@@ -1001,6 +1001,11 @@ pub struct Ir {
     /// binding, or is `undefined-global`). Implicit globals are excluded so a
     /// forward reference to a global assigned later in the file stays legal.
     pub local_decl_symbols: HashSet<SymbolIndex>,
+    /// Lexical `local` bindings declared without an initializer or `@type`
+    /// (`local x`): their initial version holds `nil` at runtime along any
+    /// control-flow branch that does not assign them. Function parameters and
+    /// unresolvable initializers are never in this set.
+    pub uninitialized_locals: HashSet<(SymbolIndex, usize)>,
     /// Source ranges for local @alias declarations (alias name → (start, end) byte offsets).
     pub alias_def_ranges: HashMap<String, (u32, u32)>,
     /// Monotonic counter for ordering scope and version creation. Used to prevent
@@ -4251,6 +4256,7 @@ impl Ir {
         }
         for &parent_idx in &self.table(table_idx).parent_classes {
             if parent_idx.is_external()
+                && !self.is_stub_overlay_only_field(parent_idx, field_name)
                 && let Some(fields) = self.overlay_fields.get(&parent_idx)
                 && let Some(fi) = fields.get(field_name)
             {
@@ -4278,6 +4284,16 @@ impl Ir {
     /// Check if a field exists on a table (base, overlay, or inherited).
     pub fn has_field(&self, table_idx: TableIndex, field_name: &str) -> bool {
         self.get_field(table_idx, field_name).is_some()
+    }
+
+    /// True when `parent_idx` is a built-in stub object class (`Frame`, `Button`, …)
+    /// and `field` exists on it solely because of a file-local overlay write (not in
+    /// the stub class's own fields). Subclasses must not inherit ad-hoc per-instance
+    /// properties attached to another `Frame` variable in the same file.
+    pub fn is_stub_overlay_only_field(&self, parent_idx: TableIndex, field: &str) -> bool {
+        self.is_stub_object_class(parent_idx)
+            && self.overlay_fields.get(&parent_idx).is_some_and(|m| m.contains_key(field))
+            && !self.ext.table(parent_idx).fields.contains_key(field)
     }
 
     /// [`Self::has_field`], not reading a field a table this file exports lacks
@@ -6539,6 +6555,7 @@ impl<'a> Analysis<'a> {
                 repeated_param_versions: HashMap::default(),
                 inherited_params: HashMap::default(),
                 local_decl_symbols: HashSet::default(),
+                uninitialized_locals: HashSet::default(),
                 alias_def_ranges: HashMap::default(),
                 next_creation_order: 0,
                 g_table_idx,

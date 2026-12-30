@@ -1067,6 +1067,9 @@ impl TruthinessUncertainty {
         let id = unwrap_to_inner_expr(&analysis.ir, expr_id);
         let (op, lhs, rhs) = match analysis.expr(id) {
             Expr::BinaryOp { op: op @ (Operator::And | Operator::Or), lhs, rhs } => (*op, *lhs, *rhs),
+            Expr::BranchMerge(branches) if locals < 4 => {
+                return branches.iter().any(|&b| ensure_sufficient_stack(|| self.may_miss_element(analysis, b, locals)));
+            }
             Expr::SymbolRef(sym, ver) if locals < 4 && !sym.is_external() => {
                 let source = analysis.sym(*sym).versions.get(*ver).and_then(|v| v.type_source);
                 return source.is_some_and(|source| ensure_sufficient_stack(|| self.may_miss_element(analysis, source, locals + 1)));

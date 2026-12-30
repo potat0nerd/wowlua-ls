@@ -508,12 +508,23 @@ impl<'a> Analysis<'a> {
                 // only; a multi-target `@type T1, T2` types names positionally)
                 let mut annotated_flavor_guard = 0;
                 if index == 0 {
-                    if let Some(ref at) = annotations.var_type {
-                        self.apply_local_var_type(symbol_idx, at);
-                    }
                     let effective_class = self.ir.resolve_class_annotation(
                         &annotations.class, annotations.class_comment_start, assign.syntax(),
                     );
+                    let var_type_is_class_parent_or_table = !annotations.is_enum
+                        && effective_class.is_some()
+                        && annotations.var_type.as_ref().is_some_and(|at| {
+                            Self::is_bare_table(at)
+                                || matches!(at, AnnotationType::Simple(name) | AnnotationType::Parameterized(name, _)
+                                    if annotations.class_parents.iter().any(|p| {
+                                        p.split('<').next().unwrap_or("").trim() == name.as_str()
+                                    }))
+                        });
+                    if let Some(ref at) = annotations.var_type
+                        && !var_type_is_class_parent_or_table
+                    {
+                        self.apply_local_var_type(symbol_idx, at);
+                    }
                     if let Some((_, class_table_idx)) = effective_class {
                             // Merge runtime table fields into the class table.
                             if let Some(rhs_expr_id) = self.ir.symbols[symbol_idx.val()]
@@ -524,18 +535,20 @@ impl<'a> Analysis<'a> {
                             {
                                 self.merge_runtime_fields_into_class(class_table_idx, rhs_table_idx);
                             }
-                            // Only override the variable type when @type is absent;
-                            // @type takes precedence (e.g. @class Foo + @type table<K,Foo>).
-                            if annotations.var_type.is_none() {
+                            // Only override the variable type when @type is absent, or
+                            // when @type names bare `table` or a parent of the @class
+                            // (matching global class definitions in `build_stmt_assign`,
+                            // where `extract_annotations` already cleared `@class` for
+                            // unrelated `@type` annotations like `table<K, Foo>`).
+                            if annotations.var_type.is_none() || var_type_is_class_parent_or_table {
                                 let expr_id = self.ir.push_expr(Expr::Literal(
                                     ValueType::Table(Some(class_table_idx))
                                 ));
                                 self.ir.set_type_source(symbol_idx, expr_id);
-                                // Mark as class definition only when there's no inline
-                                // @type. (Preceding @type is already excluded by the
-                                // outer guard.)
-                                if expression.is_none_or(|e|
-                                    Self::extract_inline_type(e.syntax()).is_none())
+                                // Mark as class definition only when there's no @type.
+                                if annotations.var_type.is_none()
+                                    && expression.is_none_or(|e|
+                                        Self::extract_inline_type(e.syntax()).is_none())
                                 {
                                     self.ir.class_def_symbols.insert(symbol_idx, class_table_idx);
                                 }
@@ -618,6 +631,11 @@ impl<'a> Analysis<'a> {
                 // conditional frames need no special case here (a later write to
                 // the same name goes through `build_stmt_assign`).
                 self.record_stored_secret_guard(symbol_idx, scope_idx, expression);
+                let ver_idx = self.ir.symbols[symbol_idx.val()].versions.len() - 1;
+                let version = &self.ir.symbols[symbol_idx.val()].versions[ver_idx];
+                if version.type_source.is_none() && version.resolved_type.is_none() {
+                    self.ir.uninitialized_locals.insert((symbol_idx, ver_idx));
+                }
             }
         }
 
@@ -751,6 +769,7 @@ impl<'a> Analysis<'a> {
             .is_some_and(|b| self.block_always_exits(&b, scope_idx)));
         let mut branch_scopes: Vec<ScopeIndex> = Vec::new();
         let mut exiting_scopes: Vec<ScopeIndex> = Vec::new();
+        let mut branch_frames: Vec<Frame<'a>> = Vec::new();
         if let Some(sym) = self.nil_defaulted_symbol(if_chain, scope_idx) {
             self.nil_defaulted_symbols.insert(sym);
         }
@@ -793,7 +812,7 @@ impl<'a> Analysis<'a> {
                     self.analyze_nil_guard(&cond, scope_idx, new_scope_idx, true);
                     self.record_secret_guard(&cond, scope_idx, scope_idx, true, node_range(inner_block.syntax()));
                 }
-                stack.push(Frame {
+                branch_frames.push(Frame {
                     block: inner_block,
                     next_stmt: 0,
                     scope_idx: new_scope_idx,
@@ -819,7 +838,7 @@ impl<'a> Analysis<'a> {
                         self.record_secret_guard(&cond, scope_idx, scope_idx, false, node_range(inner_block.syntax()));
                     }
                 }
-                stack.push(Frame {
+                branch_frames.push(Frame {
                     block: inner_block,
                     next_stmt: 0,
                     scope_idx: new_scope_idx,
@@ -829,6 +848,9 @@ impl<'a> Analysis<'a> {
                     is_conditional: true,
                 });
             }
+        // Push in reverse onto the LIFO stack so `if` is lowered before `elseif` and `else`,
+        // matching source order for first-write definitions and diagnostics like `inject-field`.
+        stack.extend(branch_frames.into_iter().rev());
         // The prefix of branches that always exit: their conditions were all
         // false for the code after the chain (applied by
         // `process_pending_exit_narrowings`).
@@ -1395,9 +1417,13 @@ impl<'a> Analysis<'a> {
                 } else {
                     None
                 };
-                let method = self.method_class(&names, scope_idx).map(|class| MethodOf { class, name: field_name.as_str(), on_value: false });
+                let on_value = !self.names_own_table(&names[..names.len() - 1], scope_idx);
+                let method = self.method_class(&names, scope_idx).map(|class| MethodOf { class, name: field_name.as_str(), on_value });
                 self.apply_annotations_with_owner(func_idx, scope_idx, func.syntax(), owner_class_owned.as_deref(), method);
                 let func_def_expr = self.ir.push_expr(Expr::FunctionDef(func_idx));
+                if on_value {
+                    self.record_declared_function_write(ident, func_def_expr, scope_idx);
+                }
                 // The definition is a write of the field, as the workspace sees it
                 // where the scan doesn't type the function (a slot its file's harvest
                 // types): inside a function, or through a local bound to a global.
@@ -2591,6 +2617,7 @@ impl<'a> Analysis<'a> {
             self.record_declared_function_write(ident, expr_id, scope_idx);
         }
         self.record_sub_field_write(ident, names, expr_id, scope_idx);
+        self.fill_assigned_field_constructor(ident, names, expr_id, scope_idx);
         self.fill_defaulted_constructor(ident, names, expr_id, scope_idx);
         if names.len() > 2 {
             self.record_named_element_write(&ctx, &target, expr_id);
@@ -2755,6 +2782,41 @@ impl<'a> Analysis<'a> {
         *narrow_rhs_expr_id = Some(value.unwrap_or_else(|| self.ir.push_expr(Expr::Unknown)));
         let inline_type = trailing_types.get(index).or_else(|| annotations.var_type_at(index)).cloned();
         self.record_field_write(ctx, target, expressions.last()?, value?, inline_type, None)
+    }
+
+    /// Populate a local table constructor just assigned to `root.owner_field` in the
+    /// same scope when subsequent statements initialize its sub-fields
+    /// (`cfg.section = {}; cfg.section.enabled = false`).
+    /// This lets `TableShape` field-type checks see the sequentially populated fields
+    /// while still flagging missing or wrongly-typed sub-fields.
+    fn fill_assigned_field_constructor(&mut self, ident: Identifier<'a>, names: &[String], expr_id: ExprId, scope_idx: ScopeIndex) {
+        let [root_name, owner_field, sub_field] = names else { return };
+        if ident.is_indexed_expression() {
+            return;
+        }
+        let ctor_expr = self.ir.field_assignments.iter().rev()
+            .find(|fa| fa.scope_idx == scope_idx && fa.root_name == *root_name && fa.field_name == *owner_field)
+            .map(|fa| fa.actual_expr)
+            .or_else(|| {
+                self.deferred_field_assignments.iter().rev()
+                    .find(|fa| fa.scope_idx == scope_idx && fa.root_name == *root_name && fa.field_name == *owner_field)
+                    .map(|fa| fa.expr_id)
+            });
+        let Some(ctor_expr) = ctor_expr else { return };
+        let Expr::TableConstructor(table_idx) = *self.ir.expr(self.ir.ungrouped(ctor_expr)) else { return };
+        if table_idx.is_external() {
+            return;
+        }
+        let range = ident.syntax().text_range();
+        match self.ir.tables[table_idx.val()].fields.get_mut(sub_field) {
+            Some(field) => field.extra_exprs.push(expr_id),
+            None => {
+                self.ir.tables[table_idx.val()].fields.insert(
+                    sub_field.clone(),
+                    FieldInfo::written(expr_id, Some((u32::from(range.start()), u32::from(range.end())))),
+                );
+            }
+        }
     }
 
     /// Note a field write through a local holding `value or { ... }` on the
@@ -3886,6 +3948,7 @@ impl<'a> Analysis<'a> {
             doc: None,
             deprecated: false,
             deprecated_message: None,
+            deprecated_flavors: 0,
             nodiscard: false,
             noreturn: false,
             generics: Vec::new(),

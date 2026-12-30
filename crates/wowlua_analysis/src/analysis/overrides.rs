@@ -53,6 +53,9 @@ pub struct MethodOf<'n> {
 struct Overridden {
     class: TableIndex,
     func: FunctionIndex,
+    /// Whether `func` comes from a `@field` function declaration on `class`
+    /// (`---@field M fun(...)`), rather than a `function` definition.
+    is_field_decl: bool,
 }
 
 impl Ir {
@@ -63,25 +66,32 @@ impl Ir {
         self.inherited_params.get(&func).is_some_and(|inherited| inherited.params.iter().any(|p| p.pos == pos))
     }
 
-    /// The functions a class's member `name` is on the class itself: this file's
-    /// definition, the workspace's or the stubs' (whose `@field` types it where the
-    /// definition doesn't), and what this file's table for the class holds (a member
-    /// it copies from a parent).
-    fn class_methods(&self, class: TableIndex, name: &str) -> Vec<FunctionIndex> {
+    /// The functions a class's member `name` is on the class itself: a `@field`
+    /// declaration (including one already replaced by an earlier definition in this
+    /// file), this file's definition, the workspace's or the stubs', and what this
+    /// file's table for the class holds (a member it copies from a parent).
+    fn class_methods(&self, class: TableIndex, name: &str) -> Vec<(FunctionIndex, bool)> {
         let field = |t: TableIndex| {
-            self.overlay_fields.get(&t).and_then(|fields| fields.get(name)).or_else(|| self.table(t).fields.get(name))
+            self.replaced_declarations.get(&(t, name.to_string()))
+                .or_else(|| self.overlay_fields.get(&t).and_then(|fields| fields.get(name)))
+                .or_else(|| self.table(t).fields.get(name))
         };
         let ext = self.table(class).class_name.as_ref().and_then(|n| self.ext.classes.get(n));
         let own = field(class);
         let fields = [own.filter(|fi| !fi.expr.is_external()), ext.and_then(|&t| field(t)), own];
-        let mut funcs = Vec::new();
+        let mut funcs: Vec<(FunctionIndex, bool)> = Vec::new();
         for fi in fields.into_iter().flatten() {
-            let func = match (fi.annotation.as_ref().map(ValueType::strip_nil), self.expr(fi.expr)) {
-                (Some(ValueType::Function(Some(func))), _) => func,
-                (_, Expr::FunctionDef(func) | Expr::Literal(ValueType::Function(Some(func)))) => *func,
+            let (func, is_field_decl) = match (
+                fi.annotation.as_ref()
+                    .filter(|_| !fi.scan_inferred())
+                    .and_then(super::declared_functions::declared_function),
+                self.expr(fi.expr),
+            ) {
+                (Some(func), _) => (func, true),
+                (_, Expr::FunctionDef(func) | Expr::Literal(ValueType::Function(Some(func)))) => (*func, false),
                 _ => continue,
             };
-            if !funcs.contains(&func) { funcs.push(func); }
+            if !funcs.iter().any(|&(f, _)| f == func) { funcs.push((func, is_field_decl)); }
         }
         funcs
     }
@@ -102,7 +112,9 @@ impl Ir {
             let parent = self.canonical_class(parent);
             if seen.contains(&parent) { continue; }
             seen.push(parent);
-            found.extend(self.class_methods(parent, name).into_iter().map(|func| Overridden { class: parent, func }));
+            found.extend(self.class_methods(parent, name).into_iter().map(|(func, is_field_decl)| {
+                Overridden { class: parent, func, is_field_decl }
+            }));
             pending.extend(self.table(parent).parent_classes.iter().rev());
         }
         found
@@ -257,24 +269,32 @@ impl Analysis<'_> {
             .filter(|&pos| func.param_version(pos) == 0)
             .filter_map(|pos| Some((pos, self.ir.param_name(func, pos)?.to_string())))
             .collect();
+        let func_takes_self = self.ir.takes_self(func);
         let written = |param: &str| param == "self" || annotations.params.iter().any(|p| p.name == param);
         // An `@overload` is a signature of the override's own.
         if !annotations.overloads.is_empty() || params.iter().all(|(_, param)| written(param)) { return; }
-        let overridden = self.ir.overridden_methods(class, name);
-        if overridden.is_empty() { return; }
+        let ancestors = self.ir.overridden_methods(class, name);
         // The class's own declarations of the method (a `@field`, another definition of
-        // it) come before its ancestors'.
-        let overridden: Vec<Overridden> = self.ir.class_methods(class, name).into_iter()
-            .filter(|&func| !overridden.iter().any(|m| m.func == func))
-            .map(|func| Overridden { class, func })
-            .chain(overridden.iter().copied())
+        // it) come before its ancestors'. When defined on the class itself (`!on_value`),
+        // a `@field` function declaration types its unannotated parameters directly;
+        // value-field assignments (`on_value`) are typed by `declared_functions.rs`.
+        let own_methods: Vec<Overridden> = self.ir.class_methods(class, name).into_iter()
+            .filter(|&(func, _)| !ancestors.iter().any(|m| m.func == func))
+            .map(|(func, is_field_decl)| Overridden { class, func, is_field_decl })
             .collect();
+        let has_own_field_decl = !on_value && own_methods.iter().any(|m| m.is_field_decl);
+        if ancestors.is_empty() && !has_own_field_decl { return; }
+        let overridden: Vec<Overridden> = own_methods.into_iter().chain(ancestors).collect();
         let own_generics = annotations.generics.len();
-        let class_params = if on_value { self.table(class).class_type_params.clone() } else { Vec::new() };
+        let class_params = if on_value || !func_takes_self {
+            self.table(class).class_type_params.clone()
+        } else {
+            Vec::new()
+        };
         let mut inherited = Inherited::default();
         for (pos, param) in &params {
             if written(param) { continue; }
-            if let Some(found) = self.inherited_param(class, &overridden, *pos, param, &mut annotations.generics)
+            if let Some(found) = self.inherited_param(method, func_takes_self, &overridden, (*pos, param), &mut annotations.generics)
                 && !annotation_type_references_type_params(&found.annotation, &class_params)
             {
                 inherited.params.push(found);
@@ -361,19 +381,29 @@ impl Analysis<'_> {
     /// client, inherited it). The `@generic`s the type names are added to `generics`.
     fn inherited_param(
         &mut self,
-        class: TableIndex,
+        method: MethodOf<'_>,
+        func_takes_self: bool,
         overridden: &[Overridden],
-        pos: usize,
-        param: &str,
+        (pos, param): (usize, &str),
         generics: &mut Vec<(String, Option<String>)>,
     ) -> Option<InheritedParam> {
-        let &Overridden { class: owner, func: func_idx } = overridden.iter()
+        let MethodOf { class, on_value, .. } = method;
+        let &Overridden { class: owner, func: func_idx, is_field_decl } = overridden.iter()
             .find(|m| self.ir.param_annotation(self.func(m.func), pos).is_some()
                 && !(m.class == class && self.ir.param_is_inherited(m.func, pos)))?;
-        if owner == class { return None; }
+        if owner == class && (on_value || !is_field_decl) { return None; }
         let func = self.func(func_idx);
         let declared = self.ir.param_name(func, pos)?;
-        if declared == "self" || !same_param(declared, param) { return None; }
+        if declared == "self" { return None; }
+        if owner == class {
+            // A method defined on the class implements its own `@field` signature
+            // positionally (even if parameter names differ), as long as `self` and
+            // vararg (`...`) conventions align.
+            if func_takes_self && !self.ir.takes_self(func) { return None; }
+            if (param == "...") != (declared == "...") { return None; }
+        } else if !same_param(declared, param) {
+            return None;
+        }
         let omitted = self.overloads_omit(func_idx, pos)?;
         let annotation = self.ir.param_annotation(func, pos)?.clone();
         let optional = func.param_optional.get(pos).copied().unwrap_or(false)
@@ -447,6 +477,9 @@ impl Analysis<'_> {
     /// the inheritance gives them (`---@class FramePool: Pool<Frame>`). `None` when it
     /// gives one none, or none an annotation can name.
     fn annotation_through_parents(&mut self, class: TableIndex, owner: TableIndex, annotation: AnnotationType) -> Option<AnnotationType> {
+        if class == owner {
+            return Some(annotation);
+        }
         let params = self.table(owner).class_type_params.clone();
         if !annotation_type_references_type_params(&annotation, &params) {
             return Some(annotation);

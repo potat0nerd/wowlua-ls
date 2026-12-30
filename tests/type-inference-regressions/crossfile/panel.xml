@@ -1,0 +1,3 @@
+<Ui>
+    <Frame name="RegListTemplate" virtual="true" Mixin="RegListMixin" />
+</Ui>

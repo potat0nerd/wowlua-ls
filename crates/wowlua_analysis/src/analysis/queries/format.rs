@@ -998,7 +998,7 @@ impl AnalysisResult {
         // on the `deprecated` diagnostic, semantic token, and completion tag.
         let show_deprecated = func.deprecated
             && !(self.ir.is_stub_function(func_idx)
-                && crate::flavor::deprecation_suppressed(self.addon_flavors, flavors_mask));
+                && crate::flavor::deprecation_suppressed_for(self.addon_flavors, flavors_mask, func.deprecated_flavors));
         let secrecy = self.format_secrecy_doc(func, self.ir.is_stub_function(func_idx));
         if func.doc.is_none() && !has_descriptions && !has_return_descriptions && func.see.is_empty()
             && flavors_mask == 0 && !show_deprecated && secrecy.is_none()

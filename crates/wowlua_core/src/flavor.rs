@@ -154,22 +154,32 @@ pub fn unsupported_flavors(active: u8, call: u8) -> u8 {
 pub const DEPRECATION_ORIGIN_FLAVORS: u8 = RETAIL_GAME | FLAVOR_FOREVER;
 
 /// Decide whether a `@deprecated` warning should be suppressed for a call,
-/// given the addon's declared flavor set (`addon_flavors`) and the function's
-/// availability mask (`fn_flavors`).
+/// given the addon's declared flavor set (`addon_flavors`), the function's
+/// availability mask (`fn_flavors`), and the flavors where it is deprecated
+/// (`deprecated_flavors`; `0` falls back to [`DEPRECATION_ORIGIN_FLAVORS`]).
 ///
-/// Returns true when the function is still **live** — available, and outside
-/// the deprecation-origin flavors (retail, Forever, PTR) — in at least one flavor the
-/// addon targets. There the bare API is the correct, non-deprecated form, so
-/// flagging it as deprecated is a false positive.
+/// Returns true when either:
+/// - The function is not deprecated in any flavor the addon targets (e.g. a
+///   PTR-only deprecation when the addon only targets Retail), OR
+/// - The function is still **live** — available and not deprecated — in at
+///   least one flavor the addon targets (e.g. an API deprecated on Retail that
+///   remains the live form on Classic).
 ///
-/// `addon_flavors == 0` means the addon declares no flavors at all (no config
-/// and no `.toc`); suppression is disabled so existing behavior is preserved.
-pub fn deprecation_suppressed(addon_flavors: u8, fn_flavors: u8) -> bool {
+/// When `addon_flavors == 0` (no config and no `.toc`), suppression is disabled
+/// except for PTR-only deprecations (since `IMPLICIT_FLAVORS` excludes PTR).
+pub fn deprecation_suppressed_for(addon_flavors: u8, fn_flavors: u8, deprecated_flavors: u8) -> bool {
     if addon_flavors == 0 {
-        return false;
+        return deprecated_flavors != 0 && (deprecated_flavors & !FLAVOR_PTR) == 0;
     }
+    let origin = if deprecated_flavors == 0 { DEPRECATION_ORIGIN_FLAVORS } else { deprecated_flavors };
     let available = effective_mask(fn_flavors);
-    addon_flavors & available & !DEPRECATION_ORIGIN_FLAVORS != 0
+    addon_flavors & available & !origin != 0
+}
+
+/// Legacy wrapper for [`deprecation_suppressed_for`] using the default
+/// [`DEPRECATION_ORIGIN_FLAVORS`] mask.
+pub fn deprecation_suppressed(addon_flavors: u8, fn_flavors: u8) -> bool {
+    deprecation_suppressed_for(addon_flavors, fn_flavors, 0)
 }
 
 /// Secret values (patch 12.x) exist only on the retail client: retail, Forever and the PTR.
@@ -721,5 +731,17 @@ mod tests {
         assert!(!deprecation_suppressed(FLAVOR_FOREVER, 0));
         assert!(!deprecation_suppressed(FLAVOR_RETAIL | FLAVOR_FOREVER, FLAVOR_RETAIL | FLAVOR_FOREVER));
         assert!(deprecation_suppressed(FLAVOR_FOREVER | FLAVOR_CLASSIC_ERA, classic_only));
+
+        // Per-flavor deprecation: PTR-only deprecation is suppressed on Retail-only
+        // addons and when no flavors are declared, but warns when targeting PTR.
+        assert!(deprecation_suppressed_for(FLAVOR_RETAIL, FLAVOR_RETAIL | FLAVOR_PTR, FLAVOR_PTR));
+        assert!(deprecation_suppressed_for(FLAVOR_RETAIL | FLAVOR_PTR, FLAVOR_RETAIL | FLAVOR_PTR, FLAVOR_PTR));
+        assert!(!deprecation_suppressed_for(FLAVOR_PTR, FLAVOR_RETAIL | FLAVOR_PTR, FLAVOR_PTR));
+        assert!(deprecation_suppressed_for(0, FLAVOR_RETAIL | FLAVOR_PTR, FLAVOR_PTR));
+
+        // Per-flavor deprecation on Classic (e.g. Classic/Deprecated_1_15_8.lua):
+        // warns on Classic Era when Classic Era is in `deprecated_flavors`.
+        assert!(!deprecation_suppressed_for(FLAVOR_CLASSIC_ERA, FLAVOR_ALL, FLAVOR_ALL));
+        assert!(!deprecation_suppressed_for(FLAVOR_CLASSIC_ERA, FLAVOR_CLASSIC | FLAVOR_CLASSIC_ERA, FLAVOR_CLASSIC | FLAVOR_CLASSIC_ERA));
     }
 }

@@ -62,6 +62,7 @@ impl Analysis<'_> {
             in_constructor,
             is_static: !write.in_function && !write.on_value,
             is_method_def: write.is_method_def,
+            on_value: write.on_value,
         });
         // One value's cast says nothing of the class's others.
         if is_cast && shared && self.table(table).class_name.is_some() && self.ir.file_field(table, name).is_none_or(|f| f.annotation.is_none()) {

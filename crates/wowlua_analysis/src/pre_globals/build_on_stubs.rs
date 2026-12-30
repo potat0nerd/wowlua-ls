@@ -2067,6 +2067,7 @@ impl<'a> BuildOnStubsContext<'a> {
             addon_table_idx: self.addon_table_idx, addon_tables: HashMap::default(),
             addon_ns_class_own_fields: HashMap::default(),
             addon_ns_class_peers: HashMap::default(),
+            addon_root_classes: HashMap::default(),
             constructor_method_names, class_locations,
             alias_locations: self.alias_locations, field_locations: self.field_locations,
             // Populated by `build_on_stubs` after `finish` (it has ws_globals/aliases).

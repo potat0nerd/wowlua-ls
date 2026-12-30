@@ -342,6 +342,10 @@ pub struct ProjectConfigs {
     /// out of `entries` so an addon folder without its own `.wowluarc.json` still
     /// inherits the nearest config.
     toc_saved_variables: AllowedGlobals,
+    /// `.toc` `SavedVariables` / `SavedVariablesPerCharacter` names for addons that
+    /// declare `## PrivateSavedVariables: 1`, keyed by the `.toc` directory. Those
+    /// variables are loaded onto the addon's private namespace table instead of `_G`.
+    toc_private_saved_variables: HashMap<PathBuf, Vec<String>>,
     /// Workspace-wide dynamic global prefix patterns detected from
     /// `_G["PREFIX"..k] = v` assignments in scanned files. Merged into
     /// both `allowed_read_globals_for` and `allowed_write_globals_for` so
@@ -455,6 +459,12 @@ impl ProjectConfigs {
 
         self.toc_saved_variables.extend_from_strings(toc_data.saved_variables);
 
+        if !toc_data.private_saved_variables.is_empty() {
+            let mut vars: Vec<String> = toc_data.private_saved_variables.into_iter().collect();
+            vars.sort();
+            self.toc_private_saved_variables.insert(dir.to_path_buf(), vars);
+        }
+
         self.toc_functions.extend(toc_data.functions);
 
         self.toc_file_flavors.extend(toc_data.file_flavors);
@@ -462,6 +472,12 @@ impl ProjectConfigs {
         for file in toc_data.unreadable {
             self.note_unreadable(file);
         }
+    }
+
+    /// `.toc` `SavedVariables` / `SavedVariablesPerCharacter` declared under
+    /// `## PrivateSavedVariables: 1`, keyed by each `.toc`'s directory.
+    pub fn toc_private_saved_variables(&self) -> &HashMap<PathBuf, Vec<String>> {
+        &self.toc_private_saved_variables
     }
 
     /// Register workspace-wide dynamic global prefix patterns detected from
@@ -679,6 +695,12 @@ impl ProjectConfigs {
             IMPLICIT_FLAVORS => 0,
             m => m,
         }
+    }
+
+    /// Raw flavor bitmask recorded from `.toc` files for `file_path` (before
+    /// `IMPLICIT_FLAVORS` normalization). `None` means no restriction (`FLAVOR_ALL`).
+    pub fn raw_toc_file_flavors(&self, file_path: &Path) -> Option<u8> {
+        self.toc_file_flavors.get(file_path).copied()
     }
 
     /// The addon's full *declared* flavor breadth for a file, used by flavor-aware
@@ -1023,6 +1045,7 @@ fn parse_severity(s: &str) -> Option<DiagnosticSeverity> {
 
 struct TocParseResult {
     saved_variables: HashSet<String>,
+    private_saved_variables: HashSet<String>,
     /// The global functions the `AddonCompartmentFunc*` headers name.
     functions: HashSet<String>,
     file_flavors: HashMap<PathBuf, u8>,
@@ -1054,12 +1077,13 @@ fn extract_toc_suffix(stem: &str) -> Option<(&str, &str, u8)> {
 ///   `## AllowLoadGameType:` headers, and `[AllowLoadGameType]` per-line directives
 fn parse_toc_files(dir: &Path) -> TocParseResult {
     let mut saved_variables = HashSet::default();
+    let mut private_saved_variables = HashSet::default();
     let mut functions = HashSet::default();
     let mut interface_flavor = 0u8;
 
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
-        Err(_) => return TocParseResult { saved_variables, functions, file_flavors: HashMap::default(), has_toc: false, interface_flavor: 0, unreadable: Vec::new() },
+        Err(_) => return TocParseResult { saved_variables, private_saved_variables, functions, file_flavors: HashMap::default(), has_toc: false, interface_flavor: 0, unreadable: Vec::new() },
     };
 
     // Collect all TOC files, classifying them by base addon name and suffix.
@@ -1097,7 +1121,11 @@ fn parse_toc_files(dir: &Path) -> TocParseResult {
             None => (stem.to_string(), None),
         };
 
-        // Extract SavedVariables from all TOC files
+        // Extract SavedVariables from this TOC file. When `## PrivateSavedVariables: 1`
+        // is set, the client binds the saved variables onto the addon's private namespace
+        // table instead of `_G`, so keep them out of global `saved_variables`.
+        let mut file_saved_vars: Vec<String> = Vec::new();
+        let mut is_private_saved_vars = false;
         for line in text.lines() {
             let line = line.trim();
             if let Some(rest) = line.strip_prefix("##") {
@@ -1108,22 +1136,32 @@ fn parse_toc_files(dir: &Path) -> TocParseResult {
                     rest.strip_prefix("SavedVariables:")
                 };
                 if let Some(names) = value {
-                    saved_variables.extend(crate::flavor::split_toc_list(names).map(str::to_string));
+                    file_saved_vars.extend(crate::flavor::split_toc_list(names).map(str::to_string));
                 }
-                if let Some((key, value)) = rest.split_once(':')
-                    && matches!(key.trim_end(), "AddonCompartmentFunc" | "AddonCompartmentFuncOnEnter" | "AddonCompartmentFuncOnLeave")
-                {
-                    functions.insert(value.trim().to_string());
-                }
-                // `## Interface:` (or flavor-specific `## Interface-Classic:` etc.) —
-                // union the version numbers' flavors. Parsing the numbers makes
-                // this header-variant-agnostic.
-                if let Some((key, value)) = rest.split_once(':')
-                    && crate::flavor::is_interface_header(key.trim_end())
-                {
-                    interface_flavor |= crate::flavor::parse_interface_flavors(value);
+                if let Some((key, value)) = rest.split_once(':') {
+                    let key = key.trim_end();
+                    let val = value.trim();
+                    if key.eq_ignore_ascii_case("PrivateSavedVariables") {
+                        is_private_saved_vars = val == "1"
+                            || val.eq_ignore_ascii_case("true")
+                            || val.eq_ignore_ascii_case("enabled");
+                    }
+                    if matches!(key, "AddonCompartmentFunc" | "AddonCompartmentFuncOnEnter" | "AddonCompartmentFuncOnLeave") {
+                        functions.insert(val.to_string());
+                    }
+                    // `## Interface:` (or flavor-specific `## Interface-Classic:` etc.) —
+                    // union the version numbers' flavors. Parsing the numbers makes
+                    // this header-variant-agnostic.
+                    if crate::flavor::is_interface_header(key) {
+                        interface_flavor |= crate::flavor::parse_interface_flavors(value);
+                    }
                 }
             }
+        }
+        if is_private_saved_vars {
+            private_saved_variables.extend(file_saved_vars);
+        } else {
+            saved_variables.extend(file_saved_vars);
         }
 
         toc_entries.push(TocEntry { text, base_name, suffix });
@@ -1251,7 +1289,7 @@ fn parse_toc_files(dir: &Path) -> TocParseResult {
     // Don't store entries where the effective flavor is FLAVOR_ALL — no restriction
     file_flavors.retain(|_, v| *v != crate::flavor::FLAVOR_ALL);
 
-    TocParseResult { saved_variables, functions, file_flavors, has_toc: !toc_entries.is_empty(), interface_flavor, unreadable }
+    TocParseResult { saved_variables, private_saved_variables, functions, file_flavors, has_toc: !toc_entries.is_empty(), interface_flavor, unreadable }
 }
 
 fn is_xml_path(path: &Path) -> bool {
@@ -2525,6 +2563,28 @@ mod tests {
         assert!(vars.contains("AddonDB"));
         assert!(vars.contains("AddonOptionsDB"));
         assert_eq!(vars.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_private_saved_variables_not_global() {
+        let dir = std::env::temp_dir().join("wowlua_ls_test_toc_private_sv");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("PrivateAddon.toc"), "\
+## Interface: 120001
+## SavedVariables: PrivateAddonDB
+## SavedVariablesPerCharacter: PrivateAddonCharDB
+## PrivateSavedVariables: 1
+").unwrap();
+
+        let mut configs = ProjectConfigs::default();
+        configs.try_load_toc(&dir);
+        assert!(!configs.toc_saved_variables.contains("PrivateAddonDB"));
+        assert!(!configs.toc_saved_variables.contains("PrivateAddonCharDB"));
+        let priv_vars = configs.toc_private_saved_variables().get(&dir).expect("private saved vars");
+        assert_eq!(priv_vars, &vec!["PrivateAddonCharDB".to_string(), "PrivateAddonDB".to_string()]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

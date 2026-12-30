@@ -25,5 +25,5 @@ function PanelHost:Use()
     local pair = self.pair
     --    ^ hover: (local) pair: BackdropTemplate {
     local alt = self.alt
-    --    ^ hover: (local) alt: Frame & UIPanelDialogTemplate | Frame & BackdropTemplate
+    --    ^ hover: (local) alt: Frame & BackdropTemplate | Frame & UIPanelDialogTemplate
 end

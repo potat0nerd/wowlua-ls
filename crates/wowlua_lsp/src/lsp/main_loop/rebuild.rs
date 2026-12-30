@@ -27,6 +27,7 @@ pub(super) fn global_semantic_eq(x: &ExternalGlobal, y: &ExternalGlobal) -> bool
         && x.overloads == y.overloads
         && x.deprecated == y.deprecated
         && x.deprecated_message == y.deprecated_message
+        && x.deprecated_flavors == y.deprecated_flavors
         && x.nodiscard == y.nodiscard
         && x.noreturn == y.noreturn
         && x.constructor == y.constructor

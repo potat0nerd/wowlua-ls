@@ -343,7 +343,11 @@ impl AnalysisResult {
             // the `deprecated` diagnostic gate (annotation_metadata.rs Part 3) so
             // the token and the (now absent) warning agree at the same position.
             let flavor_suppressed = self.ir.is_stub_function(*f)
-                && crate::flavor::deprecation_suppressed(self.addon_flavors, self.func(*f).flavors);
+                && crate::flavor::deprecation_suppressed_for(
+                    self.addon_flavors,
+                    self.func(*f).flavors,
+                    self.func(*f).deprecated_flavors,
+                );
             if !flavor_suppressed {
                 mods |= MOD_DEPRECATED;
             }

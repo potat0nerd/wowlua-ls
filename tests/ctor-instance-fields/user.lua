@@ -58,7 +58,7 @@ end
 ---@param slot Slot
 local function ReadSlot(slot)
     local value = slot.value
-    --    ^ hover: (local) value: string | number
+    --    ^ hover: (local) value: number | string
 end
 
 ---@param clicker Clicker

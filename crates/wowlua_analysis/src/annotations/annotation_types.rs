@@ -1161,7 +1161,25 @@ pub fn extract_type_prefix(s: &str) -> &str {
                 }
                 // `fun(...) : R` — a space before the return colon keeps the return type.
                 let fun_return = in_fun_ret && before.ends_with(')') && bytes.get(j) == Some(&b':');
-                if !(fun_return || matches!(bytes.get(j), Some(b'|' | b'&'))) {
+                // `table <K, V>` / `Foo <T>` — a space before generic type arguments keeps them,
+                // unless `<...>` is prose (e.g. `string <optional note>`).
+                let generic_args = bytes.get(j) == Some(&b'<')
+                    && !last_word.is_empty()
+                    && !matches!(
+                        last_word,
+                        "nil" | "boolean" | "number" | "integer" | "string" | "any" | "unknown" | "function" | "thread" | "userdata"
+                    )
+                    && last_word.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+                    && find_matching_bracket(&s[j..]).is_some_and(|end| {
+                        let inner = s[j + 1..j + end].trim();
+                        !inner.is_empty()
+                            && split_at_top_level(inner, ',').iter().all(|part| {
+                                let part = part.trim();
+                                !part.is_empty()
+                                    && super::ensure_sufficient_stack(|| extract_type_prefix(part)) == part
+                            })
+                    });
+                if !(fun_return || generic_args || matches!(bytes.get(j), Some(b'|' | b'&'))) {
                     return &s[..i];
                 }
             }

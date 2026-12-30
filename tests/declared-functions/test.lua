@@ -108,15 +108,16 @@ local function checked(view)
 	--                                      ^ diag: undefined-field
 end
 
--- A method defined on the class is what the declaration describes, and stays as written.
+-- A method defined on the class takes its unannotated parameter types from the
+-- class's own `@field` function declaration.
 function DfView.onLeave(row, i) return i end
---                           ^ hover: (param) i: ?
+--                           ^ hover: (param) i: number
 
 ---@class DfOwn
 ---@field Run fun(self: DfOwn, count: number)
 local Own = {}
 function Own:Run(count) return count end
---               ^ hover: (param) count: ?
+--               ^ hover: (param) count: number
 
 -- A table or an `and`/`or` holding the functions, written to a field or returned.
 ---@param list DfList<DfRow>

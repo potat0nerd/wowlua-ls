@@ -114,7 +114,7 @@ end
 ---@param row ConflictRow
 local function conflict(row)
 	local id, same = row.id, row.same
-	--    ^ hover: (local) id: string | number
+	--    ^ hover: (local) id: number | string
 	--        ^ hover: (local) same: string
 end
 

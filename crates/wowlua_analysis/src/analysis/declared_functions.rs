@@ -110,17 +110,20 @@ impl Analysis<'_> {
         }
         for fa in &self.ir.field_assignments {
             if !self.may_hold_function_literal(fa.actual_expr) { continue; }
-            let held = if self.ir.is_call_object(fa.table_idx) {
+            let held = if self.ir.is_call_object(fa.table_idx) || fa.is_method_def {
                 self.ir.declared_field(fa.table_idx, &fa.field_name)
             } else {
                 self.ir.get_field(fa.table_idx, &fa.field_name)
             };
-            // A function defined where one is always declared is what it describes, and its
-            // parameters stay as written; one assigned there is among the writes below.
-            if let Some(fi) = held
+            // Class-level method definitions (`!fa.on_value`) are typed at build time by
+            // `overrides.rs` (except call-created objects whose class resolves in the
+            // fixpoint). Value-level method definitions (`fa.on_value`) take their
+            // unannotated parameter types from the declared field just like `t.f = function`.
+            let allowed = !fa.is_method_def || fa.on_value || self.ir.is_call_object(fa.table_idx);
+            if allowed
+                && let Some(fi) = held
                 && !fi.scan_inferred()
                 && let Some(declared) = &fi.annotation
-                && (!fa.is_method_def || fi.lateinit || declared.contains_nil())
             {
                 values.push(DeclaredValue {
                     value: fa.actual_expr,
@@ -265,7 +268,7 @@ impl Analysis<'_> {
     /// typed.
     pub(super) fn type_params_as_declared(&mut self, func: FunctionIndex, declared: &ValueType, receiver: Option<&ValueType>) -> bool {
         let Some(expected) = declared_function(declared) else { return false };
-        if func.is_external() || expected == func { return false; }
+        if func.is_external() || expected == func || !self.ir.func(func).overloads.is_empty() { return false; }
         // `function t:f()` declares a `self` the type may not list.
         let first = self.func(expected).args.first().map(|&arg| &self.sym(arg).id);
         let takes_self = matches!(first, Some(SymbolIdentifier::Name(name)) if name == "self");

@@ -36,6 +36,7 @@ button:RegisterForClicks("anyUp", "rightButtonDown")
 -- ── Inventory slot names and frame types ────────────────────────────────
 
 local slotID = GetInventorySlotInfo("MainHandSlot")
+--             ^ diag: deprecated
 local pool = CreateFramePool("button")
 
 -- ── Left exact: no evidence the game takes another casing ───────────────

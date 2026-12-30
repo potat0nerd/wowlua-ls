@@ -255,7 +255,11 @@ impl DiagnosticPass for AnnotationMetadata {
         // unrelated to flavor, so it always warns. (`addon_flavors == 0` — no
         // declared flavors — also disables suppression, preserving prior behavior.)
         if analysis.ir.is_stub_function(func_idx)
-            && crate::flavor::deprecation_suppressed(analysis.addon_flavors, analysis.func(func_idx).flavors)
+            && crate::flavor::deprecation_suppressed_for(
+                analysis.addon_flavors,
+                analysis.func(func_idx).flavors,
+                analysis.func(func_idx).deprecated_flavors,
+            )
         {
             continue;
         }

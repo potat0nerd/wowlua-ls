@@ -585,6 +585,7 @@ mod tests {
             doc: None,
             deprecated: false,
             deprecated_message: None,
+            deprecated_flavors: 0,
             nodiscard: false,
             noreturn: false,
             generics: Vec::new(),

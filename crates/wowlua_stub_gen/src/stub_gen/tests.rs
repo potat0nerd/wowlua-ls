@@ -3042,6 +3042,7 @@ fn test_generate_framexml_utility_stubs_output() {
             UtilMethod { name: "Get".to_string(), params: vec![], is_method: true },
         ],
         factory_closures: vec![],
+        constant_fields: vec![],
         is_mixin: true,
         parents: Vec::new(),
     });
@@ -3052,6 +3053,7 @@ fn test_generate_framexml_utility_stubs_output() {
         factory_closures: vec![
             FactoryClosure { field_name: "CreateTest".to_string(), mixin_name: "TestMixin".to_string() },
         ],
+        constant_fields: vec![],
         is_mixin: false,
         parents: Vec::new(),
     });
@@ -3087,6 +3089,7 @@ fn test_generate_framexml_utility_stubs_dedup() {
             UtilMethod { name: "Func".to_string(), params: vec![], is_method: false },
         ],
         factory_closures: vec![],
+        constant_fields: vec![],
         is_mixin: false,
         parents: Vec::new(),
     });
@@ -3095,6 +3098,7 @@ fn test_generate_framexml_utility_stubs_dedup() {
             UtilMethod { name: "DoThing".to_string(), params: vec![], is_method: false },
         ],
         factory_closures: vec![],
+        constant_fields: vec![],
         is_mixin: false,
         parents: Vec::new(),
     });
@@ -3110,6 +3114,77 @@ fn test_generate_framexml_utility_stubs_dedup() {
     assert!(output.contains("NewUtil"), "output:\n{output}");
     assert!(output.contains("function NewUtil.DoThing() end"), "output:\n{output}");
     assert!(generated.contains("NewUtil"), "generated: {generated:?}");
+}
+
+#[test]
+fn test_extract_framexml_constant_tables_multiline_and_bitshift() {
+    let src = r#"
+local LocalOnly = { A = 1 }
+
+WidgetSortMode =
+{
+    Default = 0,
+    ByName = 1,
+    Reverse = -1,
+};
+
+WidgetRefreshFlags =
+{
+    None = 0,
+    LayoutChanged = bit.lshift(1, 0),
+    VisibilityChanged = bit.lshift(1, 1),
+};
+
+MixedSettings = {
+    Limit = 10,
+    Label = "TOPLEFT",
+    Enabled = true,
+}
+
+DynamicTable = {
+    Computed = SomeCall(),
+}
+"#;
+    let extracted = extract_framexml_constant_tables(src);
+    let by_name: HashMap<String, Vec<UtilConstantField>> = extracted.into_iter().collect();
+    assert!(!by_name.contains_key("LocalOnly"), "local tables must be skipped");
+    assert!(!by_name.contains_key("DynamicTable"), "dynamic tables must be skipped");
+    assert_eq!(by_name["WidgetSortMode"].len(), 3);
+    assert_eq!(by_name["WidgetSortMode"][2], UtilConstantField {
+        name: "Reverse".to_string(),
+        value: "-1".to_string(),
+        kind: ConstantFieldKind::Number,
+    });
+    assert_eq!(by_name["WidgetRefreshFlags"][1].value, "1");
+    assert_eq!(by_name["WidgetRefreshFlags"][2].value, "2");
+    assert_eq!(by_name["MixedSettings"].len(), 3);
+
+    // Emit through generate_framexml_utility_stubs: uniform numeric tables become @enum,
+    // mixed tables become plain globals with field assignments.
+    let mut tables = HashMap::default();
+    for (name, constant_fields) in by_name {
+        tables.insert(name, UtilTableInfo { constant_fields, ..Default::default() });
+    }
+    let (output, generated) = generate_framexml_utility_stubs(&tables, &HashSet::default());
+    assert!(output.contains("---@enum WidgetSortMode\nWidgetSortMode = {"), "output:\n{output}");
+    assert!(output.contains("    Default = 0,"), "output:\n{output}");
+    assert!(output.contains("    Reverse = -1,"), "output:\n{output}");
+    assert!(output.contains("---@enum WidgetRefreshFlags\nWidgetRefreshFlags = {"), "output:\n{output}");
+    assert!(!output.contains("---@enum MixedSettings"), "mixed table must not emit @enum:\n{output}");
+    assert!(output.contains("MixedSettings = {}\n"), "output:\n{output}");
+    assert!(output.contains("MixedSettings.Label = \"TOPLEFT\""), "output:\n{output}");
+    assert!(generated.contains("WidgetSortMode") && generated.contains("MixedSettings"));
+}
+
+#[test]
+fn test_get_existing_names_collects_aliases() {
+    let tmp = std::env::temp_dir().join("wowlua_test_existing_aliases");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(tmp.join("aliases.lua"), "---@alias MyCustomAlias number\n").unwrap();
+    let names = get_existing_names(&tmp, &[]);
+    assert!(names.contains("MyCustomAlias"), "names: {names:?}");
+    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 #[test]
@@ -5285,4 +5360,163 @@ fn text_params_taking_a_number_are_widened() {
     let mut again = HashSet::default();
     assert!(widen_number_text_params(&out, &mut again).is_none());
     assert_eq!(again, found);
+}
+
+#[test]
+fn test_parse_deprecation_file_skips_in_place_shims_and_extracts_replacements() {
+    let source = r#"
+if not GetCVarBool("loadDeprecationFallbacks") then
+    return;
+end
+
+-- Direct alias
+C_OldNav.GetWaypoint = C_Nav.GetWaypoint;
+OldGlobalFn = C_Nav.NewGlobalFn;
+
+-- In-place backward-compat wrapper of a still-live API (must NOT be marked deprecated!)
+local originalGetBudget = C_LiveSystem.GetBudget;
+C_LiveSystem.GetBudget = function()
+    return originalGetBudget() or 0;
+end
+
+do
+    -- Local helper (must NOT be marked deprecated)
+    local function helper(x) return x end
+
+    -- Forwarding wrapper inside do-block
+    function LegacyLookup(id)
+        return C_Lookup.FindByID(id);
+    end
+
+    -- Multi-statement fallback wrapper
+    C_Legacy.ComputeValue = function(a, b)
+        local x = helper(a);
+        return x + b;
+    end
+
+    -- Constant alias (not a function)
+    OLD_MAX_LIMIT = Constants.Limits.MaxLimit;
+end
+"#;
+    let entries = parse_deprecation_file(source, "Deprecated_12_1_0.lua");
+    let by_name: HashMap<String, DeprecatedEntry> = entries.into_iter().map(|e| (e.name.clone(), e)).collect();
+
+    assert!(!by_name.contains_key("C_LiveSystem.GetBudget"), "in-place shim must not be deprecated");
+    assert!(!by_name.contains_key("helper"), "local helper must not be deprecated");
+
+    let wp = &by_name["C_OldNav.GetWaypoint"];
+    assert!(wp.is_function);
+    assert_eq!(wp.replacement.as_deref(), Some("C_Nav.GetWaypoint"));
+    assert_eq!(wp.since_patch.as_deref(), Some("12.1.0"));
+    assert_eq!(wp.message(), "Deprecated in 12.1.0; use `C_Nav.GetWaypoint` instead.");
+
+    let lookup = &by_name["LegacyLookup"];
+    assert!(lookup.is_function);
+    assert_eq!(lookup.replacement.as_deref(), Some("C_Lookup.FindByID"));
+    assert_eq!(lookup.params.as_deref(), Some(&["id".to_string()][..]));
+
+    let compute = &by_name["C_Legacy.ComputeValue"];
+    assert!(compute.is_function);
+    assert_eq!(compute.replacement, None);
+    assert_eq!(compute.params.as_deref(), Some(&["a".to_string(), "b".to_string()][..]));
+    assert_eq!(compute.message(), "Deprecated in 12.1.0.");
+
+    let constant = &by_name["OLD_MAX_LIMIT"];
+    assert!(!constant.is_function);
+}
+
+#[test]
+fn test_parse_deprecation_file_ignores_unguarded_files() {
+    let source = "OldGlobal = NewGlobal;\nfunction SomeFunc() end\n";
+    assert!(parse_deprecation_file(source, "Regular.lua").is_empty());
+}
+
+#[test]
+fn test_scan_branch_deprecations_respects_toc_flavors_and_live_docs() {
+    let tmp = std::env::temp_dir().join(format!("wowlua_test_deprecations_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let addon = tmp.join("Interface").join("AddOns").join("Blizzard_Deprecated");
+    std::fs::create_dir_all(addon.join("Mainline")).unwrap();
+    std::fs::create_dir_all(addon.join("Classic")).unwrap();
+    std::fs::write(
+        addon.join("Blizzard_Deprecated.toc"),
+        "Classic/Deprecated_1_15_8.lua [AllowLoadGameType classic]\nMainline/Deprecated_12_1_0.lua [AllowLoadGameType mainline]\n",
+    ).unwrap();
+    std::fs::write(
+        addon.join("Classic").join("Deprecated_1_15_8.lua"),
+        "if not GetCVarBool(\"loadDeprecationFallbacks\") then return; end\nClassicLegacy = C_New.ClassicLegacy;\n",
+    ).unwrap();
+    std::fs::write(
+        addon.join("Mainline").join("Deprecated_12_1_0.lua"),
+        "if not GetCVarBool(\"loadDeprecationFallbacks\") then return; end\nRetailLegacy = C_New.RetailLegacy;\nStillLive = function() end\n",
+    ).unwrap();
+
+    let live_doc = HashSet::from_iter(["StillLive".to_string()]);
+    let retail = scan_branch_deprecations(&tmp, crate::flavor::FLAVOR_RETAIL, &live_doc);
+    assert!(retail.contains_key("RetailLegacy"), "retail: {retail:?}");
+    assert!(!retail.contains_key("ClassicLegacy"), "classic file must not load on retail");
+    assert!(!retail.contains_key("StillLive"), "live-documented API must not be deprecated");
+    assert_eq!(retail["RetailLegacy"].deprecated_flavors, crate::flavor::FLAVOR_RETAIL);
+
+    let era = scan_branch_deprecations(&tmp, crate::flavor::FLAVOR_CLASSIC_ERA, &HashSet::default());
+    assert!(era.contains_key("ClassicLegacy"), "era: {era:?}");
+    assert!(!era.contains_key("RetailLegacy"), "mainline file must not load on classic_era");
+    assert_eq!(era["ClassicLegacy"].deprecated_flavors, crate::flavor::FLAVOR_CLASSIC_ERA);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_generate_deprecated_api_stubs_copies_replacement_signature() {
+    let mut docs = BlizzardApiDocs::default();
+    parse_blizzard_api_doc_file(r#"
+local NavDoc =
+{
+	Name = "Nav",
+	Type = "System",
+	Namespace = "C_Nav",
+	Functions =
+	{
+		{
+			Name = "GetWaypoint",
+			Type = "Function",
+			Arguments =
+			{
+				{ Name = "mapID", Type = "number", Nilable = false },
+			},
+			Returns =
+			{
+				{ Name = "x", Type = "number", Nilable = true },
+			},
+		},
+	},
+};
+"#, &mut docs, &BlizzardDocRegexes::new());
+
+    let mut deps = HashMap::default();
+    deps.insert("C_OldNav.GetWaypoint".to_string(), DeprecatedEntry {
+        name: "C_OldNav.GetWaypoint".to_string(),
+        deprecated_flavors: crate::flavor::FLAVOR_RETAIL,
+        replacement: Some("C_Nav.GetWaypoint".to_string()),
+        since_patch: Some("12.1.0".to_string()),
+        params: None,
+        is_function: true,
+    });
+    deps.insert("AlreadyStubbed".to_string(), DeprecatedEntry {
+        name: "AlreadyStubbed".to_string(),
+        deprecated_flavors: crate::flavor::FLAVOR_RETAIL,
+        replacement: None,
+        since_patch: None,
+        params: Some(vec!["a".to_string()]),
+        is_function: true,
+    });
+
+    let existing = HashSet::from_iter(["AlreadyStubbed".to_string()]);
+    let lua = generate_deprecated_api_stubs(&deps, &existing, &docs, &HashSet::default());
+    assert!(lua.contains("C_OldNav = {}"), "lua:\n{lua}");
+    assert!(lua.contains("---@deprecated Deprecated in 12.1.0; use `C_Nav.GetWaypoint` instead."), "lua:\n{lua}");
+    assert!(lua.contains("---@param mapID number"), "lua:\n{lua}");
+    assert!(lua.contains("---@return number? x"), "lua:\n{lua}");
+    assert!(lua.contains("function C_OldNav.GetWaypoint(mapID) end"), "lua:\n{lua}");
+    assert!(!lua.contains("AlreadyStubbed"), "existing stub must not be duplicated:\n{lua}");
 }

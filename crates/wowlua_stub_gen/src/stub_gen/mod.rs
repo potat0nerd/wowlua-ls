@@ -27,6 +27,7 @@ mod tooltip_accessors;
 mod case_insensitive;
 mod client_signatures;
 mod number_text;
+mod deprecations;
 mod orchestrate;
 #[cfg(test)]
 mod tests;
@@ -45,6 +46,7 @@ pub(in crate::stub_gen) use tooltip_accessors::*;
 pub(in crate::stub_gen) use case_insensitive::*;
 pub(in crate::stub_gen) use client_signatures::*;
 pub(in crate::stub_gen) use number_text::*;
+pub(in crate::stub_gen) use deprecations::*;
 pub use orchestrate::regenerate_stubs;
 
 /// Files we generate from wago.tools DB2 data — excluded from dedup scans so that
@@ -54,7 +56,7 @@ const WAGO_GENERATED_FILES: &[&str] = &["GlobalStrings.lua", "GlobalVariables.lu
 /// All generated filenames (wago + wiki/enum/cvar) excluded from dedup scans.
 const ALL_GENERATED_FILES: &[&str] = &[
     "GlobalStrings.lua", "GlobalVariables.lua", "GlobalColors.lua",
-    "Enum.lua", "CVar.lua", "Wiki.lua",
+    "Enum.lua", "CVar.lua", "Wiki.lua", "DeprecatedAPI.lua",
 ];
 
 #[derive(Debug)]
@@ -477,6 +479,26 @@ pub(in crate::stub_gen) struct FactoryClosure {
     mixin_name: String,
 }
 
+/// Kind of a literal constant field in a FrameXML constant/enum table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::stub_gen) enum ConstantFieldKind {
+    Number,
+    String,
+    Boolean,
+}
+
+/// A constant field discovered inside a top-level FrameXML table literal
+/// (e.g. `AuraContainerSortMethod = { Default = 0, ... }`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::stub_gen) struct UtilConstantField {
+    /// Field name (e.g. "Default").
+    name: String,
+    /// Lua literal value (e.g. "0", "\"TOPLEFT\"", "true").
+    value: String,
+    /// Value kind, used to emit `---@enum` when all fields share a uniform enum kind.
+    kind: ConstantFieldKind,
+}
+
 /// A discovered FrameXML utility table or mixin.
 #[derive(Debug, Default)]
 pub(in crate::stub_gen) struct UtilTableInfo {
@@ -484,6 +506,8 @@ pub(in crate::stub_gen) struct UtilTableInfo {
     methods: Vec<UtilMethod>,
     /// Factory closure assignments (GenerateClosure patterns).
     factory_closures: Vec<FactoryClosure>,
+    /// Constant/enum fields from top-level table constructors (`Name = { A = 0, ... }`).
+    constant_fields: Vec<UtilConstantField>,
     /// Whether this table has at least one colon method (=> should be emitted as @class).
     is_mixin: bool,
     /// The mixins the first branch builds this table from, when a later branch's

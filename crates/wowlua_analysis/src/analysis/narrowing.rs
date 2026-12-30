@@ -2514,29 +2514,42 @@ impl<'a> Analysis<'a> {
         self.deferred_class_eq_narrowings.push((sym_side, expr_id, target_scope));
     }
 
-    /// Return the SymbolIndex if `expr` is a single-name identifier resolving in `scope`.
+    /// Return the SymbolIndex if `expr` is a bare single-name identifier (`NameRef`)
+    /// resolving in `scope`. Bracket accesses like `t[k]` also have a single name
+    /// token in `ident.names()` when `k` is a non-name expression, so check the
+    /// syntax kind directly.
     fn as_bare_single_name(expr: &Expression<'_>, analysis: &Analysis<'a>, scope: ScopeIndex) -> Option<SymbolIndex> {
-        if let Expression::Identifier(ident) = expr {
-            let names = ident.names();
-            if names.len() == 1 {
-                return analysis.get_symbol(&SymbolIdentifier::Name(names[0].clone()), scope);
-            }
+        if let Expression::Identifier(ident) = expr
+            && ident.syntax().kind() == SyntaxKind::NameRef
+            && let Some(name) = ident.names().into_iter().next()
+        {
+            return analysis.get_symbol(&SymbolIdentifier::Name(name), scope);
         }
         None
     }
 
     /// True iff `expr` is a pure identifier chain — either a bare `NameRef` or a
-    /// `DotAccess` path like `Foo.Bar.Baz`. The parser normalizes both into
-    /// `Expression::Identifier` (see *Expression lowering — split identifier nodes*
-    /// in CLAUDE.md); `BracketAccess`, `MethodCall`, and `FunctionCall` are separate
-    /// variants and are correctly rejected here.
+    /// `DotAccess` path like `Foo.Bar.Baz`. `Expression::Identifier` also wraps
+    /// `BracketAccess`, `MethodCall`, and prefixed chains (`f().x`), so walk the
+    /// chain and reject anything other than `NameRef` / `DotAccess`.
     ///
     /// Used by `record_class_eq_deferral` to guard against re-lowering a subexpression
-    /// that contains references to the narrowed sibling (e.g. `strlower(name)` where
-    /// `name` was already narrowed by an enclosing `and` chain), which would clobber
-    /// the original `symbol_version_at` binding.
+    /// that contains references to a narrowed sibling (e.g. `t[k]` where `k` was
+    /// already narrowed by an enclosing `and` chain), which would clobber the
+    /// original `symbol_version_at` binding and duplicate index-site checks.
     fn is_pure_identifier_chain(expr: &Expression<'_>) -> bool {
-        matches!(expr, Expression::Identifier(_))
+        let Expression::Identifier(ident) = expr else { return false };
+        let mut node = ident.syntax();
+        loop {
+            match node.kind() {
+                SyntaxKind::NameRef => return true,
+                SyntaxKind::DotAccess => {
+                    let Some(base) = node.children().next() else { return false };
+                    node = base;
+                }
+                _ => return false,
+            }
+        }
     }
 
     /// Resolve the narrowing kind (if any) for a symbol in a given scope.

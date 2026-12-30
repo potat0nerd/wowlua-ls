@@ -416,4 +416,10 @@ mod tests {
         let diags = run("## Interface: 110002\nData.lua [AllowLoadGameType standard, plunderstorm]\n");
         assert!(!diags.iter().any(|d| d.code == "toc-invalid-value"));
     }
+
+    #[test]
+    fn private_saved_variables_header_known() {
+        let diags = run("## Interface: 120001\n## SavedVariables: MyDB\n## PrivateSavedVariables: 1\n");
+        assert!(!diags.iter().any(|d| d.code == "toc-unknown-header"), "diags: {diags:?}");
+    }
 }

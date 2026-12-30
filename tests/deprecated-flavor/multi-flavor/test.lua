@@ -5,7 +5,7 @@
 
 -- Available on every flavor, deprecated only on retail → no `deprecated`
 -- (still live on Classic Era).
-local _name = GetItemInfo("item")
+local _self = BNIsSelf(1)
 
 -- `deprecated` is suppressed (live on Classic Era), but `wrong-flavor-api` is
 -- independent and still fires: GetMerchantItemInfo isn't available on Retail,

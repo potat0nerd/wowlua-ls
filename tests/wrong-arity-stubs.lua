@@ -28,11 +28,11 @@ local linkType, linkData, displayText = LinkUtil.ExtractLink("|Hitem:1|h[x]|h")
 local view = CreateScrollBoxLinearView()
 view:SetPadding(5, 5, 0, 0, 0)
 
--- string.find returns start, end, then a vararg of captures (Ketho's
--- `@return any|nil ... captured` now parses as a variadic return), so
--- destructuring the two captures of a 2-group pattern must not over-assign.
+-- string.find returns start, end, then a vararg of string captures (or nil on
+-- no match), so destructuring the two captures of a 2-group pattern must not
+-- over-assign and types each capture as `string?`.
 local s, e, cap1, cap2 = string.find("ab cd", "(%w+) (%w+)")
---          ^ hover: (local) cap1: any?
+--          ^ hover: (local) cap1: string?
 
 -- `@return <type> ... <name>` (Ketho's vendor vararg form) parses as a variadic
 -- return that fills the remaining destructure slots.

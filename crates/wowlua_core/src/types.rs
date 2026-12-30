@@ -1739,11 +1739,15 @@ pub struct Function {
     pub doc: Option<String>,
     pub deprecated: bool,
     /// Optional guidance text from `@deprecated <message>` (e.g. the replacement
-    /// API). Workspace-authored, display-only — `#[serde(skip)]` keeps it out of
-    /// the stub blob (WoW API stubs carry no deprecation messages), so no
-    /// BLOB_VERSION bump is needed.
-    #[serde(skip)]
+    /// API or patch version). Serialized into the stub blob so auto-generated
+    /// WoW deprecation notices carry their replacement hints.
+    #[serde(default)]
     pub deprecated_message: Option<String>,
+    /// Flavors in which a stub function is deprecated (bitmask; 0 = default
+    /// `DEPRECATION_ORIGIN_FLAVORS` for stubs, or unconditional for workspace
+    /// functions). Serialized into the stub blob.
+    #[serde(default)]
+    pub deprecated_flavors: u8,
     pub nodiscard: bool,
     /// `@noreturn`: a call to this function never comes back (it always
     /// errors), so a block ending in one exits the way a `return` does.
@@ -2280,6 +2284,9 @@ pub struct FieldAssignment {
     /// Written at file level on the class's own table: a static field of the class.
     pub is_static: bool,
     pub is_method_def: bool,
+    /// Written on a value of the class (`inst.f = ...`, `function inst:f()`) rather
+    /// than on the class's own table (`function Class:f()`).
+    pub on_value: bool,
 }
 
 /// A write of an element, `t[k] = v` or `t.k = v`: its operands and their source ranges.

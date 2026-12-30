@@ -6,9 +6,8 @@ local two = MakeFader()
 local own = MakeFader()
 -- ───────────────────────────────────────────────────────────────────────────
 
--- A function assigned to the field takes its parameters from the declared type, and one
--- defined there (`function t.f()`) where the field may go unset. Either leaves the
--- declaration to the class's other values.
+-- A function assigned or defined on the field takes its parameters from the declared
+-- type, leaving the declaration to the class's other values.
 one.OnChange = function(level) print(level) end
 --                                    ^ hover: (param) level: number
 two.OnChange = function(level) print(level) end
@@ -26,7 +25,7 @@ local function inFunction()
 	one.OnChange = function(level) print(level) end
 	--                                    ^ hover: (param) level: number
 	function own.OnChange(level) print(level) end
-	--                                  ^ hover: (param) level: ?
+	--                                  ^ hover: (param) level: number
 	one.OnChange = nil
 	--             ^ diag: field-type-mismatch
 	own.OnChange = nil

@@ -130,3 +130,21 @@ local FrameScriptObject = {}
 ---@return string? name nil for an unnamed object
 ---@secret-aspect ObjectName
 function FrameScriptObject:GetName() end
+
+---Returns nothing for characters without an active specialization (e.g. below level 10).
+---
+---[Documentation](https://warcraft.wiki.gg/wiki/API_C_SpecializationInfo.GetSpecialization)
+---@param isInspect? boolean
+---@param isPet? boolean
+---@param specGroupIndex? number
+---@return number? specializationIndex nil if no specialization is active
+function C_SpecializationInfo.GetSpecialization(isInspect, isPet, specGroupIndex) end
+
+---Deprecated by [C_SpecializationInfo.GetSpecialization](https://warcraft.wiki.gg/wiki/API_C_SpecializationInfo.GetSpecialization)
+---
+---@deprecated Use `C_SpecializationInfo.GetSpecialization` instead.
+---@param isInspect? boolean
+---@param isPet? boolean
+---@param specGroupIndex? number
+---@return number? specializationIndex nil if no specialization is active
+function GetSpecialization(isInspect, isPet, specGroupIndex) end

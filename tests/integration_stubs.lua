@@ -1766,8 +1766,10 @@ stubLine:SetStartPoint("TOPLEFT", "x")
 local classicTalentName, _, _, _, classicTalentRank = GetTalentInfo(2, 3)
 --    ^ hover: (local) classicTalentName: string
 --                                ^ hover: (local) classicTalentRank: number
+--                                                    ^ diag: deprecated
 local retailTalentID = GetTalentInfo(1, 2, 1)
 --    ^ hover: (local) retailTalentID: number
+--                     ^ diag: deprecated
 
 -- The cast bars `TargetFrameMixin:CreateSpellbar` names after their unit frame at runtime.
 local targetSpellBar = TargetFrameSpellBar

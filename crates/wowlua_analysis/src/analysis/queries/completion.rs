@@ -602,7 +602,11 @@ impl AnalysisResult {
             return None;
         }
         let flavor_suppressed = self.ir.is_stub_function(*fi)
-            && crate::flavor::deprecation_suppressed(self.addon_flavors, self.func(*fi).flavors);
+            && crate::flavor::deprecation_suppressed_for(
+                self.addon_flavors,
+                self.func(*fi).flavors,
+                self.func(*fi).deprecated_flavors,
+            );
         (!flavor_suppressed).then(|| vec![lsp_types::CompletionItemTag::DEPRECATED])
     }
 

@@ -41,5 +41,5 @@ end
 function RPChildMulti:DoWork()
     -- _widget should be the union of both concrete types
     local w = self._widget
-    --    ^ hover: (local) w: RPLabel | RPWidget
+    --    ^ hover: (local) w: RPWidget | RPLabel
 end

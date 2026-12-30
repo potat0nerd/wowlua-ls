@@ -600,7 +600,7 @@ impl<'a> Analysis<'a> {
         // assignment) resolved to nothing during the loop and would otherwise
         // keep a stale unknown type. Re-resolve those leftovers now.
         if had_deferred {
-            self.reresolve_unresolved_after_deferred();
+            self.reresolve_unresolved_after_deferred(&mut pending_calls);
         }
         // Calls that waited on a variadic generic's argument the fixpoint and the
         // deferred writes never typed take it as `any` (`Mixin(f, mixin)` →
@@ -611,10 +611,10 @@ impl<'a> Analysis<'a> {
             let mut calls: Vec<ExprId> = std::mem::take(&mut self.variadic_waiting_calls).into_iter().collect();
             calls.sort_by_key(|call| call.val());
             self.reresolve_calls(&calls);
-            self.reresolve_unresolved_after_deferred();
+            self.reresolve_unresolved_after_deferred(&mut pending_calls);
         }
         if self.type_unresolved_writes_as_declared() {
-            self.reresolve_unresolved_after_deferred();
+            self.reresolve_unresolved_after_deferred(&mut pending_calls);
         }
         self.resolve_write_bases();
         self.warm_unresolved_field_reads();
@@ -958,17 +958,22 @@ impl<'a> Analysis<'a> {
         matches!(self.expr(inner), Expr::SymbolRef(..))
     }
 
-    /// Re-resolve symbols whose type stayed unknown through the fixpoint because
-    /// a field they depend on was only added afterward by
+    /// Re-resolve symbols and standalone calls whose type stayed unknown through
+    /// the fixpoint because a field they depend on was only added afterward by
     /// `resolve_deferred_field_assignments` / `resolve_deep_field_injections`.
     ///
-    /// Only symbols that still lack a `resolved_type` are touched, so this never
-    /// downgrades an already-resolved type. A few passes collapse short alias
-    /// chains (`local A = Enum.Thing; local B = A.x`); the loop exits as soon as
-    /// a pass makes no progress.
-    fn reresolve_unresolved_after_deferred(&mut self) {
+    /// Only symbols that still lack a `resolved_type` and standalone calls still
+    /// in `pending_calls` (whose callee had not resolved to a non-`any` type) are
+    /// touched, so this never downgrades an already-resolved type. A few passes
+    /// collapse short alias chains (`local A = Enum.Thing; local B = A.x`) and
+    /// resolve standalone calls (e.g. `if A:IsReady() then`) so their cross-file
+    /// return overlays and call-site diagnostics are populated.
+    fn reresolve_unresolved_after_deferred(&mut self, pending_calls: &mut Vec<ExprId>) {
         const MAX_PASSES: usize = 8;
         for _ in 0..MAX_PASSES {
+            if self.resolve_work_spent() {
+                break;
+            }
             self.resolve_pass += 1;
             let pending: Vec<(SymbolIndex, usize)> = self.ir.symbols.iter().enumerate()
                 .flat_map(|(si, sym)| {
@@ -977,7 +982,7 @@ impl<'a> Analysis<'a> {
                         .map(move |(vi, _)| (SymbolIndex(si), vi))
                 })
                 .collect();
-            if pending.is_empty() {
+            if pending.is_empty() && pending_calls.is_empty() {
                 break;
             }
             let mut progressed = false;
@@ -993,6 +998,25 @@ impl<'a> Analysis<'a> {
                     progressed = true;
                 }
             }
+            pending_calls.retain(|&expr_id| {
+                let Expr::FunctionCall { func, .. } = *self.expr(expr_id) else { return false };
+                if matches!(self.resolved_expr_cache.get(func.val()), Some(Some(ValueType::Any)))
+                    && let Some(slot) = self.resolved_expr_cache.get_mut(func.val())
+                {
+                    *slot = None;
+                }
+                match self.resolve_expr(func) {
+                    Some(ValueType::Any) | None => true,
+                    Some(_) => {
+                        if let Some(slot) = self.resolved_expr_cache.get_mut(expr_id.val()) {
+                            *slot = None;
+                        }
+                        self.resolve_expr(expr_id);
+                        progressed = true;
+                        false
+                    }
+                }
+            });
             if !progressed {
                 break;
             }
@@ -4987,6 +5011,7 @@ impl<'a> Analysis<'a> {
             }
             Expr::BranchMerge(exprs) => {
                 let exprs = exprs.clone();
+                let is_upvalue_merge = self.ir.upvalue_merges.contains(&expr_id);
                 let mut types: Vec<ValueType> = Vec::new();
                 let mut has_any = false;
                 let mut has_none = false;
@@ -5014,6 +5039,14 @@ impl<'a> Analysis<'a> {
                         // else of `if type(x) == "number"` on a `number`) is a
                         // path that can't happen, not an unknown value: skip it.
                         None if self.narrowing_emptied(eid) => {}
+                        // An uninitialized `local x` along an unassigned control-flow
+                        // branch holds `nil` at runtime (`local x; if cond then x = 1 end`).
+                        // Upvalue entry merges deliberately omit `nil` for uninitialized
+                        // declarations (`upvalues.rs`), so only inject `nil` for control-flow
+                        // merges.
+                        None if !is_upvalue_merge && self.is_uninitialized_local_branch(eid) => {
+                            types.push(ValueType::Nil);
+                        }
                         None => { has_none = true; }
                     }
                 }
@@ -5024,8 +5057,7 @@ impl<'a> Analysis<'a> {
                     // merges writes from all over the file, which often resolve
                     // later: it waits for them, as an `any` would stick to its
                     // readers.
-                    let waits = self.ir.upvalue_merges.contains(&expr_id);
-                    if has_any || (has_none && !waits) { Some(ValueType::Any) } else { None }
+                    if has_any || (has_none && !is_upvalue_merge) { Some(ValueType::Any) } else { None }
                 } else if (has_none || (has_any && self.any_branches_settled)) && types.iter().all(|t| matches!(t, ValueType::Nil)) {
                     // All resolved branches contribute only Nil (typically
                     // the implicit-else path from `local x = nil; if cond
@@ -5073,6 +5105,11 @@ impl<'a> Analysis<'a> {
                 } else if op == Operator::Or
                     && lhs_type.as_ref().is_some_and(|t| t.is_guaranteed_truthy())
                     && self.guards_missing_element(lhs)
+                {
+                    lhs_type.map(|t| ValueType::union(t, ValueType::Nil))
+                } else if op == Operator::And
+                    && lhs_type.as_ref().is_some_and(|t| t.is_guaranteed_truthy())
+                    && self.may_miss_element(lhs)
                 {
                     lhs_type.map(|t| ValueType::union(t, ValueType::Nil))
                 } else {
@@ -5203,6 +5240,15 @@ impl<'a> Analysis<'a> {
 
     /// Whether `expr` is `t[k] and x`, of an element that may be missing though its type
     /// doesn't say so: `t[k] and x or y` is `y` then (`t[k] and true or false`).
+    /// Whether `eid` directly reads an uninitialized, unannotated `local`
+    /// declaration (`local x`) whose runtime value is `nil`.
+    fn is_uninitialized_local_branch(&self, eid: ExprId) -> bool {
+        let Expr::SymbolRef(sym, ver) = *self.ir.expr(self.ir.ungrouped(eid)) else {
+            return false;
+        };
+        !sym.is_external() && self.ir.uninitialized_locals.contains(&(sym, ver))
+    }
+
     fn guards_missing_element(&mut self, expr: ExprId) -> bool {
         let Expr::BinaryOp { op: Operator::And, lhs, .. } = *self.expr(self.ir.ungrouped(expr)) else { return false };
         self.may_miss_element(lhs)
@@ -5969,6 +6015,12 @@ impl<'a> Analysis<'a> {
             for &idx in &table_indices {
                 let parents = self.table(idx).parent_classes.clone();
                 for &parent_idx in &parents {
+                    // An undeclared file-local overlay write on a built-in stub class
+                    // (e.g. `frame.tag = ...` on a local `Frame`) belongs to that frame
+                    // instance, not to unrelated subclasses inheriting `Frame`.
+                    if self.ir.is_stub_overlay_only_field(parent_idx, field) {
+                        continue;
+                    }
                     if let Some(fi) = self.ir.get_field(parent_idx, field) {
                         // The child *has* this field (it resolved to a placeholder
                         // above, so it's present), so an optional *parent* declaration
@@ -6032,6 +6084,9 @@ impl<'a> Analysis<'a> {
             for &idx in &table_indices {
                 let parents = self.table(idx).parent_classes.clone();
                 for &parent_idx in &parents {
+                    if self.ir.is_stub_overlay_only_field(parent_idx, field) {
+                        continue;
+                    }
                     if let Some(fi) = self.ir.get_field(parent_idx, field) {
                         if let Some(ref ann_vt) = fi.annotation {
                             if !parent_field_types.contains(ann_vt) {
@@ -6133,15 +6188,17 @@ impl<'a> Analysis<'a> {
                     // produces redundant `table | table | ...`) and works correctly
                     // for named classes where all-field union is nonsensical.
                     let literals = self.literal_keys(key);
-                    // The table is taken to be designed for these keys — access is
-                    // non-nil.
                     let mut field_types: Vec<ValueType> = Vec::new();
                     let mut names_field = false;
+                    let mut has_missing_key = false;
                     for lit in &literals.names {
                         if idx.is_external() {
                             self.fetch_cross_file_field(*idx, lit);
                         }
-                        let Some(fi) = self.get_field(*idx, lit).cloned() else { continue };
+                        let Some(fi) = self.get_field(*idx, lit).cloned() else {
+                            has_missing_key = true;
+                            continue;
+                        };
                         names_field = true;
                         if let Some(vt) = fi.annotation.or_else(|| self.resolve_expr(fi.expr))
                             && !self.is_structurally_duplicate_type(&field_types, &vt)
@@ -6150,6 +6207,14 @@ impl<'a> Analysis<'a> {
                         }
                     }
                     if names_field {
+                        // A local anonymous table literal has a closed key set, so any
+                        // string literal in the key union that is absent from the table
+                        // evaluates to `nil` at runtime. Named/external classes stay
+                        // non-nil since fields may come from elsewhere.
+                        let is_closed_literal = !idx.is_external() && self.table(*idx).class_name.is_none();
+                        if has_missing_key && is_closed_literal && !field_types.is_empty() && !field_types.contains(&ValueType::Nil) {
+                            field_types.push(ValueType::Nil);
+                        }
                         return (!field_types.is_empty()).then(|| ValueType::make_union(field_types));
                     }
                     // A key the table lacks goes to its metatable's `__index`

@@ -4349,6 +4349,15 @@ fn saved_variables_keep_root_config() {
 }
 
 #[test]
+fn private_saved_variables() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/private-saved-variables/main.lua",
+        with_stubs: true,
+        scan_dir: Some("tests/private-saved-variables"),
+    });
+}
+
+#[test]
 fn unused_vararg() {
     run_annotation_tests(&TestConfig {
         lua_file: "tests/unused-vararg/test.lua",
@@ -4708,6 +4717,15 @@ fn flavor_filter_forever_config() {
 fn deprecated_flavor_retail_config() {
     run_annotation_tests(&TestConfig {
         lua_file: "tests/deprecated-flavor/retail-config/test.lua",
+        with_stubs: true,
+        scan_dir: None,
+    });
+}
+
+#[test]
+fn deprecated_flavor_ptr_config() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/deprecated-flavor/ptr-config/test.lua",
         with_stubs: true,
         scan_dir: None,
     });
@@ -10843,5 +10861,29 @@ fn event_dispatch_inference() {
         lua_file: "tests/event-dispatch-inference/user.lua",
         with_stubs: true,
         scan_dir: Some("tests/event-dispatch-inference"),
+    });
+}
+
+/// Regression tests covering narrowing, root-class `@field` override inheritance,
+/// `if`/`else` union order, uninitialized nilability, closed-record union keys,
+/// stub overlay isolation, spaced generic annotations, `and` may-miss nilability,
+/// sequential `TableShape` writes, FrameXML enum stubs, signature overrides, and
+/// cross-file generic exports / deferred calls / chained deferred table fields.
+#[test]
+fn type_inference_regressions() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/type-inference-regressions/local_inference.lua",
+        with_stubs: true,
+        scan_dir: None,
+    });
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/type-inference-regressions/stubs_regressions.lua",
+        with_stubs: true,
+        scan_dir: None,
+    });
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/type-inference-regressions/crossfile/user.lua",
+        with_stubs: true,
+        scan_dir: Some("tests/type-inference-regressions/crossfile"),
     });
 }

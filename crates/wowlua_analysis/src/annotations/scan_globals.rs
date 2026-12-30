@@ -1370,7 +1370,7 @@ impl CtorEntryScan<'_> {
             name: owner.to_string(),
             kind: ExternalGlobalKind::TableField(path.to_vec(), field, kind),
             params: Vec::new(), returns, return_names: Vec::new(), return_descriptions: Vec::new(), overloads: Vec::new(),
-            doc: None, deprecated: false, deprecated_message: None, nodiscard: false, noreturn: false, constructor: false,
+            doc: None, deprecated: false, deprecated_message: None, deprecated_flavors: 0, nodiscard: false, noreturn: false, constructor: false,
             visibility, generics: Vec::new(),
             defclass: None, defclass_parent: None, source_path: self.owned_path.map(Path::to_path_buf),
             def_start: key.0, def_end: key.1,
@@ -1566,6 +1566,7 @@ fn build_func_external(
         doc: annotations.doc,
         deprecated: annotations.deprecated,
         deprecated_message: annotations.deprecated_message,
+        deprecated_flavors: 0,
         nodiscard: annotations.nodiscard,
         noreturn: annotations.noreturn,
         constructor: annotations.constructor,
@@ -2535,16 +2536,23 @@ pub fn scan_file_globals_with_synth(
                             let range = assign.syntax().text_range();
                             let effective = unwrap_logical_chain(exprs[0]);
                             // A bare global assigned a function literal
-                            // (`X = function() ... end`) is a global function.
-                            // Emit it as a real Function (with params/returns
-                            // harvested from the literal) so it routes through
-                            // the function-registration pass, which runs before
+                            // (`X = function() ... end`) or a local function
+                            // (`X = fn`, `_G.X = fn`) is a global function.
+                            // Emit it as a real Function (with params/returns/generics
+                            // harvested from it) so it routes through the
+                            // function-registration pass, which runs before
                             // the variable pass and therefore wins over a
                             // same-named `X = nil` — the FrameXML idiom
                             // `X = nil; do X = function() end end` that otherwise
                             // leaves the global typed `nil` (false `cannot-call`).
-                            if let Expression::Function(fd) = &effective {
-                                let base = build_func_external(fd, assign.syntax(), false, owned_path.as_deref());
+                            let is_assigned_fn = matches!(&effective, Expression::Function(_))
+                                || named_value(&effective).is_some_and(|ident| matches!(
+                                    ident.names().as_slice(),
+                                    [local] if local_at(local, u32::from(range.start()))
+                                ));
+                            if is_assigned_fn
+                                && let Some(base) = assigned_function(assign, effective, &local_function_sigs, owned_path.as_deref())
+                            {
                                 globals.push(ExternalGlobal { name: names[0].clone(), ..base });
                                 continue;
                             }
@@ -2691,7 +2699,7 @@ pub fn scan_file_globals_with_synth(
                             globals.push(ExternalGlobal {
                                 name: names[0].clone(), kind,
                                 params: Vec::new(), returns, return_names: Vec::new(), return_descriptions: Vec::new(), overloads: Vec::new(),
-                                doc: None, deprecated: false, deprecated_message: None, nodiscard: false, noreturn: false, constructor: false,
+                                doc: None, deprecated: false, deprecated_message: None, deprecated_flavors: 0, nodiscard: false, noreturn: false, constructor: false,
                                 visibility: Visibility::Public, generics: Vec::new(),
                                 defclass: None, defclass_parent: None, source_path: owned_path.clone(),
                                 def_start: def_s, def_end: def_e,
@@ -2953,7 +2961,7 @@ pub fn scan_file_globals_with_synth(
                                 name: canonical_name,
                                 kind: ExternalGlobalKind::TableField(intermediates, field_name.clone(), value_kind),
                                 params: Vec::new(), returns, return_names: Vec::new(), return_descriptions: Vec::new(), overloads: Vec::new(),
-                                doc: annotations.doc, deprecated: false, deprecated_message: None, nodiscard: false, noreturn: false, constructor: false,
+                                doc: annotations.doc, deprecated: false, deprecated_message: None, deprecated_flavors: 0, nodiscard: false, noreturn: false, constructor: false,
                                 visibility: field_visibility, generics: Vec::new(),
                                 defclass: None, defclass_parent: None, source_path: owned_path.clone(),
                                 def_start: u32::from(range.start()), def_end: u32::from(range.end()),
@@ -3281,7 +3289,7 @@ pub fn scan_file_globals_with_synth(
                     name: name.clone(),
                     kind,
                     params: Vec::new(), returns: Vec::new(), return_names: Vec::new(), return_descriptions: Vec::new(), overloads: Vec::new(),
-                    doc: None, deprecated: false, deprecated_message: None, nodiscard: false, noreturn: false, constructor: false,
+                    doc: None, deprecated: false, deprecated_message: None, deprecated_flavors: 0, nodiscard: false, noreturn: false, constructor: false,
                     visibility: Visibility::Public, generics: Vec::new(),
                     defclass: None, defclass_parent: None, source_path: owned_path.clone(),
                     def_start: def_s, def_end: def_e,
@@ -3513,7 +3521,7 @@ pub fn scan_file_globals_with_synth(
                 name: canonical_name,
                 kind: ExternalGlobalKind::TableField(intermediates, field_name, field_value_kind),
                 params: Vec::new(), returns, return_names: Vec::new(), return_descriptions: Vec::new(), overloads: Vec::new(),
-                doc: None, deprecated: false, deprecated_message: None, nodiscard: false, noreturn: false, constructor: false,
+                doc: None, deprecated: false, deprecated_message: None, deprecated_flavors: 0, nodiscard: false, noreturn: false, constructor: false,
                 visibility: Visibility::Public, generics: Vec::new(),
                 defclass: None, defclass_parent: None, source_path: owned_path.clone(),
                 def_start: u32::from(range.start()), def_end: u32::from(range.end()),
@@ -4109,6 +4117,7 @@ pub fn scan_created_globals(
                 doc: None,
                 deprecated: false,
                 deprecated_message: None,
+                deprecated_flavors: 0,
                 nodiscard: false,
                 noreturn: false,
                 constructor: false,

@@ -203,6 +203,13 @@ pub static TOC_FIELD_CATALOG: &[TocFieldDef] = &[
         value_kind: TocValueKind::BooleanLike,
         aliases: &[],
     },
+    TocFieldDef {
+        name: "PrivateSavedVariables",
+        doc: "If set to `1`, the addon's `SavedVariables` and `SavedVariablesPerCharacter` are loaded into the addon's private namespace table (`local _, ns = ...`) instead of `_G`.",
+        required: false,
+        value_kind: TocValueKind::BooleanLike,
+        aliases: &[],
+    },
 ];
 
 /// Known values for the `AllowLoadGameType` / `ExcludeLoadGameType` headers and

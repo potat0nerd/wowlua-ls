@@ -12,5 +12,5 @@
 local _anchor = 1
 --    ^ hover: (local) _anchor: number = 1
 
-local _name = GetItemInfo("item")
+local _self = BNIsSelf(1)
 local _a, _b = GetMerchantItemInfo(1)

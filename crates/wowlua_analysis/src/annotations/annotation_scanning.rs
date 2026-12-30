@@ -351,11 +351,12 @@ pub struct ExternalGlobal {
     pub overloads: Vec<OverloadSig>,
     pub doc: Option<String>,
     pub deprecated: bool,
-    /// Optional guidance text from `@deprecated <message>`. Workspace-only and
-    /// display-only — `#[serde(skip)]` keeps it out of the stub blob (WoW API
-    /// stubs carry no deprecation messages), so no `BLOB_VERSION` bump is needed.
+    /// Optional guidance text from `@deprecated <message>`.
     #[serde(skip)]
     pub deprecated_message: Option<String>,
+    /// Flavors in which a stub function is deprecated (bitmask; 0 = default).
+    #[serde(skip)]
+    pub deprecated_flavors: u8,
     pub nodiscard: bool,
     /// `@noreturn`: calls to the function never return.
     pub noreturn: bool,
@@ -629,6 +630,7 @@ impl ExternalGlobal {
             doc: None,
             deprecated: false,
             deprecated_message: None,
+            deprecated_flavors: 0,
             nodiscard: false,
             noreturn: false,
             constructor: false,
@@ -1773,7 +1775,7 @@ pub fn scan_method_funcall_self_fields(
                 },
             ),
             params: Vec::new(), returns: Vec::new(), return_names: Vec::new(), return_descriptions: Vec::new(),
-            overloads: Vec::new(), doc: None, deprecated: false, deprecated_message: None, nodiscard: false, noreturn: false,
+            overloads: Vec::new(), doc: None, deprecated: false, deprecated_message: None, deprecated_flavors: 0, nodiscard: false, noreturn: false,
             constructor: false, visibility: vis,
             generics: Vec::new(), defclass: None, defclass_parent: None,
             source_path: source_path.clone(),

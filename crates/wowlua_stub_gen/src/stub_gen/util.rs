@@ -63,17 +63,20 @@ pub(in crate::stub_gen) fn get_existing_names_impl(stubs_dir: &Path, exclude_fil
     let func_re = regex_lite::Regex::new(r"(?m)^function ([\w.]+)").unwrap();
     let assign_re = regex_lite::Regex::new(r"(?m)^(\w+)\s*=").unwrap();
     let class_re = regex_lite::Regex::new(r"---@class\s+(\w+)").unwrap();
+    let alias_re = regex_lite::Regex::new(r"---@alias\s+(\w+)").unwrap();
     let mut existing = HashSet::default();
-    collect_names_recursive(stubs_dir, &func_re, &assign_re, &class_re, exclude_files, skip_annotated, &mut existing);
+    collect_names_recursive(stubs_dir, &func_re, &assign_re, &class_re, &alias_re, exclude_files, skip_annotated, &mut existing);
     existing
 }
 
 
+#[allow(clippy::too_many_arguments)]
 pub(in crate::stub_gen) fn collect_names_recursive(
     dir: &Path,
     func_re: &regex_lite::Regex,
     assign_re: &regex_lite::Regex,
     class_re: &regex_lite::Regex,
+    alias_re: &regex_lite::Regex,
     exclude_files: &[&str],
     skip_annotated: bool,
     out: &mut HashSet<String>,
@@ -85,7 +88,7 @@ pub(in crate::stub_gen) fn collect_names_recursive(
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            collect_names_recursive(&path, func_re, assign_re, class_re, exclude_files, skip_annotated, out);
+            collect_names_recursive(&path, func_re, assign_re, class_re, alias_re, exclude_files, skip_annotated, out);
         } else if path.extension().is_some_and(|e| e == "lua") {
             if let Some(fname) = path.file_name().and_then(|n| n.to_str()) {
                 if exclude_files.contains(&fname) {
@@ -104,6 +107,9 @@ pub(in crate::stub_gen) fn collect_names_recursive(
                     out.insert(c.get(1).unwrap().as_str().to_string());
                 }
                 for c in class_re.captures_iter(&content) {
+                    out.insert(c.get(1).unwrap().as_str().to_string());
+                }
+                for c in alias_re.captures_iter(&content) {
                     out.insert(c.get(1).unwrap().as_str().to_string());
                 }
             }

@@ -128,10 +128,11 @@ function Other.Static(self, value)
     --           ^ hover: (field) function OvpOther.Static(self, value)
 end
 
--- The class declares the method itself.
+-- The class declares the method itself (`@field onHide fun(self: OvpOther, reason: number)`),
+-- so its own `@field` types `reason` rather than the parent's `string`.
 function Other:onHide(reason)
     local r = reason
-    --        ^ hover: (param) reason: ?
+    --        ^ hover: (param) reason: number
 end
 
 -- An `@overload` is a signature of its own.

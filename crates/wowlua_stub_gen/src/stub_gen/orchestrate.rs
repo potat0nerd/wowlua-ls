@@ -25,6 +25,7 @@ impl ScannedStubs {
         paths: &[PathBuf],
         override_set: &HashSet<PathBuf>,
         flavor_map: &HashMap<String, u8>,
+        deprecations: &HashMap<String, DeprecatedEntry>,
         source_errors: &mut Vec<String>,
     ) -> Self {
         let scan_result = crate::lsp::scan_paths_with_overrides(paths, override_set, None, &crate::annotations::StubScanIndex::default(), &crate::annotations::CreatesGlobalMap::default());
@@ -37,6 +38,10 @@ impl ScannedStubs {
 
         // Apply flavor bitmask data derived from BlizzardInterfaceResources branch diffs
         apply_flavor_data(&mut globals, flavor_map);
+
+        // Apply per-flavor deprecation flags and replacement messages harvested from
+        // wow-ui-source `loadDeprecationFallbacks` files.
+        apply_deprecation_data(&mut globals, deprecations);
 
         // Filter out addon-namespace globals from FrameXML files — those are
         // FrameXML-internal and should not leak into user addon namespaces — and the
@@ -307,6 +312,9 @@ pub fn regenerate_stubs() {
         source_errors.push(format!("BlizzardInterfaceResources {resource}: empty (fetch failed)"));
     }
     let mut classic_diff = branch_data.classic_diff;
+    // Snapshot retail's own documented functions before PTR additions are merged in,
+    // so live-branch deprecation scanning only skips APIs live on retail.
+    let retail_documented_funcs = documented_functions(&blizzard_docs);
     // From here on the docs describe the PTR's additions too, which get their stubs from
     // them rather than from the wiki.
     if let Some(ptr_docs) = ptr_docs {
@@ -581,6 +589,33 @@ pub fn regenerate_stubs() {
     // Step 4b0a: Widen Ketho's functions to the arguments and returns other clients have,
     // before the secret-value annotations below, which cover the added returns too.
     let classic_docs: Vec<BlizzardApiDocs> = classic_ui_dirs.iter().map(|dir| parse_blizzard_api_docs(dir)).collect();
+    // Collect per-flavor deprecations from every wow-ui-source branch's
+    // `loadDeprecationFallbacks` files (retail first so retail metadata wins).
+    let deprecations = {
+        let mut branch_maps = Vec::new();
+        if has_retail_ui {
+            let retail_flavor = crate::flavor::FLAVOR_RETAIL
+                | if ptr_ahead.is_none() { crate::flavor::FLAVOR_PTR } else { 0 };
+            branch_maps.push(scan_branch_deprecations(&retail_ui_dir, retail_flavor, &retail_documented_funcs));
+        }
+        // Scan PTR before classic branches so PTR-only deprecations carry PTR metadata.
+        let mut other_branches: Vec<(&Path, u8, &BlizzardApiDocs)> = classic_ui_dirs.iter()
+            .zip(branch_flavors.iter().copied())
+            .zip(&classic_docs)
+            .map(|((dir, flavor), docs)| (dir.as_path(), flavor, docs))
+            .collect();
+        other_branches.sort_by_key(|&(_, flavor, _)| if flavor == crate::flavor::FLAVOR_PTR { 0u8 } else { 1u8 });
+        for (dir, flavor, docs) in other_branches {
+            let live_doc = documented_functions(docs);
+            branch_maps.push(scan_branch_deprecations(dir, flavor, &live_doc));
+        }
+        let merged = merge_branch_deprecations(branch_maps);
+        log::info!("  Discovered {} deprecated API(s) from loadDeprecationFallbacks files", merged.len());
+        if has_retail_ui && merged.is_empty() {
+            source_errors.push("Deprecations: 0 discovered from wow-ui-source loadDeprecationFallbacks files".to_string());
+        }
+        merged
+    };
     let mut client_docs = vec![(crate::flavor::FLAVOR_RETAIL, &blizzard_docs)];
     client_docs.extend(branch_flavors.iter().copied().zip(&classic_docs));
     let client_signatures = client_signatures(&client_docs, &branch_data.flavor_map, &wiki_pages, &known_enum_names);
@@ -746,6 +781,22 @@ pub fn regenerate_stubs() {
     }
     std::fs::write(gen_dir.join("BlizzardAPI.lua"), &blizzard_api_lua).unwrap();
 
+    // Generate stubs for deprecated fallback functions not already declared in
+    // vendor, override, or generated files so calling them produces `deprecated`
+    // rather than `undefined-global` / `undefined-field`.
+    let mut defined_for_deprecated = existing_for_dedup.clone();
+    defined_for_deprecated.extend(wiki_names_filtered.iter().cloned());
+    defined_for_deprecated.extend(classic_diff.missing.iter().cloned());
+    defined_for_deprecated.extend(fxml_generated_names.iter().cloned());
+    defined_for_deprecated.extend(documented_functions(&blizzard_docs));
+    let deprecated_api_lua = generate_deprecated_api_stubs(
+        &deprecations,
+        &defined_for_deprecated,
+        &blizzard_docs,
+        &known_enum_names,
+    );
+    std::fs::write(gen_dir.join("DeprecatedAPI.lua"), &deprecated_api_lua).unwrap();
+
     let blizzard_structures_lua = generate_blizzard_structure_stubs(&blizzard_docs, &existing_for_dedup, &known_enum_names);
     std::fs::write(gen_dir.join("BlizzardStructures.lua"), &blizzard_structures_lua).unwrap();
 
@@ -888,7 +939,7 @@ pub fn regenerate_stubs() {
     let mut paths = collect_stub_scan_paths(&vendor_dirs, &gen_dir, &overrides_dir, &override_stems, &mut override_set);
 
     phase!("write generated stubs + enum/constants merge");
-    let mut stubs = ScannedStubs::scan(&paths, &override_set, &branch_data.flavor_map, &mut source_errors);
+    let mut stubs = ScannedStubs::scan(&paths, &override_set, &branch_data.flavor_map, &deprecations, &mut source_errors);
     phase!("scan_paths_with_overrides (pass 1)");
 
     // Step 6: Build PreResolvedGlobals (Pass 1 — used for FrameXML return type inference)
@@ -926,7 +977,7 @@ pub fn regenerate_stubs() {
             |inferred_returns_lua| {
                 std::fs::write(&inferred_returns_path, inferred_returns_lua).unwrap();
                 let paths = collect_stub_scan_paths(&vendor_dirs, &gen_dir, &overrides_dir, &override_stems, &mut override_set);
-                std::sync::Arc::new(ScannedStubs::scan(&paths, &override_set, &branch_data.flavor_map, &mut source_errors).build())
+                std::sync::Arc::new(ScannedStubs::scan(&paths, &override_set, &branch_data.flavor_map, &deprecations, &mut source_errors).build())
             },
         );
         log::info!("  Inferred return types for {} functions", inferred.len());
@@ -959,7 +1010,7 @@ pub fn regenerate_stubs() {
         // Pass 2: re-scan all stubs (including InferredReturns/InferredFields) and rebuild.
         log::info!("Re-scanning stubs with inferred returns (pass 2)...");
         paths = collect_stub_scan_paths(&vendor_dirs, &gen_dir, &overrides_dir, &override_stems, &mut override_set);
-        stubs = ScannedStubs::scan(&paths, &override_set, &branch_data.flavor_map, &mut source_errors);
+        stubs = ScannedStubs::scan(&paths, &override_set, &branch_data.flavor_map, &deprecations, &mut source_errors);
         phase!("scan_paths_with_overrides (pass 2)");
 
         log::info!("Building PreResolvedGlobals (pass 2)...");

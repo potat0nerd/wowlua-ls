@@ -303,6 +303,8 @@ struct StackEntry {
     onload: bool,
     /// An element whose text is a script ([`is_script_element`]).
     script: bool,
+    /// A `<Binding>` element whose script calls addon global entry points.
+    binding: bool,
 }
 
 /// A reader over an XML file's text. A bare `&` is text: reading it as an error
@@ -314,9 +316,11 @@ fn xml_reader(text: &str) -> quick_xml::Reader<&[u8]> {
 }
 
 /// Extract an attribute value from a quick-xml `BytesStart` event.
+/// WoW's XML parser matches attribute names case-insensitively (e.g. `Mixin=`
+/// and `mixin=` both apply mixins).
 fn get_attr(e: &quick_xml::events::BytesStart<'_>, name: &[u8]) -> Option<String> {
     e.attributes().flatten().find_map(|a| {
-        if a.key.as_ref() == name {
+        if a.key.as_ref().eq_ignore_ascii_case(name) {
             String::from_utf8(a.value.to_vec()).ok()
         } else {
             None
@@ -537,6 +541,75 @@ fn scan_handler_text(text: &str, ctx: &mut ScanContext) {
     }
     if ctx.stack.last().is_some_and(|entry| entry.script) && !text.trim().is_empty() {
         ctx.calls.record_script(text);
+        if ctx.stack.last().is_some_and(|entry| entry.binding) {
+            record_binding_globals(text, &mut ctx.xml_bound_names);
+        }
+    }
+}
+
+/// Record global names invoked from a `<Binding>` script body (`MyAddon_Toggle()`,
+/// `_G.MyAddon_Toggle()`, `MyAddon:Toggle()`, `MyAddon.Toggle()`) so defining
+/// those required global entry points in Lua does not trigger `create-global`.
+fn record_binding_globals(text: &str, xml_bound_names: &mut HashSet<String>) {
+    use crate::ast::{ForInLoop, FunctionCall, FunctionDefinition, LocalAssign};
+    let tree = crate::syntax::parser::parse(text);
+    let root = crate::syntax::SyntaxNode::new_root(&tree);
+    let mut locals: HashSet<String> = HashSet::default();
+    for node in root.descendants() {
+        match node.kind() {
+            SyntaxKind::LocalAssignStatement => {
+                if let Some(assign) = LocalAssign::cast(node)
+                    && let Some(names) = assign.name_list()
+                {
+                    locals.extend(names.names());
+                }
+            }
+            SyntaxKind::FunctionDefinition => {
+                if let Some(func) = FunctionDefinition::cast(node)
+                    && func.is_local()
+                    && let Some(name) = func.name()
+                {
+                    locals.insert(name);
+                }
+            }
+            SyntaxKind::ForInLoop => {
+                if let Some(loop_node) = ForInLoop::cast(node)
+                    && let Some(names) = loop_node.name_list()
+                {
+                    locals.extend(names.names());
+                }
+            }
+            SyntaxKind::ForCountLoop => {
+                for child in node.children_with_tokens() {
+                    if let crate::syntax::NodeOrToken::Token(t) = child
+                        && t.kind() == SyntaxKind::Name
+                    {
+                        locals.insert(t.text().to_string());
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for node in root.descendants() {
+        let Some(call) = FunctionCall::cast(node) else { continue };
+        let Some(ident) = call.identifier() else { continue };
+        if ident.has_prefix_expr_base() {
+            continue;
+        }
+        let names = ident.names();
+        let target = if names.len() >= 2 && names[0] == "_G" {
+            Some(names[1].as_str())
+        } else {
+            names.first().map(String::as_str)
+        };
+        if let Some(name) = target
+            && !locals.contains(name)
+            && is_valid_global_name(name)
+        {
+            xml_bound_names.insert(name.to_string());
+        }
     }
 }
 
@@ -628,6 +701,7 @@ fn process_open_tag(
                 frame: None,
                 onload: tag_name == "OnLoad",
                 script: is_script_element(tag_name),
+                binding: tag_name == "Binding",
             });
         }
     }
@@ -724,6 +798,7 @@ fn handle_frame_element(
         frame: Some(frame_ctx),
         onload: false,
         script: false,
+        binding: false,
     });
 }
 
@@ -1442,6 +1517,7 @@ fn finalize_frame(mut ctx: FrameContext, path: &Path, scan: &mut ScanContext) {
             doc: None,
             deprecated: false,
             deprecated_message: None,
+            deprecated_flavors: 0,
             nodiscard: false,
             noreturn: false,
             constructor: false,
@@ -1517,6 +1593,7 @@ fn finalize_frame(mut ctx: FrameContext, path: &Path, scan: &mut ScanContext) {
             doc: None,
             deprecated: false,
             deprecated_message: None,
+            deprecated_flavors: 0,
             nodiscard: false,
             noreturn: false,
             constructor: false,
@@ -2555,5 +2632,44 @@ mod tests {
         "#);
         assert!(r.xml_bound_names.contains("Valid_Handler"));
         assert!(!r.xml_bound_names.contains("!invalid"));
+    }
+
+    #[test]
+    fn xml_attributes_matched_case_insensitively() {
+        let r = scan(r#"
+            <Ui>
+                <Frame Name="CaseFrame" Virtual="true" Mixin="CaseMixin" Inherits="BackdropTemplate">
+                    <Frames>
+                        <Button ParentKey="CloseBtn" />
+                    </Frames>
+                </Frame>
+            </Ui>
+        "#);
+        let cls = r.classes.iter().find(|c| c.name == "CaseFrame").expect("CaseFrame class");
+        assert!(cls.parents.iter().any(|p| p == "CaseMixin"), "parents: {:?}", cls.parents);
+        assert!(cls.parents.iter().any(|p| p == "BackdropTemplate"), "parents: {:?}", cls.parents);
+        assert!(cls.fields.iter().any(|f| f.0 == "CloseBtn"), "fields: {:?}", cls.fields);
+        assert!(r.xml_bound_names.contains("CaseMixin"));
+    }
+
+    #[test]
+    fn xml_bound_names_collects_binding_script_globals() {
+        let r = scan(r#"
+            <Bindings>
+                <Binding name="TEST_TOGGLE" header="TEST_HDR">
+                    local helper = 1
+                    helper()
+                    MyAddon_Toggle()
+                    _G.MyAddon_Reset()
+                    MyAddonTable:OpenPanel()
+                    MyAddonUtil.Refresh()
+                </Binding>
+            </Bindings>
+        "#);
+        assert!(r.xml_bound_names.contains("MyAddon_Toggle"));
+        assert!(r.xml_bound_names.contains("MyAddon_Reset"));
+        assert!(r.xml_bound_names.contains("MyAddonTable"));
+        assert!(r.xml_bound_names.contains("MyAddonUtil"));
+        assert!(!r.xml_bound_names.contains("helper"), "local in binding script must not be allowed");
     }
 }

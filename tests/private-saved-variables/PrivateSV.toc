@@ -1,0 +1,7 @@
+## Interface: 120001
+## Title: Private SavedVariables Regression
+## SavedVariables: PrivAddonDB
+## SavedVariablesPerCharacter: PrivAddonCharDB
+## PrivateSavedVariables: 1
+
+main.lua

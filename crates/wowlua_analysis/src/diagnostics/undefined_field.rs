@@ -76,7 +76,7 @@ pub fn table_has_member(ir: &Ir, idx: TableIndex, field: &str) -> bool {
     let t = ir.table(idx);
     ir.has_field(idx, field)
         || t.key_type.as_ref().is_some_and(|key| key_accepts_name(key, field))
-        || t.parent_classes.iter().any(|&pi| ir.has_field(pi, field))
+        || t.parent_classes.iter().any(|&pi| ir.has_field(pi, field) && !ir.is_stub_overlay_only_field(pi, field))
 }
 
 /// Whether a read of `field` on a receiver checked against `tables` finds a

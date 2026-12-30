@@ -1353,16 +1353,39 @@ pub(in crate::stub_gen) fn generate_framexml_utility_stubs(
     for name in &names {
         let info = &util_tables[*name];
 
-        if !info.parents.is_empty() {
-            writeln!(out, "---@class {name} : {}", info.parents.join(", ")).unwrap();
-        } else if info.is_mixin {
-            writeln!(out, "---@class {name}").unwrap();
-        }
-        // All generated tables (mixin and non-mixin) need a global declaration
-        // so addon code referencing these names doesn't get `undefined-global`.
-        // GlobalVariables.lua excludes names with generated utility stubs.
-        if !info.methods.is_empty() || !info.factory_closures.is_empty() || info.is_mixin || !info.parents.is_empty() {
-            writeln!(out, "{name} = {{}}").unwrap();
+        let has_methods_or_mixin = !info.methods.is_empty()
+            || !info.factory_closures.is_empty()
+            || info.is_mixin
+            || !info.parents.is_empty();
+        let mut const_fields = info.constant_fields.clone();
+        const_fields.sort_by(|a, b| a.name.cmp(&b.name));
+        let pure_enum = !has_methods_or_mixin
+            && !const_fields.is_empty()
+            && matches!(const_fields[0].kind, ConstantFieldKind::Number | ConstantFieldKind::String)
+            && const_fields.iter().all(|f| f.kind == const_fields[0].kind);
+
+        if pure_enum {
+            writeln!(out, "---@enum {name}").unwrap();
+            writeln!(out, "{name} = {{").unwrap();
+            for field in &const_fields {
+                writeln!(out, "    {} = {},", field.name, field.value).unwrap();
+            }
+            writeln!(out, "}}").unwrap();
+        } else {
+            if !info.parents.is_empty() {
+                writeln!(out, "---@class {name} : {}", info.parents.join(", ")).unwrap();
+            } else if info.is_mixin {
+                writeln!(out, "---@class {name}").unwrap();
+            }
+            // All generated tables (mixin and non-mixin) need a global declaration
+            // so addon code referencing these names doesn't get `undefined-global`.
+            // GlobalVariables.lua excludes names with generated utility stubs.
+            if has_methods_or_mixin || !const_fields.is_empty() {
+                writeln!(out, "{name} = {{}}").unwrap();
+            }
+            for field in &const_fields {
+                writeln!(out, "{name}.{} = {}", field.name, field.value).unwrap();
+            }
         }
 
         // Emit methods sorted for determinism.
@@ -1636,6 +1659,11 @@ pub(in crate::stub_gen) fn scan_framexml_utility_tables(ui_source_dirs: &[&Path]
     let mixin_parents_re = regex_lite::Regex::new(
         r"(?m)^([A-Z]\w+)\s*=\s*(?:CreateFromMixins\s*\(|Mixin\s*\(\s*\{\s*\}\s*,)([^){]*)"
     ).unwrap();
+    // Prefilter for top-level capitalized table literals (`Name = { ... }` or
+    // `Name =\n{\n ... }`) before invoking the Lua parser on the file.
+    let const_table_re = regex_lite::Regex::new(
+        r"(?m)^([A-Z][A-Za-z0-9_]{2,})\s*=\s*(?:\r?\n[ \t]*)?\{"
+    ).unwrap();
 
     // Collect Lua files across every branch in priority order. Retail dirs listed
     // first win the first-writer-wins fold for any method defined in multiple branches.
@@ -1727,6 +1755,23 @@ pub(in crate::stub_gen) fn scan_framexml_utility_tables(ui_source_dirs: &[&Path]
             }
         }
 
+        // Top-level CamelCase / ALL_CAPS constant & enum tables (`Name = { A = 0, ... }`
+        // or multi-line `Name =\n{\n A = 0,\n}`). Skip API doc files and deprecation
+        // fallback files (which are handled by the deprecation generator).
+        if const_table_re.is_match(&content)
+            && !content.contains("loadDeprecationFallbacks")
+            && !path.components().any(|c| c.as_os_str().to_string_lossy().contains("APIDocumentation"))
+        {
+            for (table_name, fields) in extract_framexml_constant_tables(&content) {
+                let info = tables.entry(table_name).or_default();
+                for field in fields {
+                    if !info.constant_fields.iter().any(|f| f.name == field.name) {
+                        info.constant_fields.push(field);
+                    }
+                }
+            }
+        }
+
         (tables, parents)
     }).collect();
 
@@ -1778,6 +1823,7 @@ pub(in crate::stub_gen) fn scan_framexml_utility_tables(ui_source_dirs: &[&Path]
     // Avoids O(n²) linear scans of the accumulated Vec on each insert.
     let mut seen_methods: HashMap<String, HashSet<(String, bool)>> = HashMap::default();
     let mut seen_closures: HashMap<String, HashSet<String>> = HashMap::default();
+    let mut seen_constants: HashMap<String, HashSet<String>> = HashMap::default();
     for (i, (partial, _)) in partials.into_iter().enumerate() {
         let later_branch = i >= first_branch_files;
         for (table_name, src) in partial {
@@ -1806,10 +1852,17 @@ pub(in crate::stub_gen) fn scan_framexml_utility_tables(ui_source_dirs: &[&Path]
                 info.methods.push(m);
             }
             // Cross-file dedup: first file that defines a factory closure wins.
-            let closures_seen = seen_closures.entry(table_name).or_default();
+            let closures_seen = seen_closures.entry(table_name.clone()).or_default();
             for f in src.factory_closures {
                 if closures_seen.insert(f.field_name.clone()) {
                     info.factory_closures.push(f);
+                }
+            }
+            // Cross-file dedup: first file that defines a constant field wins.
+            let consts_seen = seen_constants.entry(table_name).or_default();
+            for c in src.constant_fields {
+                if consts_seen.insert(c.name.clone()) {
+                    info.constant_fields.push(c);
                 }
             }
         }
@@ -1817,17 +1870,152 @@ pub(in crate::stub_gen) fn scan_framexml_utility_tables(ui_source_dirs: &[&Path]
 
     for (name, parents) in combined {
         let info = tables.entry(name).or_default();
-        if info.methods.is_empty() && info.factory_closures.is_empty() && info.parents.is_empty() {
+        if info.methods.is_empty() && info.factory_closures.is_empty() && info.constant_fields.is_empty() && info.parents.is_empty() {
             info.is_mixin = true;
             info.parents = parents;
         }
     }
 
-    // Prune tables with no methods and no factory closures. A table whose methods
-    // were all left out for its parents to provide is kept, for its class to declare them.
-    tables.retain(|_, info| !info.methods.is_empty() || !info.factory_closures.is_empty() || !info.parents.is_empty());
+    // Prune tables with no methods, factory closures, or constant fields. A table whose
+    // methods were all left out for its parents to provide is kept, for its class to declare them.
+    tables.retain(|_, info| {
+        !info.methods.is_empty()
+            || !info.factory_closures.is_empty()
+            || !info.constant_fields.is_empty()
+            || !info.parents.is_empty()
+    });
 
     tables
+}
+
+/// Extract top-level global constant/enum table definitions (`Name = { A = 0, ... }`)
+/// from a FrameXML Lua file using the full Lua parser. Only captures tables whose
+/// entries are all named fields with scalar literal (or `bit.lshift(int, int)`) values.
+pub(in crate::stub_gen) fn extract_framexml_constant_tables(content: &str) -> Vec<(String, Vec<UtilConstantField>)> {
+    use crate::ast::{AstNode, Expression, FieldKind, Statement};
+    let tree = crate::syntax::parser::parse(content);
+    let root = crate::syntax::SyntaxNode::new_root(&tree);
+
+    let mut locals: HashSet<String> = HashSet::default();
+    let mut out: Vec<(String, Vec<UtilConstantField>)> = Vec::new();
+    for stmt in root.children().filter_map(Statement::cast) {
+        match stmt {
+            Statement::LocalAssign(la) => {
+                if let Some(names) = la.name_list() {
+                    locals.extend(names.names());
+                }
+            }
+            Statement::FunctionDefinition(fd) if fd.is_local() => {
+                if let Some(name) = fd.name() {
+                    locals.insert(name);
+                }
+            }
+            Statement::Assign(assign) => {
+                let (Some(vars), Some(exprs)) = (assign.variable_list(), assign.expression_list()) else { continue };
+                let idents = vars.identifiers();
+                let values = exprs.expressions();
+                if idents.len() != 1 || values.len() != 1 {
+                    continue;
+                }
+                if idents[0].has_prefix_expr_base() || idents[0].has_non_string_bracket_tail() {
+                    continue;
+                }
+                let names = idents[0].names();
+                let [table_name] = names.as_slice() else { continue };
+                if table_name.len() < 3
+                    || !table_name.starts_with(|c: char| c.is_ascii_uppercase())
+                    || !table_name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    || locals.contains(table_name)
+                    || matches!(table_name.as_str(), "Enum" | "Constants")
+                    || table_name.starts_with("C_")
+                {
+                    continue;
+                }
+                let Expression::TableConstructor(tc) = values[0] else { continue };
+                let fields = tc.fields();
+                if fields.is_empty() {
+                    continue;
+                }
+                let mut parsed = Vec::with_capacity(fields.len());
+                let mut all_valid = true;
+                for field in fields {
+                    let Some(FieldKind::Named { name, value }) = field.kind() else {
+                        all_valid = false;
+                        break;
+                    };
+                    let Some((kind, lit)) = eval_constant_table_expr(value) else {
+                        all_valid = false;
+                        break;
+                    };
+                    parsed.push(UtilConstantField { name, value: lit, kind });
+                }
+                if all_valid && !parsed.is_empty() {
+                    out.push((table_name.clone(), parsed));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Evaluate a scalar constant value in a FrameXML constant table constructor.
+fn eval_constant_table_expr(expr: crate::ast::Expression<'_>) -> Option<(ConstantFieldKind, String)> {
+    use crate::ast::{Expression, Operator};
+    match expr {
+        Expression::Literal(lit) => {
+            if let Some(num) = lit.get_number() {
+                return Some((ConstantFieldKind::Number, num.trim().to_string()));
+            }
+            if let Some(s) = lit.get_string() {
+                let s = s.trim();
+                if !s.contains('\n') && !s.contains('\r') && (s.starts_with('"') || s.starts_with('\'')) {
+                    return Some((ConstantFieldKind::String, s.to_string()));
+                }
+                return None;
+            }
+            if let Some(b) = lit.get_bool() {
+                return Some((ConstantFieldKind::Boolean, if b { "true" } else { "false" }.to_string()));
+            }
+            None
+        }
+        Expression::UnaryExpression(un) if un.kind() == Operator::Subtract => {
+            let terms = un.get_terms();
+            let [Expression::Literal(lit)] = terms.as_slice() else { return None };
+            let num = lit.get_number()?;
+            Some((ConstantFieldKind::Number, format!("-{}", num.trim())))
+        }
+        Expression::FunctionCall(call) => {
+            let ident = call.identifier()?;
+            if ident.names() != ["bit", "lshift"] {
+                return None;
+            }
+            let args = call.arguments()?.expressions();
+            if args.len() != 2 {
+                return None;
+            }
+            let a = eval_lua_int(args[0])?;
+            let b = eval_lua_int(args[1])?;
+            if !(0..63).contains(&b) {
+                return None;
+            }
+            let shifted = a.checked_shl(b as u32)?;
+            Some((ConstantFieldKind::Number, shifted.to_string()))
+        }
+        _ => None,
+    }
+}
+
+fn eval_lua_int(expr: crate::ast::Expression<'_>) -> Option<i64> {
+    use crate::ast::Expression;
+    let Expression::Literal(lit) = expr else { return None };
+    let text = lit.get_number()?;
+    let text = text.trim();
+    if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        i64::from_str_radix(hex, 16).ok()
+    } else {
+        text.parse::<i64>().ok()
+    }
 }
 
 

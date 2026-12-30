@@ -4,4 +4,4 @@ local frame = PanelHost.frame
 local pair = PanelHost.pair
 --    ^ hover: (local) pair: BackdropTemplate {
 local alt = PanelHost.alt
---    ^ hover: (local) alt: Frame & UIPanelDialogTemplate | Frame & BackdropTemplate
+--    ^ hover: (local) alt: Frame & BackdropTemplate | Frame & UIPanelDialogTemplate
