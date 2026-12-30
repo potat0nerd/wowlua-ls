@@ -10446,6 +10446,20 @@ fn test_unused_function_cross_file() {
         "Exported.NeverCalled should be flagged as unused, got: {:?}", unused_names,
     );
 
+    // A local function assigned to multiple fields (`ns.a = fn; ns.A = fn`) shares
+    // one FunctionIndex: calling either alias marks it used, and calling neither
+    // reports it once under its primary name.
+    for name in ["aliasedFirst", "AliasedFirst", "aliasedSecond", "AliasedSecond", "AliasedUnused"] {
+        assert!(
+            !unused_names.contains(name),
+            "{name} should not be flagged, got: {:?}", unused_names,
+        );
+    }
+    assert!(
+        unused_names.contains("aliasedUnused"),
+        "aliasedUnused should be flagged once when neither alias is called, got: {:?}", unused_names,
+    );
+
     // Interface detection only covers methods taking `self`: a static function
     // sharing its name with another module's is still flagged.
     assert!(

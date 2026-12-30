@@ -2970,11 +2970,12 @@ impl BuildContext {
                 let target_local = target_idx.ext_offset();
                 let target_class_name = self.tables[target_local].class_name.clone();
                 let target_class_type_params = self.tables[target_local].class_type_params.clone();
-                // A method of a local table exported to several fields is one function
-                // on each of their tables: built once, so a reference to any of them
-                // is a reference to it (`unused-function`).
+                // A function exported to several fields — via an exported local table, or
+                // a local function assigned to multiple fields (`ns.a = fn; ns.A = fn`) —
+                // is one function on each: built once, so a reference to any of them is a
+                // reference to it (`unused-function`).
                 let shared_key = g.source_path.as_ref()
-                    .filter(|_| g.export_method)
+                    .filter(|_| g.def_end > g.def_start && (g.export_method || !*is_colon))
                     .map(|path| (path.clone(), g.def_start, g.def_end));
                 let func_idx = match shared_key.as_ref().and_then(|key| exported_functions.get(key)) {
                     Some(&func_idx) => func_idx,

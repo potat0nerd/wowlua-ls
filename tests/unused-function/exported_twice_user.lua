@@ -2,3 +2,5 @@
 local _, ns = ...
 
 ns.Exported.Init()
+ns.aliasedFirst(1)
+ns.AliasedSecond(2)
