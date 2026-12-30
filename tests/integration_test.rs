@@ -10833,3 +10833,15 @@ fn unused_function_typed_module() {
         });
     }
 }
+
+/// Inferred `SetScript("OnEvent", ...)` dispatchers (same-file, cross-file direct,
+/// cross-file proxy `FunctionSig`, factory returns) and `AceEvent` subclasses
+/// automatically project `FrameEvent` payloads onto untyped event-named methods.
+#[test]
+fn event_dispatch_inference() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/event-dispatch-inference/user.lua",
+        with_stubs: true,
+        scan_dir: Some("tests/event-dispatch-inference"),
+    });
+}

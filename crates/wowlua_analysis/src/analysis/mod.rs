@@ -3,6 +3,7 @@ pub mod build_ir;
 pub mod lower_expression;
 pub mod narrowing;
 pub mod guard_functions;
+pub mod event_dispatch;
 pub mod indexed_access;
 pub mod secret_narrowing;
 pub mod secret_context;
@@ -6380,6 +6381,12 @@ pub struct Analysis<'a> {
     /// signature params, `event`, and the payload ones), which a direct call of
     /// the method isn't checked against. A conflict reverts only the payload ones.
     pub event_handler_typed_params: HashMap<FunctionIndex, HashSet<usize>>,
+    /// Same-file `SetScript("OnEvent", ...)` / `HookScript("OnEvent", ...)` dispatchers
+    /// recorded during lowering and resolved in `type_event_dispatcher_methods`.
+    same_file_event_dispatchers: Vec<event_dispatch::SameFileEventDispatch>,
+    /// Tables known to dispatch `FrameEvent`-named methods (`Some(shape)`), or
+    /// `None` when two conflicting dispatch shapes target the same table.
+    event_dispatcher_tables: HashMap<TableIndex, Option<EventDispatchShape>>,
     /// Cache of an event payload's resolved param types, keyed by
     /// `(event_type_name, event_name)`. Resolving `table<K,V>`/`T[]` payload
     /// param types materializes fresh `TableInfo` arena entries; caching keeps the
@@ -6736,6 +6743,8 @@ impl<'a> Analysis<'a> {
             event_handler_method_payloads: HashMap::default(),
             event_handler_method_conflicts: HashSet::default(),
             event_handler_typed_params: HashMap::default(),
+            same_file_event_dispatchers: Vec::new(),
+            event_dispatcher_tables: HashMap::default(),
             event_payload_type_cache: HashMap::default(),
             annotation_names_ext_first: false,
             instantiations: Default::default(),

@@ -312,6 +312,9 @@ impl<'a> Analysis<'a> {
     ) -> Option<ValueType> {
         let is_method_call = call_site.is_method_call;
         let result = self.resolve_function_call_inner(expr_id, func, args, arg_ranges, ret_index, call_site);
+        if *ret_index == 0 {
+            self.apply_call_event_dispatches(expr_id, *func, args, is_method_call, result.as_ref());
+        }
         // A statement call the build gave a narrowing of an argument: its type is
         // the argument's from then on, which stays what it was unless the call
         // reaches a function narrowing it — not while its callee is unresolved,
@@ -1462,6 +1465,7 @@ impl<'a> Analysis<'a> {
                                 params: shape_params,
                                 returns: shape_returns,
                                 is_vararg: sig.is_vararg,
+                                event_dispatches: Vec::new(),
                             })))
                         } else {
                             Some(ValueType::Function(None))
@@ -5753,6 +5757,7 @@ impl<'a> Analysis<'a> {
                     returns_self_type_args: None,
                     inferred_guard: None,
                     filled_params: Vec::new(),
+                    event_dispatches: Vec::new(),
                 });
                 in_progress.pop();
                 ValueType::Function(Some(new_func_idx))
@@ -5881,6 +5886,7 @@ impl<'a> Analysis<'a> {
                     params: new_params,
                     returns: new_returns,
                     is_vararg: shape.is_vararg,
+                    event_dispatches: shape.event_dispatches.clone(),
                 }))
             }
             other => other.clone(),

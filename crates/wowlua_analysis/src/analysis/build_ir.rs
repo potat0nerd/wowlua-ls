@@ -2192,7 +2192,7 @@ impl<'a> Analysis<'a> {
 
     /// The key of the bracket access `node` in a write's target, which was lowered with
     /// the rest of the target's keys.
-    fn target_key(&self, node: SyntaxNode<'a>) -> Option<ExprId> {
+    fn target_key(&self, node: SyntaxNode<'_>) -> Option<ExprId> {
         let r = node.children().nth(1)?.text_range();
         let range = (u32::from(r.start()), u32::from(r.end()));
         self.ir.bracket_index_sites.iter().rev().find(|&&(_, s, e)| (s, e) == range).map(|&(key, _, _)| key)
@@ -2211,7 +2211,7 @@ impl<'a> Analysis<'a> {
 
     /// The read of a write target's `a.b.c` or `a.b[k]` chain, built without recording a
     /// field access site.
-    fn field_chain_expr(&mut self, node: SyntaxNode<'a>, scope_idx: ScopeIndex) -> Option<ExprId> {
+    pub(super) fn field_chain_expr(&mut self, node: SyntaxNode<'_>, scope_idx: ScopeIndex) -> Option<ExprId> {
         if node.kind() == SyntaxKind::BracketAccess {
             let key = self.target_key(node)?;
             let table = ensure_sufficient_stack(|| self.field_chain_expr(node.children().next()?, scope_idx))?;
@@ -3930,6 +3930,7 @@ impl<'a> Analysis<'a> {
             returns_self_type_args: None,
             inferred_guard: super::guard_functions::infer_guard(func, inject_self),
             filled_params: super::element_writes::infer_filled_params(func, inject_self),
+            event_dispatches: super::event_dispatch::infer_event_dispatches(func, inject_self),
         };
         if inject_self {
             function.args.push(self.ir.insert_symbol(SymbolIdentifier::Name("self".to_string()), new_scope_idx, node));

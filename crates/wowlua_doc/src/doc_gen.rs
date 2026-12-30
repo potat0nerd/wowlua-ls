@@ -626,6 +626,7 @@ mod tests {
             returns_self_type_args: None,
             inferred_guard: None,
             filled_params: Vec::new(),
+            event_dispatches: Vec::new(),
         };
         let func_idx = pg.push_ext_function(func);
 

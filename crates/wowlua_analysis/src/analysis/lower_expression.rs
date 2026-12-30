@@ -1586,6 +1586,24 @@ impl<'a> Analysis<'a> {
         if let Some(instance) = self.created_global_instance(call) {
             self.ir.created_global_instances.insert(call_expr, instance);
         }
+        if is_method_call && ret_index == 0 {
+            let enclosing_block = call.syntax().ancestors().find(|n| n.kind() == SyntaxKind::Block);
+            if let Some(dispatch) = super::event_dispatch::detect_on_event_dispatch(call, enclosing_block) {
+                let target_expr = match dispatch.target {
+                    super::event_dispatch::OnEventTarget::SetScriptReceiver => match self.expr(func_id) {
+                        Expr::FieldAccess { table, .. } => Some(*table),
+                        _ => None,
+                    },
+                    super::event_dispatch::OnEventTarget::Expr(node) => self.field_chain_expr(node, scope_idx),
+                };
+                if let Some(target) = target_expr {
+                    self.same_file_event_dispatchers.push(super::event_dispatch::SameFileEventDispatch {
+                        target,
+                        shape: dispatch.shape,
+                    });
+                }
+            }
+        }
         call_expr
     }
 

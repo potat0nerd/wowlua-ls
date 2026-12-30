@@ -605,6 +605,9 @@ pub struct ExternalGlobal {
     /// `Function::filled_params`.
     #[serde(skip)]
     pub filled_params: Vec<usize>,
+    /// `Function::event_dispatches`. Runtime only — `#[serde(skip)]`.
+    #[serde(skip)]
+    pub event_dispatches: Vec<crate::types::EventDispatch>,
 }
 
 impl ExternalGlobal {
@@ -684,6 +687,7 @@ impl ExternalGlobal {
             secret: None,
             inferred_guard: None,
             filled_params: Vec::new(),
+            event_dispatches: Vec::new(),
         }
     }
 
@@ -1814,6 +1818,7 @@ pub fn scan_method_funcall_self_fields(
             secret: None,
             inferred_guard: None,
             filled_params: Vec::new(),
+            event_dispatches: Vec::new(),
         });
     }
     results

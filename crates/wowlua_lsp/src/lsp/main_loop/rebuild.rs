@@ -54,6 +54,7 @@ pub(super) fn global_semantic_eq(x: &ExternalGlobal, y: &ExternalGlobal) -> bool
         && x.secret == y.secret
         && x.inferred_guard == y.inferred_guard
         && x.filled_params == y.filled_params
+        && x.event_dispatches == y.event_dispatches
         && x.declares_class == y.declares_class
         && x.declared_type == y.declared_type
         && x.annotated == y.annotated
@@ -915,6 +916,21 @@ mod tests {
         let fills = ExternalGlobal { filled_params: vec![0], ..plain.clone() };
         assert!(global_semantic_eq(&fills, &fills.clone()));
         assert!(!global_semantic_eq(&plain, &fills));
+    }
+
+    #[test]
+    fn global_semantic_eq_compares_event_dispatches() {
+        use crate::types::{EventDispatch, EventDispatchShape, EventDispatchTarget};
+        let plain = ExternalGlobal::for_test("Init", ExternalGlobalKind::Function);
+        let dispatches = ExternalGlobal {
+            event_dispatches: vec![EventDispatch {
+                target: EventDispatchTarget::Param(1),
+                shape: EventDispatchShape { passes_self: true, passes_event: false },
+            }],
+            ..plain.clone()
+        };
+        assert!(global_semantic_eq(&dispatches, &dispatches.clone()));
+        assert!(!global_semantic_eq(&plain, &dispatches));
     }
 
     /// Adding a `---@type` above a function body's `self.db = SavedDB` changes

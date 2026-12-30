@@ -1500,6 +1500,7 @@ fn finalize_frame(mut ctx: FrameContext, path: &Path, scan: &mut ScanContext) {
             secret: None,
             inferred_guard: None,
             filled_params: Vec::new(),
+            event_dispatches: Vec::new(),
         });
     }
 
@@ -1574,6 +1575,7 @@ fn finalize_frame(mut ctx: FrameContext, path: &Path, scan: &mut ScanContext) {
             secret: None,
             inferred_guard: None,
             filled_params: Vec::new(),
+            event_dispatches: Vec::new(),
         });
     }
 }

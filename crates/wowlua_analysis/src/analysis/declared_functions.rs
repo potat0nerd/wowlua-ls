@@ -166,7 +166,7 @@ impl Analysis<'_> {
 
     /// Whether parameter `pos` of `func` is one nothing has typed: no annotation, nor the
     /// call or declaration it was read under before.
-    fn param_undeclared(&self, func: FunctionIndex, pos: usize) -> bool {
+    pub(super) fn param_undeclared(&self, func: FunctionIndex, pos: usize) -> bool {
         let func = self.ir.func(func);
         self.ir.param_decl_version(func, pos).is_some_and(|ver| ver.resolved_type.is_none() && ver.type_source.is_none())
             && func.param_annotations.get(pos).is_none_or(|ann| matches!(ann, AnnotationType::Simple(name) if name.is_empty()))

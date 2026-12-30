@@ -127,6 +127,7 @@ fn value_type_from_opts(
                         params: vec![],
                         returns: vec![r],
                         is_vararg: false,
+                        event_dispatches: Vec::new(),
                     }))
                 })
                 .boxed(),

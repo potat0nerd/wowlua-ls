@@ -620,6 +620,10 @@ pub struct FunctionShape {
     pub params: Vec<ShapeParam>,
     pub returns: Vec<ValueType>,
     pub is_vararg: bool,
+    /// `FrameEvent` dispatchers wired inside this function's `SetScript("OnEvent", ...)`
+    /// body (`Function::event_dispatches`). Runtime only — `#[serde(skip)]`.
+    #[serde(skip)]
+    pub event_dispatches: Vec<EventDispatch>,
 }
 
 /// One parameter of a [`FunctionShape`]. `ty` is the display type with nil
@@ -1873,6 +1877,42 @@ pub struct Function {
     /// (`function M.Collect(out) out[k] = v end`): a call fills the table it passes there.
     #[serde(skip)]
     pub filled_params: Vec<usize>,
+    /// `FrameEvent` dispatchers wired inside this function's `SetScript("OnEvent", ...)`
+    /// body (e.g. `parent.frame:SetScript("OnEvent", function(_, e, ...) parent[e](parent, ...) end)`).
+    /// Workspace-only: stub functions have no bodies.
+    #[serde(skip)]
+    pub event_dispatches: Vec<EventDispatch>,
+}
+
+/// How a `FrameEvent` dispatcher invokes a method named after an event
+/// (`target[event](target, ...)` vs AceEvent's `self[event](self, event, ...)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct EventDispatchShape {
+    /// Whether the dispatcher passes a receiver before the event/payload
+    /// (`target[event](target, ...)` → `true`; `target[event](...)` → `false`).
+    pub passes_self: bool,
+    /// Whether the dispatcher prepends the event name (`FrameEvent`) before
+    /// the event payload (`target[event](target, event, ...)` / AceEvent → `true`;
+    /// `target[event](target, ...)` → `false`).
+    pub passes_event: bool,
+}
+
+/// Which value a function's `SetScript("OnEvent", ...)` body turns into a
+/// `FrameEvent` dispatcher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EventDispatchTarget {
+    /// Calling the function makes its Nth parameter (0-based, `self` included
+    /// for `:` methods) a `FrameEvent` dispatcher.
+    Param(usize),
+    /// Calling the function returns a `FrameEvent` dispatcher.
+    Return,
+}
+
+/// A `FrameEvent` dispatcher wired by calling a function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct EventDispatch {
+    pub target: EventDispatchTarget,
+    pub shape: EventDispatchShape,
 }
 
 /// What a call to a guard function — one whose body is a single

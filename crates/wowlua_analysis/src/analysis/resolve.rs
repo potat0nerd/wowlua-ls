@@ -433,6 +433,11 @@ impl<'a> Analysis<'a> {
                 if self.type_declared_function_params() {
                     new_resolution = true;
                 }
+                // Project `FrameEvent` payloads onto untyped event-named methods of
+                // `SetScript("OnEvent", ...)` dispatchers and `AceEvent` subclasses.
+                if self.type_event_dispatcher_methods() {
+                    new_resolution = true;
+                }
                 // Before giving up, try backward param-type inference
                 // (sets resolved_type on unannotated local params based on how
                 // they're used in the function body). Allowed to re-run on

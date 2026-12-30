@@ -5682,7 +5682,7 @@ fn has_metatable_call(ir: &Ir, idx: TableIndex) -> bool {
 
 /// The signature of a call nothing is known of.
 fn any_call() -> crate::types::FunctionShape {
-    crate::types::FunctionShape { params: Vec::new(), returns: Vec::new(), is_vararg: true }
+    crate::types::FunctionShape { params: Vec::new(), returns: Vec::new(), is_vararg: true, event_dispatches: Vec::new() }
 }
 
 /// What calling the analyzed file's table `idx` runs, in ext space
@@ -5797,7 +5797,14 @@ fn lift_func_to_shape(
         })
         .collect();
     guard.returned = in_return;
-    Some(crate::types::FunctionShape { params, returns, is_vararg: func.is_vararg })
+    let event_dispatches = func.event_dispatches.iter().filter_map(|d| match d.target {
+        crate::types::EventDispatchTarget::Param(i) => i.checked_sub(skip).map(|j| crate::types::EventDispatch {
+            target: crate::types::EventDispatchTarget::Param(j),
+            shape: d.shape,
+        }),
+        crate::types::EventDispatchTarget::Return => Some(*d),
+    }).collect();
+    Some(crate::types::FunctionShape { params, returns, is_vararg: func.is_vararg, event_dispatches })
 }
 
 /// Body-derived per-slot return types for `func`, computed from `ir` alone

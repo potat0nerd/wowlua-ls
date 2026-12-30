@@ -2311,6 +2311,7 @@ impl<'a> Analysis<'a> {
             returns_self_type_args: None,
             inferred_guard: None,
             filled_params: Vec::new(),
+            event_dispatches: Vec::new(),
         });
         ValueType::Function(Some(func_idx))
     }
