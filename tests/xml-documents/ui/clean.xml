@@ -54,6 +54,28 @@
     <Frame name="DemoLate" mixin="DemoLateMixin">
         <Scripts><OnLoad method="OnLateLoad"/></Scripts>
     </Frame>
+    <!-- Methods from elsewhere than a mixin attribute. -->
+    <Frame name="DemoOuter">
+        <Frames>
+            <DemoShelf><Scripts><OnLoad method="OnLoad"/></Scripts></DemoShelf>
+            <button mixin="DemoPanelMixin"><scripts><onclick method="OnClick"/></scripts></button>
+            <Frame parentKey="M">
+                <Mixins><Mixin key="DemoPanelMixin"/></Mixins>
+                <Scripts><OnLoad method="OnLoad"/></Scripts>
+            </Frame>
+            <Frame parentKey="N">
+                <KeyValues><KeyValue key="OnKeyValue" value="DemoPanel_OnShow" type="global"/></KeyValues>
+                <Scripts><OnShow method="OnKeyValue"/></Scripts>
+            </Frame>
+            <Frame parentKey="O">
+                <Scripts><OnLoad>Mixin(self, DemoPanelMixin)</OnLoad><OnMouseDown method="OnClick"/></Scripts>
+            </Frame>
+            <Frame inherits="DemoLowerTemplate"><Scripts><OnLoad method="OnLoad"/></Scripts></Frame>
+            <Frame inherits="DemoLateTemplate"><Scripts><OnLoad method="OnLateLoad"/></Scripts></Frame>
+            <Frame inherits="DemoLaterTemplate"><Scripts><OnLoad method="OnLateLoad"/></Scripts></Frame>
+            <Frame inherits="DemoForeignTemplate"><Scripts><OnLoad method="OnForeignLoad"/></Scripts></Frame>
+        </Frames>
+    </Frame>
     <!-- What the frame gets from an unknown mixin isn't known either. -->
     <Frame name="DemoUnknown" mixin="DemoNoMixin"> <!-- @diagnostic disable-line: xml-undefined-mixin -->
         <Scripts><OnLoad method="Anything"/></Scripts>

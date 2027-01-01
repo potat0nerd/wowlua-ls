@@ -136,6 +136,13 @@ impl DiagnosticPass for UndefinedDocClass {
                 if analysis.ir.ext.call_made_classes.contains(name) {
                     return Vec::new();
                 }
+                // A template has the class of its mixin for a parent, and that class may be
+                // declared to inherit the template, whose fields its methods use.
+                if analysis.ir.ext.class_locations.get(name)
+                    .is_some_and(|location| location.path.extension().is_some_and(|e| e.eq_ignore_ascii_case("xml")))
+                {
+                    return Vec::new();
+                }
                 if let Some(&ti) = analysis.ir.classes.get(name) {
                     return analysis.ir.table(ti).parent_classes.iter()
                         .filter_map(|&pi| analysis.ir.table(pi).class_name.clone())

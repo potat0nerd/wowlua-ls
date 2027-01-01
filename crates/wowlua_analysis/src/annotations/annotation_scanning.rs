@@ -2270,7 +2270,7 @@ pub fn strip_trailing_diagnostic_directive(text: &str) -> &str {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SuppressionKind { Disable, Enable, DisableLine, DisableNextLine }
 
 #[derive(Debug, Clone)]

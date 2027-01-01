@@ -27,7 +27,9 @@ impl Document {
         self.toc.is_some() || self.xml.is_some()
     }
 
-    /// Parse the text typed since a `.toc` or `.xml` document was last parsed.
+    /// Parse the text typed since a `.toc` or `.xml` document was last parsed. The
+    /// reanalysis the edit is due stays due: that is when a push-only client gets its
+    /// diagnostics, and until then the ones shown are shifted by the pending edits.
     pub(super) fn apply_markup_edits(&mut self) {
         if !self.is_markup() {
             return;
@@ -39,9 +41,6 @@ impl Document {
             self.xml = Some(parse_xml(&text));
         }
         self.text = text;
-        self.dirty = false;
-        self.pending_line_delta = None;
-        self.pending_edit_map = None;
     }
 }
 

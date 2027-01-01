@@ -21,6 +21,15 @@ pub fn compute_code_actions(
     tree_and_analysis: Option<(&SyntaxTree, &AnalysisResult)>,
     config_ctx: Option<&ConfigEditContext>,
 ) -> Vec<CodeActionOrCommand> {
+    // The fixes below are Lua's. A `.toc` has no comment that turns a diagnostic off.
+    let path = uri_to_abs_path(uri).unwrap_or_default();
+    if is_toc_extension(&path) {
+        return Vec::new();
+    }
+    if is_xml_extension(&path) {
+        return xml_suppression_actions(uri, text, context_diagnostics);
+    }
+
     let mut actions: Vec<CodeActionOrCommand> = Vec::new();
 
     // Collect the *first* quickfix edit per diagnostic occurrence, grouped by
@@ -136,6 +145,35 @@ pub fn compute_code_actions(
         }
     }
 
+    actions
+}
+
+/// The actions that turn each of an XML document's diagnostics off.
+fn xml_suppression_actions(uri: &lsp_types::Uri, text: &str, diagnostics: &[lsp_types::Diagnostic]) -> Vec<CodeActionOrCommand> {
+    use crate::xml::suppress::{suppression, Suppress};
+    let doc = crate::xml::parse_xml(text);
+    let numbers = crate::lsp::SafeLinePositions::new(text);
+    let mut actions = Vec::new();
+    for diagnostic in diagnostics.iter().filter(|d| d.source.as_deref() == Some("wowlua_ls")) {
+        let Some(NumberOrString::String(code)) = &diagnostic.code else { continue };
+        let start = diagnostic.range.start;
+        let offset = crate::lsp::lsp_position_to_offset(text, start.line, start.character, use_utf8()) as usize;
+        for (suppress, title) in [
+            (Suppress::Line, format!("Disable `{code}` on this line")),
+            (Suppress::Above, format!("Disable `{code}` for this line (above)")),
+            (Suppress::File, format!("Disable `{code}` for this file")),
+        ] {
+            let Some((span, new_text)) = suppression(&doc, offset, code, suppress) else { continue };
+            let edit = lsp_types::TextEdit { range: numbers.lsp_range(span.start, span.end, use_utf8()), new_text };
+            actions.push(CodeActionOrCommand::CodeAction(CodeAction {
+                title,
+                kind: Some(CodeActionKind::QUICKFIX),
+                diagnostics: Some(vec![diagnostic.clone()]),
+                edit: Some(single_file_edit(uri, vec![edit])),
+                ..Default::default()
+            }));
+        }
+    }
     actions
 }
 

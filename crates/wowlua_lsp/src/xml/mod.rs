@@ -8,6 +8,7 @@ pub mod docs;
 pub mod format;
 pub mod parse;
 pub mod schema;
+pub mod suppress;
 pub mod target;
 
 pub use diagnostics::{run_diagnostics, XmlDiagnostic};

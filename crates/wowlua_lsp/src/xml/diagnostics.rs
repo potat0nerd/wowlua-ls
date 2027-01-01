@@ -7,14 +7,17 @@
 
 use super::parse::{entity, DocumentKind, Span, TokenKind, XmlDocument};
 use super::schema::{schemas_for, AttributeRule, Schema, ValueKind};
-use super::target::{handler_frame, lua_type, references, LuaQuery, Reference, Workspace};
+use super::target::{children_named, declaration, element_tag_at, handler_frame, lua_type, references, sources, LuaQuery, Reference, Workspace};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use lsp_types::DiagnosticSeverity;
 
-use crate::annotations::{diagnostic_directive_arguments, parse_diagnostic_directive, DiagnosticSuppression};
+use crate::annotations::{diagnostic_directive_arguments, parse_diagnostic_directive, DiagnosticSuppression, SuppressionKind};
 use crate::collections::{HashMap, HashSet};
 use crate::diagnostics::{self, DiagnosticDef};
+use crate::lsp::diagnostics::is_suppressed;
+use crate::syntax::stack::ensure_sufficient_stack;
 use crate::syntax::tree::ParseErrorKind;
 use crate::xml_scan::{is_script_element, is_valid_global_name as is_identifier, xml_element_to_frame_type};
 
@@ -52,8 +55,15 @@ pub fn run_diagnostics(doc: &XmlDocument, workspace: &Workspace) -> Vec<XmlDiagn
     let suppressions = suppressions(doc);
     let line_starts: Vec<usize> = doc.text.match_indices('\n').map(|(i, _)| i).collect();
     found.retain(|d| {
-        let line = line_starts.partition_point(|&end| end < d.span.start) as u32;
-        !disabled.contains(d.code) && !crate::lsp::diagnostics::is_suppressed(d.code, line, &suppressions)
+        let line = |offset: usize| line_starts.partition_point(|&end| end < offset) as u32;
+        // A comment above a tag, or after it, is for all of its lines.
+        let of_tag = |offset: usize, kind: SuppressionKind| {
+            suppressions.iter().filter(|s| s.kind == kind).any(|s| is_suppressed(d.code, line(offset), std::slice::from_ref(s)))
+        };
+        let tag = element_tag_at(doc, d.span.start).map(|e| doc.elements[e].open);
+        !disabled.contains(d.code)
+            && !is_suppressed(d.code, line(d.span.start), &suppressions)
+            && !tag.is_some_and(|tag| of_tag(tag.start, SuppressionKind::DisableNextLine) || of_tag(tag.end - 1, SuppressionKind::DisableLine))
     });
     for d in &mut found {
         if let Some(&severity) = severities.get(d.code) {
@@ -364,6 +374,7 @@ fn is_created_at_once(doc: &XmlDocument, element: usize) -> bool {
 /// `method=` handlers the frame has no method for.
 fn check_methods(doc: &XmlDocument, workspace: &Workspace, found: &mut Vec<XmlDiagnostic>) {
     let mut lua = String::new();
+    let mut known = Known::new(workspace);
     // Each handler's method, with where the Lua below names it.
     let mut methods: Vec<(Span, usize)> = Vec::new();
     for (element, parsed) in doc.elements.iter().enumerate() {
@@ -372,7 +383,7 @@ fn check_methods(doc: &XmlDocument, workspace: &Workspace, found: &mut Vec<XmlDi
                 if kind != Reference::Method || !is_identifier(doc.slice(span)) {
                     continue;
                 }
-                let Some(frame) = handler_frame(doc, element).filter(|&frame| is_known(doc, frame, workspace)) else { continue };
+                let Some(frame) = handler_frame(doc, element).filter(|&frame| known.frame(doc, frame)) else { continue };
                 let Some(of) = lua_type(doc, frame, workspace) else { continue };
                 let query = LuaQuery::member(&of, doc.slice(span));
                 lua.push_str("do\n");
@@ -398,18 +409,72 @@ fn check_methods(doc: &XmlDocument, workspace: &Workspace, found: &mut Vec<XmlDi
     }
 }
 
-/// Whether everything `frame` mixes in and inherits is known, and so its methods: a
-/// frame inside another gets more from that one's template, by its `parentKey`.
-fn is_known(doc: &XmlDocument, frame: usize, workspace: &Workspace) -> bool {
-    xml_element_to_frame_type(doc.name(frame)).is_some()
-        && (0..doc.elements[frame].attributes.len())
-            .flat_map(|index| references(doc, frame, index))
-            .filter(|(kind, _)| matches!(kind, Reference::Template | Reference::Mixin))
-            .all(|(kind, span)| {
-                let name = doc.slice(span);
-                match kind {
-                    Reference::Template => workspace.template(name).is_some(),
-                    _ => workspace.knows_methods(name),
-                }
+/// What is known of the frames and templates whose methods are checked. A template's
+/// own file says what it is made of: the index leaves out names it can't resolve.
+struct Known<'a> {
+    workspace: &'a Workspace<'a>,
+    /// The files templates are declared in, parsed.
+    files: HashMap<PathBuf, Option<Rc<XmlDocument>>>,
+    /// Whether all members of a template are known, once found out. One that is being
+    /// looked into counts as known: a template can't change that by inheriting itself.
+    templates: HashMap<String, bool>,
+}
+
+impl<'a> Known<'a> {
+    fn new(workspace: &'a Workspace<'a>) -> Self {
+        Known { workspace, files: HashMap::default(), templates: HashMap::default() }
+    }
+
+    /// Whether every method `frame` has is known. A frame inside another gets more from
+    /// that one's template, by its `parentKey`, but not before its scripts are set.
+    fn frame(&mut self, doc: &XmlDocument, frame: usize) -> bool {
+        let is_known = |kind: Reference, name: &str, known: &mut Self| match kind {
+            Reference::Mixin => known.workspace.knows_methods(name),
+            _ => known.template(name),
+        };
+        let widget = doc.name(frame);
+        !adds_members(doc, frame)
+            && (xml_element_to_frame_type(widget).is_some() || self.template(widget))
+            && sources(doc, frame).all(|(kind, name)| is_known(kind, name, self))
+    }
+
+    fn template(&mut self, name: &str) -> bool {
+        let Some(name) = self.workspace.template(name) else { return false };
+        if let Some(&known) = self.templates.get(&name) {
+            return known;
+        }
+        self.templates.insert(name.clone(), true);
+        // One that isn't declared in the addon's XML is a stub's, or a Lua class.
+        let path = self.workspace.pre_globals.class_locations.get(&name).map(|location| location.path.clone())
+            .filter(|path| path.is_absolute() || path.exists())
+            .filter(|path| path.extension().is_some_and(|e| e.eq_ignore_ascii_case("xml")));
+        let known = path.is_none_or(|path| {
+            let file = self.files.entry(path.clone()).or_insert_with(|| {
+                Some(Rc::new(super::parse_xml(&crate::syntax::read_source_file(&path).ok()?)))
+            });
+            let Some(file) = file.clone() else { return false };
+            declaration(&file, &name).is_some_and(|element| ensure_sufficient_stack(|| self.frame(&file, element)))
+        });
+        self.templates.insert(name, known);
+        known
+    }
+}
+
+/// Whether `frame` may have members its mixins and templates don't say: a `KeyValue` set
+/// to a global, or what its `<OnLoad>` adds (`Mixin(self, X)`, `self.Refresh = …`).
+fn adds_members(doc: &XmlDocument, frame: usize) -> bool {
+    let of_global = |e: usize| doc.value(e, "type").is_some_and(|kind| kind.trim().eq_ignore_ascii_case("global"));
+    let uses_self = |e: usize| {
+        doc.attribute(e, "function").is_some() || doc.content(e).into_iter().any(|span| {
+            let text = doc.slice(span);
+            // Calling its own method adds nothing.
+            text.match_indices("self").any(|(i, word)| {
+                let is_name = |c: char| c.is_alphanumeric() || c == '_';
+                let after = &text[i + word.len()..];
+                !text[..i].ends_with(is_name) && !after.starts_with(is_name) && !after.trim_start().starts_with(':')
             })
+        })
+    };
+    children_named(doc, frame, "KeyValues").flat_map(|values| children_named(doc, values, "KeyValue")).any(of_global)
+        || children_named(doc, frame, "Scripts").flat_map(|scripts| children_named(doc, scripts, "OnLoad")).any(uses_self)
 }

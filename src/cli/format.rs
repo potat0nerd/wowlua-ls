@@ -34,23 +34,29 @@ enum Outcome {
     NotOurs,
 }
 
+/// Whether the command formats this kind of file.
+fn is_formattable(path: &Path) -> bool {
+    is(path, "lua") || is(path, "xml")
+}
+
 fn format_file(path: &Path, text: &str, indent: Option<Indent>) -> Outcome {
     // A byte order mark isn't the formatters' business.
     let (mark, body) = text.strip_prefix('\u{feff}').map_or(("", text), |body| ("\u{feff}", body));
-    let options = match indent {
-        None => FormatOptions::of_text(body),
+    let options = |own: FormatOptions| match indent {
+        None => own,
         Some(Indent::Tabs) => FormatOptions { tab_size: 4, insert_spaces: false, insert_final_newline: true },
         Some(Indent::Spaces(tab_size)) => FormatOptions { tab_size, insert_spaces: true, insert_final_newline: true },
     };
     let formatted = if is(path, "xml") {
-        if xml::parse_xml(body).kind().is_none() {
+        let doc = xml::parse_xml(body);
+        if doc.kind().is_none() {
             return Outcome::NotOurs;
         }
-        xml::format_xml(body, options)
+        xml::format_xml(body, options(xml::format::indentation(&doc)))
     } else if wowlua_ls::has_shebang(body) {
         return Outcome::Unchanged;
     } else {
-        format_text(body, options)
+        format_text(body, options(FormatOptions::of_lua(body)))
     };
     match formatted {
         None => Outcome::Failed("it has syntax errors"),
@@ -77,14 +83,17 @@ fn collect(dir: &Path, configs: &mut ProjectConfigs, files: &mut Vec<PathBuf>) {
         }
         if path.is_dir() {
             wowlua_ls::syntax::stack::ensure_sufficient_stack(|| collect(&path, configs, files));
-        } else if (is(&path, "lua") || is(&path, "xml")) && configs.format_enable_for(&path) {
+        } else if is_formattable(&path) && configs.format_enable_for(&path) {
             files.push(path);
         }
     }
 }
 
 pub fn run(paths: Vec<PathBuf>, check: bool, indent: Option<Indent>) -> CliResult {
-    let (mut changed, mut unchanged, mut failed) = (0usize, 0usize, 0usize);
+    // All files are found before the first is written: without its config, which of a
+    // folder's are a library's isn't known.
+    let mut roots: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
+    let mut broken: Vec<String> = Vec::new();
     for root in paths {
         let mut files = Vec::new();
         if root.is_dir() {
@@ -93,9 +102,28 @@ pub fn run(paths: Vec<PathBuf>, check: bool, indent: Option<Indent>) -> CliResul
                 configs.try_load(above);
             }
             collect(&root, &mut configs, &mut files);
-        } else {
+            broken.extend(configs.reports().iter().filter_map(|report| {
+                Some(format!("{}: {}", report.path.display(), report.failure.as_ref()?.problem.message))
+            }));
+            broken.extend(configs.unreadable_files().iter().map(|file| format!("{}: it can't be read", file.path.display())));
+        } else if is_formattable(&root) {
             files.push(root.clone());
+        } else {
+            eprintln!("{}: skipped: not a .lua or .xml file", root.display());
         }
+        roots.push((root, files));
+    }
+    if !broken.is_empty() {
+        broken.sort();
+        broken.dedup();
+        for problem in broken {
+            eprintln!("{problem}");
+        }
+        eprintln!("Nothing formatted: fix the config first. It says which files are a library's or ignored.");
+        std::process::exit(1);
+    }
+    let (mut changed, mut unchanged, mut failed) = (0usize, 0usize, 0usize);
+    for (root, files) in roots {
         let base = if root.is_dir() { root.as_path() } else { root.parent().unwrap_or(&root) };
         for file in files {
             let name = file.strip_prefix(base).unwrap_or(&file).display();

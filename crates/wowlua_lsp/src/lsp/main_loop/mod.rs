@@ -543,6 +543,16 @@ pub(super) struct XfileRefKey {
     pub(super) target: ReferenceTarget,
     pub(super) include_declaration: bool,
     pub(super) strict_shadow: bool,
+    pub(super) scope: SearchScope,
+}
+
+/// The files a reference query is about.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) enum SearchScope {
+    Workspace,
+    /// Those of the addon with this folder (`ProjectConfigs::toc_folder_for`), what is
+    /// searched for being its own: the same name in another addon's file is another.
+    Addon(Option<PathBuf>),
 }
 
 /// One query's matches in the workspace files that were unopened when it ran.
@@ -1895,6 +1905,8 @@ fn main_loop(
                         let mut doc = doc;
                         doc.apply_markup_edits();
                         doc.dirty = false;
+                        doc.pending_line_delta = None;
+                        doc.pending_edit_map = None;
                         doc.ws_generation = ws.ws_generation;
                         doc.cached_diagnostics = None;
                         documents.insert(uri_str.clone(), doc);
@@ -8002,41 +8014,83 @@ SeePlain = { inner = { depth = 1 } }
 
     /// Two addons of a workspace write the same name on their namespaces: a search or
     /// rename from either's definition or use stays in that addon, where it reaches
-    /// every file, whether or not the file names the namespace's class. Without the
-    /// declaration, only the uses are left.
+    /// every file, whether or not the file names the namespace's class. That goes for
+    /// a table in the namespace too, and for addons told apart by their `.toc` alone,
+    /// which share one namespace in the index. Without the declaration, only the uses
+    /// are left.
     #[test]
     fn namespace_references_stay_in_their_addon() {
-        let tmp = std::env::temp_dir().join(format!("wowlua_xref_ns_{}", std::process::id()));
+        for with_config in [true, false] {
+            let tmp = std::env::temp_dir().join(format!("wowlua_xref_ns_{with_config}_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&tmp);
+            for addon in ["One", "Two"] {
+                let dir = tmp.join(addon);
+                std::fs::create_dir_all(dir.join("Libs")).unwrap();
+                std::fs::write(dir.join(format!("{addon}.toc")), "## Interface: 120000\n").unwrap();
+                if with_config {
+                    std::fs::write(dir.join(".wowluarc.json"), r#"{"addonRoot": true}"#).unwrap();
+                }
+                std::fs::write(dir.join("defs.lua"), "local _, ns = ...\nfunction ns:Refresh() end\nns.Tools = {}\nfunction ns.Tools:Build() end\n").unwrap();
+                std::fs::write(dir.join("plain.lua"), "local _, ns = ...\nns:Refresh()\nns.Tools:Build()\n").unwrap();
+                std::fs::write(dir.join("typed.lua"), format!("---@class {addon}Ns\nlocal ns = select(2, ...)\nns:Refresh()\nns.Tools:Build()\n")).unwrap();
+                // A library with a `.toc` of its own is part of the addon it is in.
+                std::fs::write(dir.join("Libs/Libs.toc"), "## Interface: 120000\n").unwrap();
+                std::fs::write(dir.join("Libs/zlib.lua"), "local _, ns = ...\nns:Refresh()\nns.Tools:Build()\n").unwrap();
+            }
+            let ws = build_ws_for_dir(&tmp);
+            for addon in ["One", "Two"] {
+                let of = |uses: [(&str, u32, u32); 4]| uses.map(|(file, line, column)| (tmp.join(addon).join(file), Position::new(line, column)));
+                for uses in [
+                    of([("defs.lua", 1, 12), ("plain.lua", 1, 3), ("typed.lua", 2, 3), ("Libs/zlib.lua", 1, 3)]),
+                    of([("defs.lua", 3, 18), ("plain.lua", 2, 9), ("typed.lua", 3, 9), ("Libs/zlib.lua", 2, 9)]),
+                ] {
+                    let sorted = |mut found: Vec<(String, Position)>| {
+                        found.sort();
+                        found
+                    };
+                    let at = |(path, pos): &(PathBuf, Position)| (abs_path_to_uri(path).unwrap().to_string(), *pos);
+                    for (path, pos) in &uses {
+                        // As closing the document opened before does.
+                        invalidate_xfile_refs(&ws);
+                        // Another open document, of the other addon.
+                        let (other_uri, other_doc) = open_doc(&ws, &tmp.join(if addon == "One" { "Two" } else { "One" }).join("plain.lua"));
+                        let (uri, doc) = open_doc(&ws, path);
+                        let documents: HashMap<String, Document> = HashMap::from_iter([(uri.to_string(), doc), (other_uri.to_string(), other_doc)]);
+                        let search = |include_declaration: bool, strict_shadow: bool| sorted(
+                            find_references_across_workspace(&uri, *pos, include_declaration, strict_shadow, &documents, &ws)
+                                .expect("target resolves").into_iter().map(|l| (l.uri.to_string(), l.range.start)).collect());
+                        assert_eq!(search(true, false), sorted(uses.iter().map(at).collect()), "from {}", path.display());
+                        assert_eq!(search(true, true), sorted(uses.iter().map(at).collect()), "renaming from {}", path.display());
+                        assert_eq!(search(false, false), sorted(uses[1..].iter().map(at).collect()), "uses from {}", path.display());
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+    }
+
+    /// What is cached for one addon's search isn't the answer to another's.
+    #[test]
+    fn namespace_references_are_cached_by_addon() {
+        let tmp = std::env::temp_dir().join(format!("wowlua_xref_ns_cache_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         for addon in ["One", "Two"] {
             let dir = tmp.join(addon);
             std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join(".wowluarc.json"), r#"{"addonRoot": true}"#).unwrap();
+            std::fs::write(dir.join(format!("{addon}.toc")), "## Interface: 120000\n").unwrap();
             std::fs::write(dir.join("defs.lua"), "local _, ns = ...\nfunction ns:Refresh() end\n").unwrap();
-            std::fs::write(dir.join("plain.lua"), "local _, ns = ...\nns:Refresh()\n").unwrap();
-            std::fs::write(dir.join("typed.lua"), format!("---@class {addon}Ns\nlocal ns = select(2, ...)\nns:Refresh()\n")).unwrap();
+            std::fs::write(dir.join("use.lua"), "local _, ns = ...\nns:Refresh()\n").unwrap();
         }
         let ws = build_ws_for_dir(&tmp);
+        let mut documents: HashMap<String, Document> = HashMap::default();
         for addon in ["One", "Two"] {
-            let uses = [("defs.lua", Position::new(1, 12)), ("plain.lua", Position::new(1, 3)), ("typed.lua", Position::new(2, 3))]
-                .map(|(file, pos)| (tmp.join(addon).join(file), pos));
-            let expected: Vec<(String, Position)> = uses.iter().map(|(path, pos)| (abs_path_to_uri(path).unwrap().to_string(), *pos)).collect();
-            for (path, pos) in &uses {
-                // As closing the document opened before does.
-                invalidate_xfile_refs(&ws);
-                let (uri, doc) = open_doc(&ws, path);
-                let documents: HashMap<String, Document> = HashMap::from_iter([(uri.to_string(), doc)]);
-                let search = |include_declaration: bool, strict_shadow: bool| -> Vec<(String, Position)> {
-                    let mut found: Vec<(String, Position)> =
-                        find_references_across_workspace(&uri, *pos, include_declaration, strict_shadow, &documents, &ws)
-                            .expect("target resolves").into_iter().map(|l| (l.uri.to_string(), l.range.start)).collect();
-                    found.sort();
-                    found
-                };
-                assert_eq!(search(true, false), expected, "from {}", path.display());
-                assert_eq!(search(true, true), expected, "renaming from {}", path.display());
-                assert_eq!(search(false, false), expected[1..], "uses from {}", path.display());
-            }
+            let (uri, doc) = open_doc(&ws, &tmp.join(addon).join("defs.lua"));
+            documents.insert(uri.to_string(), doc);
+        }
+        for addon in ["One", "Two", "One"] {
+            let uri = abs_path_to_uri(&tmp.join(addon).join("defs.lua")).unwrap();
+            let found = find_references_across_workspace(&uri, Position::new(1, 12), false, false, &documents, &ws).unwrap();
+            assert_eq!(found.iter().map(|l| l.uri.clone()).collect::<Vec<_>>(), [abs_path_to_uri(&tmp.join(addon).join("use.lua")).unwrap()], "{addon}");
         }
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -8597,6 +8651,21 @@ SeePlain = { inner = { depth = 1 } }
         has(typed("<Layers><Frame "), &["parentKey"], &[]);
         // Only the name under the cursor is replaced.
         assert_eq!(typed("<Frames><Frame inherits=\"DemoB"), [("DemoBaseTemplate".to_string(), "DemoBaseTemplate".to_string())]);
+        // A closing tag's name is replaced whole, and gets one `>`.
+        for (line, expected) in [("</|>", "</Frame>"), ("</Fr|ame>", "</Frame>"), ("</|Button>", "</Frame>"), ("</But|ton", "</Frame>"), ("</|", "</Frame>")] {
+            let (before, after) = line.split_once('|').unwrap();
+            let text = format!("<Ui><Frame>{before}{after}\n</Ui>");
+            addon.type_text(&text);
+            let list: lsp_types::CompletionList = serde_json::from_value(addon.at("textDocument/completion", &format!("<Ui><Frame>{before}"))).unwrap();
+            let Some(lsp_types::CompletionTextEdit::Edit(edit)) = list.items[0].text_edit.clone() else { panic!("{list:?}") };
+            let at = |p: Position| crate::lsp::lsp_position_to_offset(&text, p.line, p.character, use_utf8()) as usize;
+            let edited = format!("{}{}{}", &text[..at(edit.range.start)], edit.new_text, &text[at(edit.range.end)..]);
+            assert_eq!(edited, format!("<Ui><Frame>{expected}\n</Ui>"), "{line}");
+        }
+        // What an element left open holds ends with the one it is in.
+        addon.type_text("<Ui><Frame><Layers></Frame><</Ui>");
+        let labels_there = addon.labels("</Frame><");
+        assert!(labels_there.contains(&"Frame".to_string()) && !labels_there.contains(&"Layer".to_string()), "{labels_there:?}");
         addon.type_text(&XML_PANEL.replace("$parent.Edge\"", "$parent.\""));
         assert_eq!(addon.labels("relativeKey=\"$parent."), ["$parent.$parent", "$parent.Edge"]);
         let files = { addon.type_text("<Ui>\n<Script file=\""); addon.labels("file=\"") };
@@ -8638,6 +8707,92 @@ SeePlain = { inner = { depth = 1 } }
             assert_eq!(addon.hover("<").as_str(), "");
             assert_eq!(addon.labels("<"), Vec::<String>::new());
         }
+    }
+
+    /// A request that comes before the reanalysis an edit is due parses the edit. The
+    /// reanalysis still has to happen: a push-only client gets its diagnostics then.
+    #[test]
+    fn markup_requests_dont_swallow_an_edit() {
+        let mut addon = XmlAddon::open("swallow", XML_PANEL);
+        let toc = abs_path_to_uri(&addon.dir.join("Demo.toc")).unwrap();
+        notify(&mut addon.documents, &mut addon.ws, "textDocument/didOpen", lsp_types::DidOpenTextDocumentParams {
+            text_document: lsp_types::TextDocumentItem { uri: toc.clone(), language_id: "toc".to_string(), version: 1, text: "## Interface: 120000\ncode.lua\n".to_string() },
+        });
+        for (uri, text) in [(addon.uri.clone(), "<Ui>\n\n<Frme/>\n</Ui>\n"), (toc, "## Interface: 120000\n\nmissing.lua\n")] {
+            let edit = |text: &str| lsp_types::DidChangeTextDocumentParams {
+                text_document: lsp_types::VersionedTextDocumentIdentifier { uri: uri.clone(), version: 2 },
+                content_changes: vec![lsp_types::TextDocumentContentChangeEvent { range: None, range_length: None, text: text.to_string() }],
+            };
+            notify(&mut addon.documents, &mut addon.ws, "textDocument/didChange", edit(text));
+            for method in ["textDocument/hover", "textDocument/definition", "textDocument/completion"] {
+                request_result(&mut addon.documents, &mut addon.ws, method, serde_json::json!({
+                    "textDocument": { "uri": uri.to_string() }, "position": { "line": 2, "character": 2 },
+                }));
+                let doc = &addon.documents[&uri.to_string()];
+                assert!(doc.dirty && doc.pending_line_delta.is_some(), "{method} leaves {uri:?} to be reanalyzed");
+                assert!(doc.pending_text.is_none(), "{method} answers for the text typed");
+            }
+        }
+    }
+
+    /// The fixes that turn a diagnostic off write what the XML checker reads, where it is
+    /// well-formed, and it then reports nothing.
+    #[test]
+    fn xml_suppressions_work() {
+        for (name, text, offered) in [
+            ("one line", "<Ui>\n    <Frame name=\"A\" drawLayer=\"BORDER\"/>\n</Ui>\n", 3),
+            ("a tag over two lines", "<Ui>\n    <Frame name=\"A\"\n           drawLayer=\"BORDER\">\n    </Frame>\n</Ui>\n", 3),
+            ("a declaration", "<?xml version=\"1.0\"?>\n<Ui>\n    <Frame drawLayer=\"BORDER\"/>\n</Ui>\n", 3),
+            ("a line with other tags", "<Ui><Frame name=\"B\"/><Frame\n drawLayer=\"BORDER\"/><Frame\n name=\"C\"/></Ui>", 2),
+            ("the root", "\u{feff}<Ui drawLayer=\"BORDER\">\n</Ui>\n", 3),
+            ("a comment before", "<Ui>\n    <!-- @diagnostic disable-next-line: xml-syntax -->\n    <Frame drawLayer=\"BORDER\"/>\n</Ui>\n", 3),
+            ("a script", "<Ui>\n    <Frame><Scripts><OnLoad>\n        local x = = 1\n    </OnLoad></Scripts></Frame>\n</Ui>\n", 3),
+            ("a CDATA script", "<Ui>\n    <Frame><Scripts><OnLoad><![CDATA[\n        local x = = 1\n    ]]></OnLoad></Scripts></Frame>\n</Ui>\n", 1),
+        ] {
+            let mut addon = XmlAddon::open("suppress", text);
+            let uri = addon.uri.clone();
+            let diagnostics = |addon: &XmlAddon, text: &str| xml_document_diagnostics(&uri, &crate::xml::parse_xml(text), &addon.ws);
+            let found = diagnostics(&addon, text);
+            assert_eq!(found.len(), 1, "{name}: {found:?}");
+            let actions: Vec<CodeActionOrCommand> = serde_json::from_value(request_result(&mut addon.documents, &mut addon.ws, "textDocument/codeAction", serde_json::json!({
+                "textDocument": { "uri": uri.to_string() }, "range": found[0].range, "context": { "diagnostics": found },
+            }))).unwrap();
+            assert_eq!(actions.len(), offered, "{name}: {actions:?}");
+            for action in actions {
+                let CodeActionOrCommand::CodeAction(action) = action else { panic!("{action:?}") };
+                let edits = action.edit.unwrap().changes.unwrap().remove(&uri).unwrap();
+                assert_eq!(edits.len(), 1);
+                let at = |p: Position| crate::lsp::lsp_position_to_offset(text, p.line, p.character, use_utf8()) as usize;
+                let mut edited = text.to_string();
+                edited.replace_range(at(edits[0].range.start)..at(edits[0].range.end), &edits[0].new_text);
+                assert!(crate::xml::parse_xml(&edited).errors.is_empty(), "{name}, {}: {edited}", action.title);
+                assert_eq!(diagnostics(&addon, &edited), vec![], "{name}, {}: {edited}", action.title);
+            }
+        }
+        // A `.toc` has no comment that turns one off.
+        let addon = XmlAddon::open("suppress_toc", XML_PANEL);
+        let toc = abs_path_to_uri(&addon.dir.join("Demo.toc")).unwrap();
+        let diagnostic = lsp_types::Diagnostic {
+            source: Some("wowlua_ls".to_string()), code: Some(NumberOrString::String("toc-unknown-header".to_string())), ..Default::default()
+        };
+        assert!(compute_code_actions(&toc, "## Foo: 1\n", Range::default(), &[diagnostic], None, None).is_empty());
+    }
+
+    /// An `.xml` file that isn't open is checked as one, not as Lua.
+    #[test]
+    fn unopened_xml_diagnostics() {
+        let mut addon = XmlAddon::open("unopened", XML_PANEL);
+        let uri = abs_path_to_uri(&addon.dir.join("lib/templates.xml")).unwrap();
+        let mut codes = || -> Vec<String> {
+            let found = request_result(&mut addon.documents, &mut addon.ws, "textDocument/diagnostic", serde_json::json!({ "textDocument": { "uri": uri.to_string() } }));
+            found["items"].as_array().unwrap().iter().map(|d| d["code"].as_str().unwrap_or("none").to_string()).collect()
+        };
+        assert_eq!(codes(), Vec::<String>::new());
+        let path = uri_to_abs_path(&uri).unwrap();
+        std::fs::write(&path, "<Ui>\n<Frme/>\n</Ui>\n").unwrap();
+        assert_eq!(codes(), ["xml-unknown-element"]);
+        std::fs::write(&path, "<project>\n<a/>\n</project>\n").unwrap();
+        assert_eq!(codes(), Vec::<String>::new());
     }
 
     /// Typing is a document cut off anywhere: each request is answered at the end of

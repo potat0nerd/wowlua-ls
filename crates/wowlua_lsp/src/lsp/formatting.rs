@@ -21,25 +21,39 @@ pub struct FormatOptions {
 }
 
 impl FormatOptions {
-    /// The indentation `text` uses on most of its lines, for when no editor says: tabs,
-    /// or as many spaces as its lines most often go further in by. Four where it has none.
-    pub fn of_text(text: &str) -> FormatOptions {
-        let (mut tabs, mut spaces) = (0usize, 0usize);
-        let mut steps: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
-        let mut previous = 0;
-        for line in text.lines().filter(|line| !line.trim().is_empty()) {
-            let indent = line.len() - line.trim_start_matches(' ').len();
-            tabs += usize::from(line.starts_with('\t'));
-            spaces += usize::from(indent > 1);
-            if indent > previous && matches!(indent - previous, 2..=8) {
-                *steps.entry(indent - previous).or_default() += 1;
-            }
-            previous = indent;
+    /// The indentation the Lua in `text` has, for when no editor says: tabs, or as many
+    /// spaces as the first line of a block is mostly further in by. Four if nothing
+    /// shows it.
+    pub fn of_lua(text: &str) -> FormatOptions {
+        let opens_block = |line: &str| {
+            let line = line.trim_end();
+            let last_word = line.rsplit(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or_default();
+            matches!(last_word, "then" | "do" | "else" | "repeat")
+                || line.ends_with(['{', '('])
+                || line.ends_with(')') && line.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|word| word == "function")
+        };
+        let lines: Vec<&str> = text.lines().filter(|line| !line.trim().is_empty()).collect();
+        let steps = lines.windows(2).filter(|pair| opens_block(pair[0])).map(|pair| (leading_spaces(pair[0]), leading_spaces(pair[1])));
+        Self::of_steps(text, steps)
+    }
+
+    /// The indentation of `text`, given how many spaces there are before some lines and
+    /// before the ones a level further in.
+    pub fn of_steps(text: &str, steps: impl Iterator<Item = (usize, usize)>) -> FormatOptions {
+        let tabs = text.lines().filter(|line| line.starts_with('\t')).count();
+        let spaces = text.lines().filter(|line| line.starts_with("  ")).count();
+        let mut counts: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+        for step in steps.filter_map(|(outer, inner)| inner.checked_sub(outer)).filter(|step| (1..=8).contains(step)) {
+            *counts.entry(step).or_default() += 1;
         }
-        let step = steps.iter().max_by_key(|&(&step, &count)| (count, std::cmp::Reverse(step))).map_or(4, |(&step, _)| step);
+        let step = counts.iter().max_by_key(|&(&step, &count)| (count, std::cmp::Reverse(step))).map_or(4, |(&step, _)| step);
         let insert_spaces = tabs <= spaces;
         FormatOptions { tab_size: if insert_spaces { step } else { 4 }, insert_spaces, insert_final_newline: true }
     }
+}
+
+pub fn leading_spaces(line: &str) -> usize {
+    line.len() - line.trim_start_matches(' ').len()
 }
 
 /// A replacement for the bytes `start..end` of the formatted text.
@@ -559,14 +573,17 @@ mod tests {
     }
 
     #[test]
-    fn indentation_of_a_text() {
+    fn indentation_of_lua() {
         let of = |text: &str| {
-            let options = FormatOptions::of_text(text);
+            let options = FormatOptions::of_lua(text);
             if options.insert_spaces { options.tab_size } else { 0 }
         };
-        assert_eq!(of("a\n  b\n    c\n  d\n"), 2);
-        assert_eq!(of("a\n    b\n        c\n             d\n"), 4);
-        assert_eq!(of("a\n\tb\n\t\tc\n  d\n"), 0, "tabs");
-        assert_eq!(of("a\nb\n"), 4, "no indentation");
+        assert_eq!(of("if a then\n  b()\nelse\n  c()\nend\n"), 2);
+        assert_eq!(of("local t = {\n   a = 1,\n}\nfunction t:f(x)\n   return x\nend\n"), 3);
+        assert_eq!(of("while a do\n\tb()\n\tc()\nend\n"), 0, "tabs");
+        assert_eq!(of("a = 1\nb = 2\n"), 4, "no blocks");
+        // Lined up, not indented.
+        assert_eq!(of("call(a,\n     b)\ncall(c,\n     d)\nif a then\n  b()\nend\n"), 2);
+        assert_eq!(of("local x = a\n      or b\n"), 4);
     }
 }

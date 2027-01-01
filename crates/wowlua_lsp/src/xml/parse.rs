@@ -145,7 +145,8 @@ impl XmlDocument {
             let content_end = match element.close {
                 Some(close) => close.start,
                 None if element.self_closing || !element.complete => element.open.end,
-                None => usize::MAX,
+                // Left open, it ends with the first of those around it that is closed.
+                None => self.ancestors(i).find_map(|e| self.elements[e].close).map_or(usize::MAX, |close| close.start),
             };
             if element.open.end <= offset && offset <= content_end && !element.self_closing && element.complete {
                 found = Some(i);
@@ -611,6 +612,17 @@ mod tests {
         let at = |mark: char| doc.enclosing(text.find(mark).unwrap()).map(|e| doc.name(e));
         assert_eq!([at('1'), at('3'), at('4'), at('5'), at('6')], [Some("Ui"), Some("Frame"), Some("Ui"), Some("Ui"), None]);
         assert_eq!(doc.enclosing(text.len()), None);
+    }
+
+    /// An element left open ends with the one it is in.
+    #[test]
+    fn enclosing_an_unclosed_element() {
+        let text = "<Ui><Frame><Layers>1</Frame>2</Ui>";
+        let doc = parse_xml(text);
+        let at = |mark: char| doc.enclosing(text.find(mark).unwrap()).map(|e| doc.name(e));
+        assert_eq!([at('1'), at('2')], [Some("Layers"), Some("Ui")]);
+        let doc = parse_xml("<Ui><Frame>3");
+        assert_eq!(doc.enclosing(doc.text.len()).map(|e| doc.name(e)), Some("Frame"), "being typed");
     }
 
     #[test]

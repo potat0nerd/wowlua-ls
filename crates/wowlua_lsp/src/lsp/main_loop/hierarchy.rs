@@ -98,6 +98,9 @@ pub(super) fn search_references_across_workspace(
         searched_paths.insert(path);
     }
 
+    let key = XfileRefKey::new(xfile_target, include_declaration, strict_shadow, uri_to_abs_path(current_uri).as_deref(), ws);
+    let xfile_target = &key.target;
+
     // Open documents other than the current one.
     let mut unsearched: Vec<PathBuf> = Vec::new();
     let current_uri_str = current_uri.to_string();
@@ -121,14 +124,13 @@ pub(super) fn search_references_across_workspace(
         let Some(other_tree) = doc.tree.as_ref() else { continue; };
         let Some(other_analysis) = doc.analysis.as_ref() else { continue; };
         if !doc.text.contains(xfile_target.name()) { continue; }
-        let refs = other_analysis.references_for_target(other_tree, &xfile_target, include_declaration, strict_shadow);
+        let refs = key.references(other_analysis, other_tree, path.as_deref(), ws);
         push_file(&mut locations, &other_uri, &doc.text, &refs);
     }
 
     // Workspace files not currently open — from the result cache, else parsed +
     // analyzed on demand. An entry can include files opened since it was computed
     // (closing one clears the cache); skip them, they were searched live above.
-    let key = XfileRefKey { target: xfile_target, include_declaration, strict_shadow };
     let refs = unopened_file_refs(key, &searched_paths, ws);
     for (path, file_locations) in &refs.files {
         if !searched_paths.contains(path) {
@@ -142,11 +144,36 @@ pub(super) fn search_references_across_workspace(
 
 /// The cross-file reference query `find_references_across_workspace` runs for the
 /// lens at `offset` of `doc`; `None` for a file-local symbol.
-fn lens_ref_key(doc: &Document, offset: u32) -> Option<XfileRefKey> {
+fn lens_ref_key(doc: &Document, path: Option<&Path>, offset: u32, ws: &WorkspaceState) -> Option<XfileRefKey> {
     let (tree, analysis) = (doc.tree.as_ref()?, doc.analysis.as_ref()?);
     let target = analysis.reference_target_at(tree, offset)?;
     let target = if target.is_cross_file() { target } else { analysis.promote_to_cross_file(tree, &target)? };
-    Some(XfileRefKey { target, include_declaration: false, strict_shadow: false })
+    Some(XfileRefKey::new(target, false, false, path, ws))
+}
+
+impl XfileRefKey {
+    /// The query for `target`, found in the file `from`.
+    fn new(target: ReferenceTarget, include_declaration: bool, strict_shadow: bool, from: Option<&Path>, ws: &WorkspaceState) -> Self {
+        let of_addon = matches!(target, ReferenceTarget::Field { table_idx, .. } if ws.pre_globals.is_of_namespace(table_idx));
+        let scope = match from {
+            Some(from) if of_addon => SearchScope::Addon(ws.configs.toc_folder_for(from).map(Path::to_path_buf)),
+            _ => SearchScope::Workspace,
+        };
+        XfileRefKey { target, include_declaration, strict_shadow, scope }
+    }
+
+    /// Its matches in the file at `path`, other than the one it is from.
+    fn references(&self, analysis: &AnalysisResult, tree: &SyntaxTree, path: Option<&Path>, ws: &WorkspaceState) -> Vec<crate::syntax::TextRange> {
+        let of_other_addon = match (&self.scope, path) {
+            (SearchScope::Addon(addon), Some(path)) => ws.configs.toc_folder_for(path) != addon.as_deref(),
+            _ => false,
+        };
+        if of_other_addon {
+            analysis.references_from_another_addon(tree, &self.target, self.include_declaration, self.strict_shadow)
+        } else {
+            analysis.references_for_target(tree, &self.target, self.include_declaration, self.strict_shadow)
+        }
+    }
 }
 
 /// Before resolving the "N usages" lens at `offset` of `uri`: when its references
@@ -156,13 +183,14 @@ fn lens_ref_key(doc: &Document, offset: u32) -> Option<XfileRefKey> {
 /// name it contains.
 pub(super) fn prefetch_lens_references(uri: &lsp_types::Uri, offset: u32, documents: &HashMap<String, Document>, ws: &WorkspaceState) {
     let Some(doc) = documents.get(&uri.to_string()) else { return };
-    let Some(key) = lens_ref_key(doc, offset) else { return };
+    let path = uri_to_abs_path(uri);
+    let Some(key) = lens_ref_key(doc, path.as_deref(), offset, ws) else { return };
     if cached_refs(&mut ws.xfile_ref_cache.lock().unwrap(), &key, ws).is_some() {
         return;
     }
     let (Some(tree), Some(analysis)) = (doc.tree.as_ref(), doc.analysis.as_ref()) else { return };
     let mut keys: Vec<XfileRefKey> = analysis.code_lens_targets(tree).iter()
-        .filter_map(|t| lens_ref_key(doc, t.name_offset))
+        .filter_map(|t| lens_ref_key(doc, path.as_deref(), t.name_offset, ws))
         .collect();
     {
         let mut cache = ws.xfile_ref_cache.lock().unwrap();
@@ -262,7 +290,7 @@ fn search_unopened_files(keys: &[XfileRefKey], open_paths: &HashSet<PathBuf>, ws
                 wanted.iter().copied()
                     .filter_map(|i| {
                         let key = &keys[i];
-                        let refs = analysis.references_for_target(&tree, &key.target, key.include_declaration, key.strict_shadow);
+                        let refs = key.references(&analysis, &tree, Some(path), ws);
                         (!refs.is_empty()).then(|| (i, refs.iter().map(|r| Location {
                             uri: uri.clone(),
                             range: numbers.lsp_range(u32::from(r.start()) as usize, u32::from(r.end()) as usize, utf8),

@@ -13,14 +13,15 @@ XML is the workspace scan, `xml_scan.rs`, and older.) User docs: `docs/guide/xml
 | `xml/diagnostics.rs` | the lint rules (codes are in `wowlua_analysis`'s `CATALOG`, like any) |
 | `xml/completion.rs`, `xml/docs.rs` | completions; descriptions of the common elements and attributes |
 | `xml/format.rs` | the formatter |
+| `xml/suppress.rs` | where a comment that turns a diagnostic off goes |
 | `lsp/main_loop/xml_documents.rs` | the LSP side, for an open document |
 | `src/cli/check.rs`, `src/cli/format.rs` | `check` covers XML; `format` formats Lua and XML files |
 
 ## Rules
 
 - **No false alarms.** A rule that fires on a working addon is worse than a missing one. What can't be decided isn't
-  reported: names that aren't identifiers, methods of a frame with an unknown template or of a mixin none of whose
-  methods are known. Try a new rule on a folder of installed addons, where every finding has to be a real mistake, and on
+  reported: names that aren't identifiers, and methods of a frame that isn't known through and through (`Known`), down
+  to what its templates mix in, its `KeyValue`s and its `<OnLoad>`. Try a new rule on a folder of installed addons, where every finding has to be a real mistake, and on
   wow-ui-source, which has none that the schema knows.
 - **Only WoW XML.** `XmlDocument::kind` is the root element's: `<Ui>` or `<Bindings>`. Everything else gets no answer,
   also from `check` and `format`, and the JetBrains plugin doesn't send it (`WowUiXmlMatcher`).
@@ -49,7 +50,8 @@ XML is the workspace scan, `xml_scan.rs`, and older.) User docs: `docs/guide/xml
 - **Formatting** changes whitespace inside lines only, and `says_the_same` checks the result. Inline Lua moves as a block,
   and not at all if it has a multi-line string.
 - An open document is `Document::xml`, re-parsed on demand (`apply_markup_edits`) and never in the Lua pipeline
-  (`is_markup`). A rebuild changes what its names mean, so push-only clients get its diagnostics again then.
+  (`is_markup`). Parsing it for a request leaves it `dirty`: the reanalysis is when push-only clients get diagnostics.
+  A rebuild changes what its names mean, so push-only clients get its diagnostics again then.
 
 ## Not there
 

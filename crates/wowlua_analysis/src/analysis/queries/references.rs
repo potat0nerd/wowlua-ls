@@ -222,15 +222,28 @@ impl AnalysisResult {
     /// as a reference to `field` of the find-references `target` table. Beyond
     /// identity, this accepts (a) a table of this file's own that is the external
     /// `target` ([`Self::shared_table`]), (b) the addon namespace for the `@class`
-    /// declared on it, and the reverse, and (c) an inherited field, where `target` and
+    /// declared on it, the reverse, and a table in the one for the same in the other,
+    /// unless this file is of `other_addon`, whose namespace is another, and (c) an inherited field, where `target` and
     /// `resolved` are a class and one of its ancestors (in either direction).
-    fn resolved_table_matches_target(&self, tree: &SyntaxTree, target: TableIndex, field: &str, resolved: TableIndex) -> bool {
+    fn resolved_table_matches_target(&self, tree: &SyntaxTree, target: TableIndex, field: &str, resolved: TableIndex, other_addon: bool) -> bool {
         resolved == target
             || self.tables_share_field_owner(target, resolved)
             || (target.is_external()
                 && self.shared_table(tree, resolved).is_some_and(|shared| {
-                    shared == target || self.ir.ext.is_namespace_and_its_class(target, shared, field)
+                    shared == target
+                        || !other_addon
+                            && (self.ir.ext.is_namespace_and_its_class(target, shared, field, self.ir.file_path.as_deref())
+                                || self.ir.ext.is_same_place_in_namespace(target, shared))
                 }))
+    }
+
+    /// Whether the name at `range`, which this file writes to a cross-file table, is what
+    /// go-to-definition leads to: another file may have written it first.
+    fn is_definition(&self, tree: &SyntaxTree, range: TextRange) -> bool {
+        self.definitions_at(tree, u32::from(range.start())).iter().any(|definition| match definition {
+            DefinitionResult::Local(found) => found.start() <= range.start() && range.end() <= found.end(),
+            DefinitionResult::External(location) => self.ir.file_path.as_deref() == Some(location.path.as_path()),
+        })
     }
 
     /// The content range of a quoted string literal spanning `start..end`, trimming
@@ -248,6 +261,34 @@ impl AnalysisResult {
         target: &ReferenceTarget,
         include_declaration: bool,
         strict_shadow: bool,
+    ) -> Vec<TextRange> {
+        self.find_references(tree, target, include_declaration, strict_shadow, false)
+    }
+
+    /// [`Self::references_for_target`] in a file of another addon than the one `target`,
+    /// an [addon's own](PreResolvedGlobals::is_of_namespace), is from. Without an
+    /// `addonRoot` the index has one namespace for all addons, but in the game this
+    /// file's is another table. The class declared on a namespace can be named anywhere.
+    pub fn references_from_another_addon(
+        &self,
+        tree: &SyntaxTree,
+        target: &ReferenceTarget,
+        include_declaration: bool,
+        strict_shadow: bool,
+    ) -> Vec<TextRange> {
+        match target {
+            ReferenceTarget::Field { table_idx, .. } if self.table(*table_idx).class_name.is_none() => Vec::new(),
+            _ => self.find_references(tree, target, include_declaration, strict_shadow, true),
+        }
+    }
+
+    fn find_references(
+        &self,
+        tree: &SyntaxTree,
+        target: &ReferenceTarget,
+        include_declaration: bool,
+        strict_shadow: bool,
+        other_addon: bool,
     ) -> Vec<TextRange> {
         match target {
             ReferenceTarget::Symbol { idx: symbol_idx, name } => {
@@ -403,10 +444,10 @@ impl AnalysisResult {
                 // tables promoted to their EXT_BASE+ counterpart) and inherited fields (the
                 // resolved table may be a parent class of the target, or vice versa).
                 let mut results = Vec::new();
-                let matches = |resolved: TableIndex| self.resolved_table_matches_target(tree, table_idx, field_name, resolved);
-                // This file's own tables that are the external target, whose definition
-                // of the field here is its declaration.
-                let mut own_tables: HashSet<TableIndex> = HashSet::default();
+                let matches = |resolved: TableIndex| self.resolved_table_matches_target(tree, table_idx, field_name, resolved, other_addon);
+                // The tables that are the target here, whose definition of the field is its
+                // declaration.
+                let mut matched_tables: HashSet<TableIndex> = HashSet::default();
                 for token in SyntaxNode::new_root(tree).descendants_with_tokens().filter_map(|it| it.into_token()) {
                     // A `---@field` line naming the field is its declaration.
                     if token.kind() == SyntaxKind::Comment {
@@ -447,7 +488,7 @@ impl AnalysisResult {
                         };
                         if let Some(&owner) = owner_tables.iter().find(|&&cand| matches(cand)) {
                             results.push(token.text_range());
-                            if !owner.is_external() { own_tables.insert(owner); }
+                            matched_tables.insert(owner);
                         }
                     }
                 }
@@ -510,17 +551,17 @@ impl AnalysisResult {
                 if !include_declaration {
                     let mut decl_ranges: Vec<TextRange> = Vec::new();
                     let mut check_table = |tidx: TableIndex, this: &Self| {
-                        if tidx.is_external() { return; }
                         if let Some(field) = this.get_field(tidx, field_name)
                             && let Some((ds, de)) = field.def_range
                             && let Some(r) = this.def_name_token_range(tree, ds, de, field_name)
+                            && (!tidx.is_external() || this.is_definition(tree, r))
                         {
                             decl_ranges.push(r);
                         }
                     };
                     check_table(table_idx, self);
-                    for &own in &own_tables {
-                        check_table(own, self);
+                    for &matched in &matched_tables {
+                        check_table(matched, self);
                     }
                     // For external targets, also check local tables with matching class_name.
                     if table_idx.is_external() {

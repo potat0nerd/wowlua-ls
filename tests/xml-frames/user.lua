@@ -345,3 +345,18 @@ local commit = card.Field:Commit()
 --    ^ hover: (local) commit: number
 local direct = DemoCardMixin:Count()
 --    ^ hover: (local) direct: number
+
+-- A mixin's class may inherit the template that mixes it in: no circle
+---@class Demo.Loop : DemoLoopTemplate
+DemoLoopMixin = {}
+
+function DemoLoopMixin:GetIcon()
+    return self.Icon
+end
+
+local loopIcon = DemoLoopMixin:GetIcon()
+--    ^ hover: (local) loopIcon: Texture
+---@type DemoLoopTemplate
+local loop
+local iconOfLoop = loop:GetIcon()
+--    ^ hover: (local) iconOfLoop: Texture

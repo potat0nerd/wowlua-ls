@@ -10,5 +10,13 @@
             <OnEnter method="OnEnter"/>
         </Scripts>
     </Button>
-    <Frame name="DemoShelf" intrinsic="true"/>
+    <Frame name="DemoShelf" intrinsic="true" mixin="DemoPanelMixin"/>
+    <frame Name="DemoLowerTemplate" Virtual="TRUE" Mixin="DemoPanelMixin">
+        <layers><layer><texture ParentKey="Icon"/></layer></layers>
+    </frame>
+    <!-- What these get isn't all known. -->
+    <Frame name="DemoLateTemplate" virtual="true" mixin="DemoLateMixin"/>
+    <Frame name="DemoLaterTemplate" virtual="true" inherits="DemoLateTemplate"/>
+    <!-- @diagnostic disable-next-line: xml-undefined-template -->
+    <Frame name="DemoForeignTemplate" virtual="true" inherits="TemplateOfAnotherAddon"/>
 </Ui>

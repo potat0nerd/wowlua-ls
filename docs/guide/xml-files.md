@@ -52,6 +52,8 @@ The [Diagnostics guide](/guide/diagnostics#ui-xml-diagnostics) explains each. Li
 <!-- @diagnostic enable: xml-unknown-attribute -->
 ```
 
+A comment above a tag, or at the end of its last line (`disable-line`), counts for all of the tag's lines. Your editor's quick fixes write these comments for you.
+
 [`wowlua_ls check`](/guide/cli) reports them along with the ones of your Lua files. Files of a [`library`](/guide/configuration#library) aren't checked.
 
 ## Formatting

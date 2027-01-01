@@ -248,6 +248,11 @@
         </Frames>
     </Frame>
 
+    <!-- The mixin's class inherits the template (user.lua). -->
+    <Frame name="DemoLoopTemplate" virtual="true" mixin="DemoLoopMixin">
+        <Layers><Layer level="ARTWORK"><Texture parentKey="Icon"/></Layer></Layers>
+    </Frame>
+
     <!-- A font is a global, a virtual one too. -->
     <Font name="DemoHeadlineFont" font="Fonts\FRIZQT__.ttf" virtual="true">
         <FontHeight><AbsValue val="18"/></FontHeight>

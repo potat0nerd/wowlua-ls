@@ -30,6 +30,16 @@
             <OnUpdate>if 1 &lt; 2 the print(1) end</OnUpdate> <!-- diag: xml-syntax -->
         </Scripts>
     </Button>
+    <Frame name="L">
+        <Frames>
+            <DemoShelf><Scripts><OnLoad method="OnLoaded"/></Scripts></DemoShelf> <!-- diag: xml-undefined-handler -->
+            <button mixin="DemoPanelMixin"><scripts><onclick method="OnClicked"/></scripts></button> <!-- diag: xml-undefined-handler -->
+            <Frame>
+                <Mixins><Mixin key="DemoPanelMixin"/></Mixins>
+                <Scripts><OnLoad method="OnLoaded"/></Scripts> <!-- diag: xml-undefined-handler -->
+            </Frame>
+        </Frames>
+    </Frame>
     <Frame name="H" inherits="DemoCardTemplate">
         <Scripts><OnLoad method="OnCardLoaded"/></Scripts> <!-- diag: xml-undefined-handler -->
     </Frame>

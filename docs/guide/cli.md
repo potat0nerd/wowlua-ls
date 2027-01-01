@@ -39,7 +39,7 @@ wowlua_ls format path/to/addon
 wowlua_ls format Core.lua UI/Panel.xml
 ```
 
-Only indentation and the spacing within lines change, never line breaks. Each file keeps the indentation it mostly uses; choose one for all with `--indent tabs` or `--indent 4`. In a directory, [ignored](/guide/configuration#ignore) and [library](/guide/configuration#library) files are skipped, and so are files that [`format.enable`](/reference/configuration#format-enable) turns formatting off for.
+Only indentation and the spacing within lines change, never line breaks. Each file keeps the indentation it mostly uses; choose one for all with `--indent tabs` or `--indent 4`. In a directory, [ignored](/guide/configuration#ignore) and [library](/guide/configuration#library) files are skipped, and so are files that [`format.enable`](/reference/configuration#format-enable) turns formatting off for. If one of the folder's `.wowluarc.json` files can't be loaded, nothing is formatted, since it's what says which files those are. Files of other kinds are skipped.
 
 `--check` changes nothing: it lists the files that aren't formatted and exits with `1` if there are any. A file with syntax errors is left alone and named, which also makes the exit code `1`.
 

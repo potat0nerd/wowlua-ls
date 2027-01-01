@@ -6,7 +6,19 @@
 //! thrown away.
 
 use super::parse::{parse_xml, Span, TokenKind, XmlDocument};
-use crate::lsp::formatting::FormatOptions;
+use crate::lsp::formatting::{leading_spaces, FormatOptions};
+
+/// The indentation a document has: how much further in than its parent an element is,
+/// where both start a line.
+pub fn indentation(doc: &XmlDocument) -> FormatOptions {
+    let indent = |element: usize| {
+        let start = doc.elements[element].open.start;
+        let line = &doc.text[doc.text[..start].rfind('\n').map_or(0, |i| i + 1)..start];
+        line.trim_start_matches('\u{feff}').trim().is_empty().then(|| leading_spaces(line))
+    };
+    let steps = (0..doc.elements.len()).filter_map(|e| Some((indent(doc.elements[e].parent?)?, indent(e)?)));
+    FormatOptions::of_steps(&doc.text, steps)
+}
 
 /// `text` formatted, or `None` when it has errors or isn't a WoW addon's XML.
 pub fn format_xml(text: &str, options: FormatOptions) -> Option<String> {
@@ -27,19 +39,34 @@ pub fn format_xml(text: &str, options: FormatOptions) -> Option<String> {
 fn says_the_same(a: &XmlDocument, b: &XmlDocument) -> bool {
     fn content(doc: &XmlDocument) -> Vec<String> {
         let lines = |span: Span| doc.slice(span).lines().map(str::trim).collect::<Vec<_>>().join("\n");
-        let blank = |kind: TokenKind, span: Span| kind == TokenKind::Text && doc.slice(span).trim().is_empty();
-        doc.tokens.iter().filter(|token| !blank(token.kind, token.span)).map(|token| match token.kind {
-            TokenKind::Open(e) => {
-                let element = &doc.elements[e];
-                let attributes: Vec<String> = element.attributes.iter()
-                    .map(|a| format!("{}={}", doc.slice(a.name), a.value.map_or("", |v| doc.slice(v))))
-                    .collect();
-                format!("<{} {} {}", doc.name(e), attributes.join(" "), element.self_closing)
+        let mut kept: Option<usize> = None;
+        let mut said = Vec::new();
+        for token in &doc.tokens {
+            match token.kind {
+                TokenKind::Open(element) if kept.is_none() && has_multiline_string(doc, element) => kept = Some(element),
+                TokenKind::Close(element) if element == kept => kept = None,
+                // All of it counts here, but for the indentation of the closing tag.
+                _ if kept.is_some() => {
+                    said.push(doc.slice(token.span).trim_end_matches([' ', '\t']).to_string());
+                    continue;
+                }
+                TokenKind::Text if doc.slice(token.span).trim().is_empty() => continue,
+                _ => {}
             }
-            TokenKind::Close(_) => doc.slice(token.span).split_whitespace().collect(),
-            TokenKind::CData | TokenKind::Declaration => doc.slice(token.span).to_string(),
-            _ => lines(token.span).trim_end().to_string(),
-        }).collect()
+            said.push(match token.kind {
+                TokenKind::Open(e) => {
+                    let element = &doc.elements[e];
+                    let attributes: Vec<String> = element.attributes.iter()
+                        .map(|a| format!("{}={}", doc.slice(a.name), a.value.map_or("", |v| doc.slice(v))))
+                        .collect();
+                    format!("<{} {} {}", doc.name(e), attributes.join(" "), element.self_closing)
+                }
+                TokenKind::Close(_) => doc.slice(token.span).split_whitespace().collect(),
+                TokenKind::CData | TokenKind::Declaration => doc.slice(token.span).to_string(),
+                _ => lines(token.span).trim_end().to_string(),
+            });
+        }
+        said
     }
     // A line break may be added at the end.
     let lines = |doc: &XmlDocument| doc.text.trim_end().matches('\n').count();
@@ -63,13 +90,21 @@ impl<'a> Formatter<'a> {
 
     fn run(mut self) -> String {
         let mut depth = 0usize;
+        // The script whose text stays as it is, until it is closed.
+        let mut kept: Option<usize> = None;
         for token in &self.doc.tokens {
             let text = self.doc.slice(token.span);
+            if kept.is_some() && token.kind != TokenKind::Close(kept) {
+                self.out.push_str(text);
+                continue;
+            }
+            kept = None;
             match token.kind {
                 TokenKind::Open(element) => {
                     self.start_line(depth);
                     self.tag(element);
                     depth += usize::from(!self.doc.elements[element].self_closing);
+                    kept = has_multiline_string(self.doc, element).then_some(element);
                 }
                 TokenKind::Close(_) => {
                     depth = depth.saturating_sub(1);
@@ -216,14 +251,9 @@ impl<'a> Formatter<'a> {
         // What is between the last line break and the next tag is that tag's indentation.
         let last = rest.len().wrapping_sub(1);
         let leftmost = rest.iter().filter(|line| !line.trim().is_empty()).map(|line| indent_of(line)).min();
-        let keep = has_multiline_string(text);
         self.out.push_str(if rest.is_empty() { first } else { first.trim_end_matches([' ', '\t']) });
         for (i, line) in rest.iter().enumerate() {
             self.out.push('\n');
-            if keep && !(i == last && line.trim().is_empty()) {
-                self.out.push_str(line);
-                continue;
-            }
             let content = line.trim_start_matches([' ', '\t']);
             if content.trim().is_empty() {
                 // A `\r` of the line break after it.
@@ -278,10 +308,11 @@ fn width(text: &str, tab: usize) -> usize {
     })
 }
 
-/// Whether the Lua in `text` has a string over several lines, whose text the
+/// Whether the Lua in `element` has a string over several lines, whose text the
 /// indentation of its lines is part of.
-fn has_multiline_string(text: &str) -> bool {
-    text.contains("[[") || text.contains("[=") || text.lines().any(|line| line.ends_with('\\'))
+fn has_multiline_string(doc: &XmlDocument, element: usize) -> bool {
+    doc.content(element).into_iter().map(|span| doc.slice(span))
+        .any(|text| text.contains("[[") || text.contains("[=") || text.lines().any(|line| line.ends_with('\\')))
 }
 
 #[cfg(test)]
@@ -334,9 +365,29 @@ mod tests {
         check("<Ui>\n<OnLoad><![CDATA[\n x()\n]]></OnLoad>\n</Ui>\n", "<Ui>\n    <OnLoad><![CDATA[\n x()\n]]></OnLoad>\n</Ui>\n", SPACES);
     }
 
+    /// An XML comment splits a script's text; a string around it is one all the same.
+    #[test]
+    fn strings_around_a_comment_are_kept() {
+        let script = "    x = [[\n  one <!-- c -->\n    two\n <!-- d -->\n]]\n";
+        check(&format!("<Ui>\n<OnLoad>\n{script}</OnLoad>\n</Ui>\n"), &format!("<Ui>\n    <OnLoad>\n{script}    </OnLoad>\n</Ui>\n"), SPACES);
+    }
+
     #[test]
     fn comments_move_whole() {
         check("<Ui>\n<!-- a\n     b\n-->\n<A/> <!--  c  -->\n</Ui>\n", "<Ui>\n    <!-- a\n         b\n    -->\n    <A/> <!--  c  -->\n</Ui>\n", SPACES);
+    }
+
+    #[test]
+    fn indentation_of_a_document() {
+        let of = |text: &str| {
+            let options = indentation(&parse_xml(text));
+            if options.insert_spaces { options.tab_size } else { 0 }
+        };
+        assert_eq!(of("<Ui>\n  <A>\n    <B/>\n  </A>\n</Ui>"), 2);
+        assert_eq!(of("<Ui>\n\t<A>\n\t\t<B/>\n\t</A>\n</Ui>"), 0, "tabs");
+        // Attributes lined up under the first one say nothing.
+        assert_eq!(of("<Ui>\n    <A x=\"1\"\n       y=\"2\"/>\n    <A x=\"1\"\n       y=\"2\"/>\n</Ui>"), 4);
+        assert_eq!(of("<Ui/>"), 4);
     }
 
     #[test]

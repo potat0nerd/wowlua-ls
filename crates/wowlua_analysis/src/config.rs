@@ -598,6 +598,12 @@ impl ProjectConfigs {
         result
     }
 
+    /// The folder of the addon `file_path` is part of: the outermost one above it with a
+    /// `.toc`. A library with a `.toc` of its own is loaded by the addon it is in.
+    pub fn toc_folder_for(&self, file_path: &Path) -> Option<&Path> {
+        file_path.ancestors().skip(1).filter_map(|dir| self.toc_directories.get(dir)).last().map(PathBuf::as_path)
+    }
+
     /// Get effective disabled diagnostics for a file.
     /// Isolated: starts from `DEFAULT_DISABLED_CODES`, then applies only the
     /// nearest ancestor config's `disable` list (unioned in) and `enable` list

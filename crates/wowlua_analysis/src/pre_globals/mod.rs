@@ -5602,11 +5602,34 @@ impl PreResolvedGlobals {
         addon_root.and_then(|root| self.addon_tables.get(root)).copied()
     }
 
+    /// Whether `table` is one addon's own: its namespace, a table stored in that, or a
+    /// `@class` declared on it. Where addons have no `addonRoot`, several may share it
+    /// here, which don't in the game.
+    pub fn is_of_namespace(&self, table: TableIndex) -> bool {
+        table.is_external()
+            && (self.addon_table_idx == Some(table)
+                || self.addon_tables.values().any(|&namespace| namespace == table)
+                || self.table(table).class_name.as_ref().is_some_and(|name| self.addon_ns_class_own_fields.contains_key(name))
+                || self.slot_table_paths().get(&table).is_some_and(|path| path.root == crate::analysis::queries::PathRoot::AddonNs))
+    }
+
+    /// Whether `a` and `b` are the same place in an addon's namespace (`ns.Tools`). Where
+    /// a `@class` is declared on the namespace, both may hold a table for it. Says
+    /// nothing of which addon: the tables have to be of one.
+    pub fn is_same_place_in_namespace(&self, a: TableIndex, b: TableIndex) -> bool {
+        let paths = self.slot_table_paths();
+        paths.get(&a).is_some_and(|path| {
+            path.root == crate::analysis::queries::PathRoot::AddonNs && !path.fields.is_empty() && paths.get(&b) == Some(path)
+        })
+    }
+
     /// Whether `a` and `b` are an addon namespace and a `@class` declared on it: two
     /// tables for the one holding `field`. Where one namespace stands for several
-    /// addons (no `addonRoot`), each declaring its own class, the class is the
-    /// namespace only for the fields it got from it.
-    pub fn is_namespace_and_its_class(&self, a: TableIndex, b: TableIndex, field: &str) -> bool {
+    /// addons (no `addonRoot`), that is asked for `file`, whose namespace has the class
+    /// declared in the same addon's folder, or, where no `.toc` tells the addons apart,
+    /// the one whose field it got.
+    pub fn is_namespace_and_its_class(&self, a: TableIndex, b: TableIndex, field: &str, file: Option<&Path>) -> bool {
+        let folder = |path: &Path| self.project_configs.as_ref()?.toc_folder_for(path).map(Path::to_path_buf);
         let declared_on = |class: TableIndex, namespace: TableIndex| {
             let Some(name) = self.table(class).class_name.as_ref()
                 .filter(|name| self.addon_ns_class_own_fields.contains_key(*name) && self.classes.get(*name) == Some(&class))
@@ -5614,9 +5637,15 @@ impl PreResolvedGlobals {
             if let Some((root, _)) = self.addon_tables.iter().find(|(_, table)| **table == namespace) {
                 return self.addon_root_classes.get(root).is_some_and(|names| names.contains(name));
             }
+            if self.addon_table_idx != Some(namespace) {
+                return false;
+            }
+            let declared = self.class_locations.get(name).and_then(|location| folder(&location.path));
+            if let (Some(declared), Some(here)) = (declared, file.and_then(folder)) {
+                return declared == here;
+            }
             let holds = |table: TableIndex| self.table(table).fields.get(field).map(|fi| fi.expr);
-            self.addon_table_idx == Some(namespace)
-                && (self.addon_ns_class_own_fields.len() == 1 || holds(class).is_some_and(|expr| holds(namespace) == Some(expr)))
+            self.addon_ns_class_own_fields.len() == 1 || holds(class).is_some_and(|expr| holds(namespace) == Some(expr))
         };
         declared_on(a, b) || declared_on(b, a)
     }

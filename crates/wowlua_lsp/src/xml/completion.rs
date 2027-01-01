@@ -124,9 +124,12 @@ impl Completer<'_> {
             "" => all(self.elements(self.doc.enclosing(open), Span::new(self.offset, self.offset))),
             typed if typed.starts_with('/') && !typed.contains(|c: char| c == '>' || c.is_whitespace()) => {
                 let Some(element) = self.doc.enclosing(open).or_else(|| self.closed_at(open)) else { return Completions::default() };
-                let end = if self.doc.text[self.offset..].starts_with('>') { "" } else { ">" };
+                // The rest of a name the cursor is in goes too.
+                let after = &self.doc.text[self.offset..];
+                let rest = after.find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | ':' | '-' | '.'))).unwrap_or(after.len());
+                let end = if after[rest..].trim_start_matches([' ', '\t']).starts_with('>') { "" } else { ">" };
                 let name = self.doc.name(element);
-                let item = Item::new(name, ItemKind::Element, Span::new(open + 2, self.offset));
+                let item = Item::new(name, ItemKind::Element, Span::new(open + 2, self.offset + rest));
                 all(vec![Item { insert: format!("{name}{end}"), ..item }])
             }
             _ => Completions::default(),

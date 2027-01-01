@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use super::parse::{Span, Token, TokenKind, XmlDocument};
+use super::schema::schemas_for;
 use crate::config::ProjectConfigs;
 use crate::pre_globals::PreResolvedGlobals;
 use crate::types::{Expr, SymbolIdentifier, TableIndex, ValueType};
@@ -229,9 +230,11 @@ pub fn resolve_key(doc: &XmlDocument, element: usize, path: &str) -> Option<KeyT
 }
 
 /// Whether the element is an object (a frame, a texture), not a part of one's
-/// description.
+/// description. One the schema doesn't have is taken for an addon's own
+/// (`intrinsic="true"`).
 fn is_object(doc: &XmlDocument, element: usize) -> bool {
-    xml_element_to_frame_type(doc.name(element)).is_some()
+    let name = doc.name(element);
+    xml_element_to_frame_type(name).is_some() || !schemas_for(0).iter().any(|schema| schema.has_element(name))
 }
 
 /// The objects in `element` that have a `parentKey`, with it.
@@ -251,31 +254,44 @@ pub fn declaration(doc: &XmlDocument, name: &str) -> Option<usize> {
 /// first as it is applied over the others, what it inherits, and its widget type.
 /// Names nothing defines are left out.
 pub fn lua_type(doc: &XmlDocument, element: usize, workspace: &Workspace) -> Option<String> {
-    let widget = xml_element_to_frame_type(doc.name(element))?;
+    // An addon's own element is of the class it is declared by.
+    let widget = xml_element_to_frame_type(doc.name(element)).map(str::to_string)
+        .or_else(|| workspace.template(doc.name(element)).filter(|name| workspace.has_class(name)))?;
     let mut types: Vec<String> = Vec::new();
-    for index in 0..doc.elements[element].attributes.len() {
-        for (kind, span) in references(doc, element, index) {
-            let name = doc.slice(span);
-            if !is_identifier(name) {
-                continue;
-            }
-            match kind {
-                Reference::Mixin => {
-                    if let Some(class) = workspace.mixin_class(name) {
-                        types.insert(0, class);
-                    }
+    for (kind, name) in sources(doc, element).filter(|(_, name)| is_identifier(name)) {
+        match kind {
+            Reference::Mixin => {
+                if let Some(class) = workspace.mixin_class(name) {
+                    types.insert(0, class);
                 }
-                Reference::Template => types.extend(workspace.template(name).filter(|name| workspace.has_class(name))),
-                _ => {}
             }
+            _ => types.extend(workspace.template(name).filter(|name| workspace.has_class(name))),
         }
     }
     // A named frame has what Lua code defines on it by that name.
     if let Some(name) = doc.value(element, "name").filter(|name| is_identifier(name) && workspace.has_class(name)) {
         types.insert(0, name.to_string());
     }
-    types.push(widget.to_string());
+    types.push(widget);
     Some(types.join(" & "))
+}
+
+/// The templates and mixins `element` names, in its attributes and in the `<Mixins>` in
+/// it.
+pub fn sources(doc: &XmlDocument, element: usize) -> impl Iterator<Item = (Reference, &str)> {
+    let attributes = (0..doc.elements[element].attributes.len())
+        .flat_map(move |index| references(doc, element, index))
+        .filter(|(kind, _)| matches!(kind, Reference::Template | Reference::Mixin))
+        .map(|(kind, span)| (kind, doc.slice(span)));
+    let elements = children_named(doc, element, "Mixins")
+        .flat_map(|mixins| children_named(doc, mixins, "Mixin"))
+        .filter_map(|mixin| Some((Reference::Mixin, doc.value(mixin, "key")?.trim())));
+    attributes.chain(elements)
+}
+
+/// The elements directly in `element` with this name.
+pub fn children_named<'a>(doc: &'a XmlDocument, element: usize, name: &'a str) -> impl Iterator<Item = usize> + 'a {
+    doc.elements[element].children.iter().copied().filter(move |&child| doc.name(child).eq_ignore_ascii_case(name))
 }
 
 /// A piece of Lua that means what a name in the XML does, and where in it the name is.
@@ -330,7 +346,8 @@ pub fn lua_query(doc: &XmlDocument, element: usize, kind: Reference, name: &str,
 
 /// The element a script handler's is for: `<Frame><Scripts><OnLoad>`.
 pub fn handler_frame(doc: &XmlDocument, handler: usize) -> Option<usize> {
-    doc.ancestors(handler).find(|&e| xml_element_to_frame_type(doc.name(e)).is_some())
+    let scripts = doc.elements[handler].parent.filter(|&e| doc.name(e).eq_ignore_ascii_case("Scripts"))?;
+    doc.elements[scripts].parent
 }
 
 #[cfg(test)]

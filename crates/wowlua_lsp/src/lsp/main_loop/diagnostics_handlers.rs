@@ -180,6 +180,8 @@ pub(super) fn push_fresh_diagnostics(
 ) {
     if doc.is_markup() {
         doc.apply_markup_edits();
+        doc.pending_line_delta = None;
+        doc.pending_edit_map = None;
         let items = markup_diagnostics(uri, doc, ws);
         doc.cached_diagnostics = Some(items.clone());
         publish_diagnostics(connection, uri, items);
@@ -346,6 +348,9 @@ pub(super) fn handle_document_diagnostic(
                 }
                 Err(_) => Vec::new(),
             }
+        } else if is_xml_extension(&path) {
+            crate::syntax::read_source_file(&path)
+                .map_or(Vec::new(), |text| xml_document_diagnostics(uri, &crate::xml::parse_xml(&text), ws))
         } else {
             match crate::syntax::read_source_file(&path) {
                 Ok(text) => {

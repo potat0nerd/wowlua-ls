@@ -96,7 +96,19 @@ impl XmlCalls {
 /// Whether an element holds a script: a frame's `<On*>`, `<PreClick>` or
 /// `<PostClick>` handler, or a key binding.
 pub fn is_script_element(tag_name: &str) -> bool {
-    tag_name.starts_with("On") || matches!(tag_name, "PreClick" | "PostClick" | "Binding")
+    let is = |name: &str| tag_name.eq_ignore_ascii_case(name);
+    tag_name.get(..2).is_some_and(|start| start.eq_ignore_ascii_case("On")) || is("PreClick") || is("PostClick") || is("Binding")
+}
+
+/// An element's name as the schema spells it, for the ones the scan looks for by name:
+/// the client reads names in any case.
+fn element_name(e: &quick_xml::events::BytesStart<'_>) -> String {
+    const KNOWN: [&str; 8] = ["Script", "Include", "KeyValue", "Mixin", "Font", "FontFamily", "Binding", "OnLoad"];
+    let name = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
+    match KNOWN.iter().find(|known| known.eq_ignore_ascii_case(&name)) {
+        Some(known) => known.to_string(),
+        None => name,
+    }
 }
 
 /// Mutable scanning context threaded through parsing helpers.
@@ -121,78 +133,78 @@ struct ScanContext {
 /// type would lose its methods (`PlayerModel:SetUnit`, `Alpha:SetFromAlpha`) and
 /// cause false `undefined-field`. The rest map to their schema base type.
 pub fn xml_element_to_frame_type(element: &str) -> Option<&'static str> {
-    match element {
-        "Frame" | "POIFrame" | "TaxiRouteFrame" | "TestFrame" => Some("Frame"),
-        "WorldFrame" => Some("WorldFrame"),
-        "Checkout" => Some("Checkout"),
-        "OffScreenFrame" => Some("OffScreenFrame"),
-        "FogOfWarFrame" => Some("FogOfWarFrame"),
-        "ArchaeologyDigSiteFrame" => Some("ArchaeologyDigSiteFrame"),
-        "QuestPOIFrame" => Some("QuestPOIFrame"),
-        "ScenarioPOIFrame" => Some("ScenarioPOIFrame"),
-        "UnitPositionFrame" => Some("UnitPositionFrame"),
-        "Button" => Some("Button"),
-        "CheckButton" => Some("CheckButton"),
-        "EditBox" => Some("EditBox"),
-        "ScrollFrame" => Some("ScrollFrame"),
-        "StatusBar" => Some("StatusBar"),
-        "Slider" => Some("Slider"),
-        "Cooldown" => Some("Cooldown"),
-        "GameTooltip" => Some("GameTooltip"),
-        "MessageFrame" => Some("MessageFrame"),
-        "ScrollingMessageFrame" => Some("ScrollingMessageFrame"),
-        "Minimap" => Some("Minimap"),
-        "ColorSelect" => Some("ColorSelect"),
-        "SimpleHTML" => Some("SimpleHTML"),
-        "Browser" => Some("Browser"),
-        "MovieFrame" => Some("MovieFrame"),
-        "Model" | "UiCamera" => Some("Model"),
-        "ModelFFX" => Some("ModelFFX"),
-        "MapScene" => Some("MapScene"),
-        "PlayerModel" => Some("PlayerModel"),
-        "DressUpModel" => Some("DressUpModel"),
-        "CinematicModel" => Some("CinematicModel"),
-        "TabardModel" => Some("TabardModel"),
-        "ModelScene" => Some("ModelScene"),
-        "Texture" | "NormalTexture" | "PushedTexture" | "DisabledTexture" | "HighlightTexture"
-        | "CheckedTexture" | "DisabledCheckedTexture" | "BarTexture" | "ThumbTexture"
-        | "SwipeTexture" | "EdgeTexture" | "BlingTexture" | "ColorWheelTexture"
-        | "ColorWheelThumbTexture" | "ColorValueTexture" | "ColorValueThumbTexture"
-        | "ColorAlphaTexture" | "ColorAlphaThumbTexture" => Some("Texture"),
-        "MaskTexture" => Some("MaskTexture"),
-        "Line" => Some("Line"),
-        "FontString" | "ButtonText" | "FontStringHeader1" | "FontStringHeader2"
+    match element.to_ascii_lowercase().as_str() {
+        "frame" | "poiframe" | "taxirouteframe" | "testframe" => Some("Frame"),
+        "worldframe" => Some("WorldFrame"),
+        "checkout" => Some("Checkout"),
+        "offscreenframe" => Some("OffScreenFrame"),
+        "fogofwarframe" => Some("FogOfWarFrame"),
+        "archaeologydigsiteframe" => Some("ArchaeologyDigSiteFrame"),
+        "questpoiframe" => Some("QuestPOIFrame"),
+        "scenariopoiframe" => Some("ScenarioPOIFrame"),
+        "unitpositionframe" => Some("UnitPositionFrame"),
+        "button" => Some("Button"),
+        "checkbutton" => Some("CheckButton"),
+        "editbox" => Some("EditBox"),
+        "scrollframe" => Some("ScrollFrame"),
+        "statusbar" => Some("StatusBar"),
+        "slider" => Some("Slider"),
+        "cooldown" => Some("Cooldown"),
+        "gametooltip" => Some("GameTooltip"),
+        "messageframe" => Some("MessageFrame"),
+        "scrollingmessageframe" => Some("ScrollingMessageFrame"),
+        "minimap" => Some("Minimap"),
+        "colorselect" => Some("ColorSelect"),
+        "simplehtml" => Some("SimpleHTML"),
+        "browser" => Some("Browser"),
+        "movieframe" => Some("MovieFrame"),
+        "model" | "uicamera" => Some("Model"),
+        "modelffx" => Some("ModelFFX"),
+        "mapscene" => Some("MapScene"),
+        "playermodel" => Some("PlayerModel"),
+        "dressupmodel" => Some("DressUpModel"),
+        "cinematicmodel" => Some("CinematicModel"),
+        "tabardmodel" => Some("TabardModel"),
+        "modelscene" => Some("ModelScene"),
+        "texture" | "normaltexture" | "pushedtexture" | "disabledtexture" | "highlighttexture"
+        | "checkedtexture" | "disabledcheckedtexture" | "bartexture" | "thumbtexture"
+        | "swipetexture" | "edgetexture" | "blingtexture" | "colorwheeltexture"
+        | "colorwheelthumbtexture" | "colorvaluetexture" | "colorvaluethumbtexture"
+        | "coloralphatexture" | "coloralphathumbtexture" => Some("Texture"),
+        "masktexture" => Some("MaskTexture"),
+        "line" => Some("Line"),
+        "fontstring" | "buttontext" | "FontStringHeader1" | "FontStringHeader2"
         | "FontStringHeader3" => Some("FontString"),
-        "AnimationGroup" => Some("AnimationGroup"),
-        "Animation" => Some("Animation"),
-        "Alpha" => Some("Alpha"),
-        "Scale" => Some("Scale"),
-        "LineScale" => Some("LineScale"),
-        "Translation" => Some("Translation"),
-        "LineTranslation" => Some("LineTranslation"),
-        "Rotation" => Some("Rotation"),
-        "Path" => Some("Path"),
-        "TextureCoordTranslation" => Some("TextureCoordTranslation"),
-        "FlipBook" => Some("FlipBook"),
-        "VertexColor" => Some("VertexColor"),
-        "DropdownButton" => Some("DropdownButton"),
+        "animationgroup" => Some("AnimationGroup"),
+        "animation" => Some("Animation"),
+        "alpha" => Some("Alpha"),
+        "scale" => Some("Scale"),
+        "linescale" => Some("LineScale"),
+        "translation" => Some("Translation"),
+        "linetranslation" => Some("LineTranslation"),
+        "rotation" => Some("Rotation"),
+        "path" => Some("Path"),
+        "texturecoordtranslation" => Some("TextureCoordTranslation"),
+        "flipbook" => Some("FlipBook"),
+        "vertexcolor" => Some("VertexColor"),
+        "dropdownbutton" => Some("DropdownButton"),
         // Modern Blizzard intrinsic widget element types (defined `intrinsic="true"`
         // in SharedXML and friends). Addons use these as element tags even though the
         // intrinsic isn't declared in the addon's own XML, so they must be recognized
         // as frame elements — otherwise their `mixin=` names leak `create-global` and
         // no template `@class` is generated. Each has its own stub class carrying the
         // intrinsic-specific methods (e.g. ItemButton:GetItemID).
-        "ItemButton" => Some("ItemButton"),
-        "AuraContainer" => Some("AuraContainer"),
-        "AuraButton" => Some("AuraButton"),
-        "EventFrame" => Some("EventFrame"),
-        "EventButton" => Some("EventButton"),
-        "EventEditBox" => Some("EventEditBox"),
-        "EventScrollFrame" => Some("EventScrollFrame"),
-        "UIThemeContainerFrame" => Some("UIThemeContainerFrame"),
-        "ContainedAlertFrame" => Some("ContainedAlertFrame"),
-        "DropDownToggleButton" => Some("DropDownToggleButton"),
-        "FontFamily" => Some("Font"),
+        "itembutton" => Some("ItemButton"),
+        "auracontainer" => Some("AuraContainer"),
+        "aurabutton" => Some("AuraButton"),
+        "eventframe" => Some("EventFrame"),
+        "eventbutton" => Some("EventButton"),
+        "eventeditbox" => Some("EventEditBox"),
+        "eventscrollframe" => Some("EventScrollFrame"),
+        "uithemecontainerframe" => Some("UIThemeContainerFrame"),
+        "containedalertframe" => Some("ContainedAlertFrame"),
+        "dropdowntogglebutton" => Some("DropDownToggleButton"),
+        "fontfamily" => Some("Font"),
         _ => None,
     }
 }
@@ -353,7 +365,7 @@ pub fn xml_loaded_files(text: &str) -> Vec<String> {
         buf.clear();
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(ref e) | Event::Empty(ref e))
-                if matches!(e.local_name().as_ref(), b"Script" | b"Include") =>
+                if matches!(element_name(e).as_str(), "Script" | "Include") =>
             {
                 if let Some(file) = get_attr(e, b"file").filter(|f| !f.trim().is_empty()) {
                     files.push(file.trim().to_string());
@@ -438,8 +450,7 @@ fn scan(text: &str, path: &Path, fonts: bool) -> XmlScanResult {
         }
         match event {
             Ok(Event::Start(ref e)) => {
-                let tag_name =
-                    String::from_utf8_lossy(e.local_name().as_ref()).to_string();
+                let tag_name = element_name(e);
                 if script_depth > 0 {
                     if tag_name == "Script" {
                         script_depth += 1;
@@ -454,8 +465,7 @@ fn scan(text: &str, path: &Path, fonts: bool) -> XmlScanResult {
                 process_open_tag(e, &tag_name, tag_start, false, path, &mut ctx);
             }
             Ok(Event::Empty(ref e)) => {
-                let tag_name =
-                    String::from_utf8_lossy(e.local_name().as_ref()).to_string();
+                let tag_name = element_name(e);
                 if script_depth > 0 {
                     continue;
                 }
@@ -467,10 +477,8 @@ fn scan(text: &str, path: &Path, fonts: bool) -> XmlScanResult {
                 process_open_tag(e, &tag_name, tag_start, true, path, &mut ctx);
             }
             Ok(Event::End(ref e)) => {
-                let tag_name =
-                    String::from_utf8_lossy(e.local_name().as_ref()).to_string();
                 if script_depth > 0 {
-                    if tag_name == "Script" {
+                    if e.local_name().as_ref().eq_ignore_ascii_case(b"Script") {
                         script_depth -= 1;
                     }
                     continue;
@@ -672,7 +680,7 @@ fn process_open_tag(
     }
 
     // Extract handler function names from <On* function="..."> script handler elements
-    if tag_name.starts_with("On")
+    if tag_name.get(..2).is_some_and(|start| start.eq_ignore_ascii_case("On"))
         && let Some(handler) = get_attr(e, b"function")
         && is_valid_global_name(&handler)
     {
@@ -699,15 +707,16 @@ fn process_open_tag(
     }
 
     // Determine if this is a frame-like element
-    let is_intrinsic_usage = ctx.intrinsics.contains_key(tag_name);
+    let intrinsic = ctx.intrinsics.iter().find(|(name, _)| name.eq_ignore_ascii_case(tag_name))
+        .map(|(name, frame_type)| (name.clone(), frame_type.clone()));
     let frame_type = xml_element_to_frame_type(tag_name)
         .map(String::from)
-        .or_else(|| ctx.intrinsics.get(tag_name).cloned());
+        .or_else(|| intrinsic.as_ref().map(|(_, frame_type)| frame_type.clone()));
 
     if let Some(frame_type) = frame_type {
         // For intrinsic usages, the parent class is the intrinsic name itself
         // (e.g. <ItemButton name="Foo"> → parents: ["ItemButton"], not ["Button"])
-        let effective_type = if is_intrinsic_usage { tag_name } else { &frame_type };
+        let effective_type = intrinsic.as_ref().map_or(&frame_type, |(name, _)| name);
         handle_frame_element(e, effective_type, tag_start, &mut ctx.stack, &mut ctx.intrinsics, &mut ctx.xml_bound_names);
         if is_empty {
             // Self-closing: immediately finalize
