@@ -151,6 +151,23 @@ pub(super) fn publish_diagnostics(connection: &Connection, uri: &lsp_types::Uri,
     )));
 }
 
+/// The diagnostics of the `.toc` document `uri`, parsed from `text`.
+fn toc_document_diagnostics(uri: &lsp_types::Uri, toc: &crate::toc::TocDocument, text: &str) -> Vec<lsp_types::Diagnostic> {
+    let toc_dir = uri_to_abs_path(uri)
+        .and_then(|p| p.parent().map(|pp| pp.to_path_buf()))
+        .unwrap_or_default();
+    convert_toc_diagnostics(crate::toc::diagnostics::run_diagnostics(toc, &toc_dir), text)
+}
+
+/// The diagnostics of an open `.toc` or `.xml` document.
+fn markup_diagnostics(uri: &lsp_types::Uri, doc: &Document, ws: &WorkspaceState) -> Vec<lsp_types::Diagnostic> {
+    match (&doc.toc, &doc.xml) {
+        (Some(toc), _) => toc_document_diagnostics(uri, toc, &doc.text),
+        (_, Some(xml)) => xml_document_diagnostics(uri, xml, ws),
+        _ => Vec::new(),
+    }
+}
+
 /// Build diagnostics, cache them on the document, and send a
 /// `textDocument/publishDiagnostics` notification. Called after Phase 4
 /// for all clients (push-only and pull-model) to ensure in-buffer
@@ -161,6 +178,13 @@ pub(super) fn push_fresh_diagnostics(
     doc: &mut Document,
     ws: &WorkspaceState,
 ) {
+    if doc.is_markup() {
+        doc.apply_markup_edits();
+        let items = markup_diagnostics(uri, doc, ws);
+        doc.cached_diagnostics = Some(items.clone());
+        publish_diagnostics(connection, uri, items);
+        return;
+    }
     let (Some(tree), Some(analysis)) = (&doc.tree, &doc.analysis) else {
         // A panic cost the document its analysis: clear what was shown from before.
         if doc.failure.is_some() {
@@ -246,16 +270,10 @@ pub(super) fn handle_document_diagnostic(
             },
         ));
     }
-    // Consume pending_text for TOC documents before running diagnostics,
+    // Parse what was typed in a TOC or XML document before running diagnostics,
     // so positions match the editor's current text.
-    if let Some(doc) = documents.get_mut(&uri_str)
-        && doc.toc.is_some()
-        && let Some(new_text) = doc.pending_text.take()
-    {
-        let toc = crate::toc::parse_toc(&new_text);
-        doc.text = new_text;
-        doc.toc = Some(toc);
-        doc.dirty = false;
+    if let Some(doc) = documents.get_mut(&uri_str) {
+        doc.apply_markup_edits();
     }
     // Suppressions from the open document's current text, used below to filter
     // cross-file diagnostics against any `@diagnostic disable/enable` directives
@@ -267,13 +285,9 @@ pub(super) fn handle_document_diagnostic(
     let mut source_is_meta = false;
     let mut failed = false;
     let mut items = if let Some(doc) = documents.get_mut(&uri_str) {
-        // TOC document: run TOC-specific diagnostics.
-        if let Some(toc) = &doc.toc {
-            let toc_dir = uri_to_abs_path(uri)
-                .and_then(|p| p.parent().map(|pp| pp.to_path_buf()))
-                .unwrap_or_default();
-            let toc_diags = crate::toc::diagnostics::run_diagnostics(toc, &toc_dir);
-            convert_toc_diagnostics(toc_diags, &doc.text)
+        // TOC and XML documents have diagnostics of their own.
+        if doc.is_markup() {
+            markup_diagnostics(uri, doc, ws)
         }
         // Open document: use cached per-file diagnostics when available to
         // avoid rerunning all ~40 diagnostic passes on every pull request.

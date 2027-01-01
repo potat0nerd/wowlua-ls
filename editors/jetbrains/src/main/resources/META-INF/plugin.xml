@@ -15,6 +15,7 @@
         <li>Event handler typing - <code>SetScript("OnEvent", handler)</code> types <code>self</code>, <code>event</code>, and per-event payload params</li>
         <li>XML frame scanning - automatically scans <code>.xml</code> files for frame definitions, virtual templates, and mixin attributes</li>
         <li>TOC file support - hover, completions, go-to-definition, and diagnostics for <code>.toc</code> files</li>
+        <li>UI XML support - hover, completions, go-to-definition, and diagnostics for your addon's <code>.xml</code> files</li>
         <li>Metatable inference - understands <code>setmetatable</code> + <code>__index</code>, chained metatables, operator metamethods</li>
         <li>Correlated narrowing - check one return value, and the LS narrows the rest</li>
         <li>Mixin and template support - <code>CreateFrame</code> returns intersection types automatically</li>
@@ -94,6 +95,9 @@
              providing the syntax coloration for .lua/.toc files. -->
         <fileNamePatternMapping patterns="*.lua" serverId="wowlua-ls" languageId="lua"/>
         <fileNamePatternMapping patterns="*.toc" serverId="wowlua-ls" languageId="toc"/>
+        <!-- Only a WoW addon's XML, by its root element. -->
+        <fileNamePatternMapping patterns="*.xml" serverId="wowlua-ls" languageId="xml"
+                                documentMatcher="com.tradeskillmaster.wowluals.lsp4ij.WowUiXmlMatcher"/>
     </extensions>
 
     <!-- The server emits code-lens Commands using these ids (matching the VS Code

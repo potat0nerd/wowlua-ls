@@ -1,0 +1,14 @@
+<Ui xmlns="http://www.blizzard.com/wow/ui/">
+    <Font name="DemoHeadline" font="Fonts\FRIZQT__.ttf" virtual="true"/>
+    <Button name="DemoRowTemplate" virtual="true" mixin="DemoRowMixin">
+        <Layers>
+            <Layer level="ARTWORK">
+                <Texture parentKey="Icon"/>
+            </Layer>
+        </Layers>
+        <Scripts>
+            <OnEnter method="OnEnter"/>
+        </Scripts>
+    </Button>
+    <Frame name="DemoShelf" intrinsic="true"/>
+</Ui>

@@ -1,0 +1,7 @@
+<Bindings>
+    <Binding name="DEMO_TOGGLE" header="DEMO" category="ADDONS">
+        DemoPanel_OnShow()
+    </Binding>
+    <Binding name="DEMO_BROKEN" category="ADDONS">DemoPanel_OnShow(</Binding> <!-- diag: xml-syntax -->
+    <ModifiedClick action="DEMO" default="SHIFT"/>
+</Bindings>

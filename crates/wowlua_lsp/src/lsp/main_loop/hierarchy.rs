@@ -68,17 +68,25 @@ pub(super) fn search_references_across_workspace(
     };
 
     // Current file — honor include_declaration as requested.
-    let current_refs = analysis.references_for_target(tree, &target, include_declaration, strict_shadow);
-    push_file(&mut locations, current_uri, &current_doc.text, &current_refs);
+    let mut current_refs = analysis.references_for_target(tree, &target, include_declaration, strict_shadow);
 
     // A global defined in this same file is a local symbol here but an external
-    // symbol everywhere else. Promote so other-file searches bind against the
-    // workspace-wide index.
+    // symbol everywhere else, and so is the table of a field the files share.
+    // Promote so other-file searches bind against the workspace-wide index.
     let xfile_target = if target.is_cross_file() {
         Some(target)
     } else {
-        analysis.promote_to_cross_file(&target)
+        analysis.promote_to_cross_file(tree, &target)
+            .inspect(|promoted| {
+                // This file may hold the shared table as another of its tables too.
+                if matches!(promoted, ReferenceTarget::Field { .. }) {
+                    current_refs.extend(analysis.references_for_target(tree, promoted, include_declaration, strict_shadow));
+                    current_refs.sort_by_key(|r| (r.start(), r.end()));
+                    current_refs.dedup();
+                }
+            })
     };
+    push_file(&mut locations, current_uri, &current_doc.text, &current_refs);
     let Some(xfile_target) = xfile_target else {
         return Some(WorkspaceReferences { locations, unsearched: Vec::new() });
     };
@@ -137,7 +145,7 @@ pub(super) fn search_references_across_workspace(
 fn lens_ref_key(doc: &Document, offset: u32) -> Option<XfileRefKey> {
     let (tree, analysis) = (doc.tree.as_ref()?, doc.analysis.as_ref()?);
     let target = analysis.reference_target_at(tree, offset)?;
-    let target = if target.is_cross_file() { target } else { analysis.promote_to_cross_file(&target)? };
+    let target = if target.is_cross_file() { target } else { analysis.promote_to_cross_file(tree, &target)? };
     Some(XfileRefKey { target, include_declaration: false, strict_shadow: false })
 }
 
@@ -654,7 +662,7 @@ pub(super) fn handle_incoming_calls(
     } else {
         let sym_target = find_symbol_for_function(analysis, func_idx, &func_name);
         sym_target
-            .and_then(|t| analysis.promote_to_cross_file(&t))
+            .and_then(|t| analysis.promote_to_cross_file(tree, &t))
             .and_then(|xf| match xf {
                 crate::analysis::queries::ReferenceTarget::Symbol { idx, .. } => {
                     resolve_ext_symbol_to_function(&ws.pre_globals, idx)

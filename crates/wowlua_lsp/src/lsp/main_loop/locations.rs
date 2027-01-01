@@ -247,7 +247,7 @@ mod tests {
 
     fn open_doc(text: &str) -> Document {
         Document {
-            text: text.to_string(), pending_text: None, analysis: None, tree: None, toc: None,
+            text: text.to_string(), pending_text: None, analysis: None, tree: None, toc: None, xml: None,
             plugin_diags: Vec::new(), dirty: false, ws_generation: 0, pending_line_delta: None,
             pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None, ignored: false,
         }

@@ -1,0 +1,15 @@
+{
+  "name": "wowlua-ls",
+  "description": "WoW Lua code intelligence for Claude Code",
+  "owner": {
+    "name": "potat0nerd"
+  },
+  "plugins": [
+    {
+      "name": "wowlua-ls",
+      "description": "World of Warcraft Lua, TOC and UI XML code intelligence: diagnostics after edits, go-to-definition, references and hover",
+      "source": "./editors/claude-code",
+      "category": "development"
+    }
+  ]
+}

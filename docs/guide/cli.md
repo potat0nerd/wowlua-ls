@@ -10,6 +10,8 @@ Scan an addon directory and report all diagnostics:
 wowlua_ls check path/to/addon
 ```
 
+Your addon's UI [`.xml` files](/guide/xml-files) are checked too.
+
 By default (`--severity warning`), errors and warnings are shown, and so is anything the config gives the severity `information` (labelled `info`). Include hints (unused locals, inject-field, style issues) with `--severity hint`:
 
 ```bash
@@ -27,6 +29,19 @@ Exit code is `1` if any reported diagnostic is found (hidden hints don't count),
 - name: Lint
   run: wowlua_ls check . --severity warning
 ```
+
+## `format`: Format files
+
+Format Lua and UI XML files in place, as your editor's Format Document does:
+
+```bash
+wowlua_ls format path/to/addon
+wowlua_ls format Core.lua UI/Panel.xml
+```
+
+Only indentation and the spacing within lines change, never line breaks. Each file keeps the indentation it mostly uses; choose one for all with `--indent tabs` or `--indent 4`. In a directory, [ignored](/guide/configuration#ignore) and [library](/guide/configuration#library) files are skipped, and so are files that [`format.enable`](/reference/configuration#format-enable) turns formatting off for.
+
+`--check` changes nothing: it lists the files that aren't formatted and exits with `1` if there are any. A file with syntax errors is left alone and named, which also makes the exit code `1`.
 
 ## `profile`: Measure analysis time
 

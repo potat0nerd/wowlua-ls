@@ -33,7 +33,7 @@ Some changes need a follow-up step:
 
 | When | Also do |
 |---|---|
-| You change `crates/wowlua_stub_gen/`, `crates/wowlua_analysis/src/xml_scan.rs`, or `stubs/overrides/` | Run `cargo run -- regenerate-stubs` and commit both `stubs/precomputed.bin.zst` and `stubs/precomputed-files.bin.zst` (see [Stub Generation](./stub-generation)) |
+| You change `crates/wowlua_stub_gen/`, `crates/wowlua_analysis/src/xml_scan.rs`, or `stubs/overrides/` | Run `cargo run -- regenerate-stubs` and commit both `stubs/precomputed.bin.zst` and `stubs/precomputed-files.bin.zst`, and `crates/wowlua_lsp/src/xml/ui-schema.json` if it changed (see [Stub Generation](./stub-generation)) |
 | You run the VS Code extension from source | `cargo build`, then `cd editors/vscode && npm run build` (the extension loads the bundled `dist/extension.js`) |
 | You edit a grammar in `editors/vscode/syntaxes/` | Run `python3 editors/jetbrains/textmate/sync_grammars.py` and commit the regenerated JetBrains copies |
 

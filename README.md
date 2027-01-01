@@ -30,6 +30,7 @@ LuaLS is an excellent general-purpose Lua language server. But WoW addons aren't
 | Event handler payloads | Untyped `...` | **1,000+ events** with fully typed `...` |
 | XML frames & templates | Invisible to the language server | Scanned into typed classes and globals |
 | `.toc` files | Unsupported | Hover, completion, go-to-def, diagnostics, color picker |
+| UI `.xml` files | Unsupported | Hover, completion, go-to-def, diagnostics, formatting |
 | Wrong-flavor API calls | Not detected | Flagged with `wrong-flavor-api` (including PTR) |
 | Secret values (retail 12.x) | Not detected | Comparisons, arithmetic, table keys, indexing, API arguments, and opt-in `secret-any` |
 | Mixins & templates | Annotate by hand | `CreateFrame` / `Mixin` infer `A & B` automatically |
@@ -42,7 +43,7 @@ And it goes well beyond stubs. The type engine understands the patterns addons a
 - **Builder pattern**: `@builds-field` tracks progressive type construction across chained method calls.
 - **110+ diagnostics**: type safety, nil checking, annotation correctness, code quality, strict `any` checks, and WoW-specific checks. Each one individually configurable per-line or per-project.
 - **Diagnostic plugins**: write custom Lua scripts to enforce project-specific conventions. Query local variables, field accesses, and method calls to emit your own diagnostics.
-- **CI-ready CLI**: `wowlua_ls check path/to/addon` lints your addon and exits non-zero on diagnostics. Drop it into your CI pipeline.
+- **CI-ready CLI**: `wowlua_ls check path/to/addon` lints your addon and exits non-zero on diagnostics. Drop it into your CI pipeline. `wowlua_ls format` formats it.
 
 Full feature list and a complete LuaLS comparison in [docs/guide/why-wowlua-ls.md](docs/guide/why-wowlua-ls.md).
 
@@ -97,7 +98,7 @@ vim.filetype.add({ extension = { toc = 'toc' } })
 
 vim.lsp.config('wowlua_ls', {
   cmd = { '/path/to/wowlua_ls' },
-  filetypes = { 'lua', 'toc' },
+  filetypes = { 'lua', 'toc', 'xml' },
   root_dir = function(bufnr, on_dir)
     on_dir(vim.fs.root(bufnr, '.wowluarc.json')
       or vim.fs.root(bufnr, function(name) return name:match('%.toc$') ~= nil end)
@@ -109,6 +110,17 @@ vim.lsp.enable('wowlua_ls')
 ```
 
 See [docs/guide/getting-started.md](docs/guide/getting-started.md) for LazyVim and nvim-lspconfig setup.
+
+### Claude Code
+
+Put `wowlua_ls` on your `PATH`, then run this from a clone of this repository:
+
+```bash
+claude plugin marketplace add ./
+claude plugin install wowlua-ls@wowlua-ls
+```
+
+Claude then sees diagnostics after it edits Lua, TOC and UI XML files, and can look up definitions, references and hovers. See [editors/claude-code](editors/claude-code/README.md).
 
 ### Build from source
 

@@ -330,7 +330,7 @@ Automatically insert `end` or `until` when Enter is pressed after a block-openin
 - **Type:** `boolean`
 - **Default:** `true`
 
-Format Lua files on your editor's Format Document, Format Selection and format-on-save. The formatter sets indentation and the spacing within lines, with the tab size and tabs-or-spaces choice your editor sends. It never breaks or joins lines, and doesn't touch a file with a syntax error. Set to `false` to leave formatting to another tool.
+Format Lua and UI XML files on your editor's Format Document, Format Selection and format-on-save. The formatter sets indentation and the spacing within lines, with the tab size and tabs-or-spaces choice your editor sends. It never breaks or joins lines, and doesn't touch a file with a syntax error. Set to `false` to leave formatting to another tool.
 
 ```json
 { "format": { "enable": false } }

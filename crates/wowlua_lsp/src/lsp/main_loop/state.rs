@@ -307,7 +307,7 @@ impl WorkspaceState {
         // XML-generated classes with the same name: XML classes whose name already
         // appears in a Lua file are routed through the overlay merge path so that
         // user-defined @field types are preserved.
-        let (ws_classes_input, xml_overlay_classes) = partition_xml_overlay_classes(&self.ws_file_classes);
+        let (ws_classes_input, mut xml_overlay_classes, mixin_names) = partition_xml_overlay_classes(&self.ws_file_classes, &self.ws_file_globals);
         let mut ws_aliases: Vec<AliasDecl> = self.ws_file_aliases.values().flatten()
             .cloned()
             .collect();
@@ -315,7 +315,16 @@ impl WorkspaceState {
         let ws_events: Vec<crate::annotations::EventDecl> = self.ws_file_events.values().flatten().cloned().collect();
         crate::annotations::register_event_type_aliases(&mut ws_aliases, &ws_events);
 
-        let defclass_decls: Vec<&ClassDecl> = self.ws_file_defclasses.values().flatten()
+        // What XML frames add to their mixins' classes.
+        let is_xml = |path: &Path| path.extension().is_some_and(|e| e == "xml");
+        xml_overlay_classes.extend(self.ws_file_defclasses.iter().filter(|(path, _)| is_xml(path)).flat_map(|(_, decls)| {
+            decls.iter().map(|decl| {
+                let mut decl = decl.clone();
+                name_mixin_classes(&mut decl, &mixin_names);
+                decl
+            })
+        }));
+        let defclass_decls: Vec<&ClassDecl> = self.ws_file_defclasses.iter().filter(|(path, _)| !is_xml(path)).flat_map(|(_, decls)| decls)
             .chain(xml_overlay_classes.iter())
             .collect();
         let annotated: HashSet<String> = ws_classes_input.iter().map(|c| c.name.clone()).collect();

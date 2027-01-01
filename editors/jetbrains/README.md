@@ -10,6 +10,7 @@ All features are provided by the `wowlua_ls` language server:
 - Event handler typing with per-event payload params
 - XML frame scanning for frame definitions, virtual templates, and mixins
 - TOC file support - hover, completions, go-to-definition, and diagnostics
+- UI XML support - hover, completions, go-to-definition, and diagnostics. Reformat Code uses the IDE's own XML formatter
 - Metatable inference, correlated narrowing, mixin and template support
 - Flavor filtering - warns on APIs unavailable in your target game version
 - Secret values (retail 12.x) - flags comparisons, arithmetic, and other operations that error on secret API results

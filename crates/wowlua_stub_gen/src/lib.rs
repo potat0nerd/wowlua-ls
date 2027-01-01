@@ -9,7 +9,7 @@
 
 pub use wowlua_lsp::{
     analysis, annotations, ast, collections, config, diagnostics, flavor, lsp, plugins, pre_globals, secrets, syntax,
-    toc, types, xml_scan,
+    toc, types, xml, xml_scan,
 };
 
 pub mod stub_gen;

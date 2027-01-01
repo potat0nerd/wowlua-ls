@@ -1,6 +1,6 @@
 # XML Frame Scanning
 
-wowlua-ls automatically scans `.xml` files in your addon workspace, extracting frame and template definitions so the type system understands XML-defined globals and fields.
+wowlua-ls automatically scans `.xml` files in your addon workspace, extracting frame and template definitions so the type system understands XML-defined globals and fields. For help with writing the `.xml` files themselves, see [XML Files](/guide/xml-files).
 
 ## What it does
 
@@ -10,7 +10,8 @@ When wowlua-ls scans an XML file, it extracts:
 - **Non-virtual named frames** become both a class and a global variable: no `undefined-global` warning
 - **`parentKey` children** become typed fields on the parent frame's class
 - **`KeyValue` elements** become fields with their declared types (`string`, the default, `number`, `boolean`, and `int` as `number`). With `type="global"`, the field takes the type of the global it names (e.g. `value="MyAddon.FormatName"`)
-- **`inherits`, `mixin`, and `secureMixin`** attributes populate the parent class chain. Each mixin table also picks up the element type and `parentKey` children of the frames that use it
+- **Fonts** (`<Font>` and `<FontFamily>`) become globals, virtual ones too
+- **`inherits`, `mixin`, and `secureMixin`** attributes populate the parent class chain. Each mixin table also picks up the element type and `parentKey` children of the frames that use it. Its `@class` can have any name (`---@class MyAddon.Panel` on `MyAddonPanelMixin = {}`)
 - **`Mixin(self, MyMixin)`** calls in a frame's inline `<OnLoad>` handler count the same as a `mixin` attribute
 - **Fields an inline `<OnLoad>` handler sets** (`self.label = "x"`, or `self:GetParent().toggle = self` in a child's handler) become fields of the frame. A frame whose `<OnLoad>` runs a function (`<OnLoad function="MyAddon_OnLoad"/>`, or `MyAddon_Setup(self)` in the handler) can be given any field there, so `undefined-field` doesn't check reads on it
 - **Mixin names and handler functions** (`<OnClick function="MyAddon_OnClick"/>`) are allowed globals: defining or reading them in Lua doesn't trigger `create-global` or `undefined-global`

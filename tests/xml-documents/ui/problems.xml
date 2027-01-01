@@ -1,0 +1,58 @@
+<Ui xmlns="http://www.blizzard.com/wow/ui/">
+    <Script file="missing.lua"/> <!-- diag: xml-nonexistent-file -->
+    <Include file="ui"/> <!-- diag: xml-nonexistent-file -->
+    <Frme name="A"/> <!-- diag: xml-unknown-element -->
+    <Frame name="B" drawLayer="ARTWORK"> <!-- diag: xml-unknown-attribute -->
+        <Texture parentKey="T"/> <!-- diag: xml-misplaced-element -->
+        <Size x="wide" y="10"/> <!-- diag: xml-invalid-value -->
+        <Anchors>
+            <Anchor x="4"/> <!-- diag: xml-missing-attribute -->
+            <Anchor point="TOPP"/> <!-- diag: xml-invalid-value -->
+        </Anchors>
+        <Layers>
+            <Layer level="ARTWORK" textureSubLevel="9"/> <!-- diag: xml-invalid-value -->
+            <Layer level="ARTWORK" textureSubLevel="1.5"/> <!-- diag: xml-invalid-value -->
+            <Layer level="BORDER">
+                <Texture hidden="yes" alpha=""/> <!-- diag: xml-invalid-value, xml-invalid-value -->
+                <FontString inherits="DemoHeadlin"/> <!-- diag: xml-undefined-template -->
+            </Layer>
+        </Layers>
+    </Frame>
+    <Frame name="C" inherits="DemoRowTemplate, DemoNoTemplate"/> <!-- diag: xml-undefined-template -->
+    <Frame name="D" mixin="DemoPanelMixin, DemoNoMixin"/> <!-- diag: xml-undefined-mixin -->
+    <Button name="E" mixin="DemoPanelMixin" inherits="DemoRowTemplate">
+        <Scripts>
+            <OnLoad method="OnLoaded"/> <!-- diag: xml-undefined-handler -->
+            <OnShow function="DemoPanel_OnShown"/> <!-- diag: xml-undefined-handler -->
+            <OnHide>
+                local x = = 1 <!-- diag: xml-syntax -->
+            </OnHide>
+            <OnUpdate>if 1 &lt; 2 the print(1) end</OnUpdate> <!-- diag: xml-syntax -->
+        </Scripts>
+    </Button>
+    <Frame name="H" inherits="DemoCardTemplate">
+        <Scripts><OnLoad method="OnCardLoaded"/></Scripts> <!-- diag: xml-undefined-handler -->
+    </Frame>
+    <!-- The game reads a file from the top. -->
+    <Frame name="I" inherits="DemoBelowTemplate"/> <!-- diag: xml-undefined-template -->
+    <Frame name="DemoOne" virtual="1"/> <!-- diag: xml-invalid-value -->
+    <Frame name="K" hidden="1" movable="1"> <!-- diag: xml-invalid-value -->
+        <Frames><Frame inherits="DemoBelowTemplate"/></Frames> <!-- diag: xml-undefined-template -->
+    </Frame>
+    <Font name="DemoFontAbove" inherits="DemoFontBelow" virtual="true"/> <!-- diag: xml-undefined-template -->
+    <Font name="DemoFontBelow" font="Fonts\FRIZQT__.ttf" height="12" virtual="true"/>
+    <Frame name="DemoBelowTemplate" virtual="true"/>
+    <Frame virtual="true"/> <!-- diag: xml-missing-attribute -->
+    <Frame name="J" hidden="on"> <!-- diag: xml-invalid-value -->
+        <Scripts>
+            <OnShow>print("a &nbsp; b")</OnShow> <!-- diag: xml-syntax -->
+        </Scripts>
+        <KeyValues>
+            <KeyValue key="k" value="a & b"/> <!-- diag: xml-syntax -->
+        </KeyValues>
+    </Frame>
+    <Frame name="F" name="G"/> <!-- diag: xml-syntax -->
+    <Script>
+        print("a" <!-- diag: -->
+    </Script> <!-- diag: xml-syntax -->
+</Ui>

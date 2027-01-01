@@ -61,6 +61,7 @@ mod crossfile;
 mod diagnostics_handlers;
 mod file_watcher;
 mod handlers;
+mod xml_documents;
 mod hierarchy;
 mod isolation;
 mod locations;
@@ -81,6 +82,7 @@ use conversions::*;
 use crossfile::*;
 use diagnostics_handlers::*;
 use handlers::*;
+use xml_documents::*;
 use hierarchy::*;
 use isolation::{contain, display_path, Task};
 use locations::*;
@@ -93,6 +95,7 @@ use stub_loading::*;
 
 pub use scan::{scan_workspace, scan_workspace_with_stubs, scan_paths_with_overrides};
 pub use stub_loading::{load_precomputed_stubs, load_precomputed_stubs_or_exit, stub_materialize_dir, StubLoadError};
+pub(crate) use handlers::analyze_path_parsed;
 pub use hierarchy::{search_workspace_symbols};
 pub use memory::{set_allocator_hooks, AllocatorHooks};
 pub use code_actions::{compute_quick_fixes, compute_code_actions, make_generate_annotation_stubs_source_action, ConfigEditContext};
@@ -145,6 +148,8 @@ struct Document {
     analysis: Option<AnalysisResult>,
     /// Parsed TOC document (for `.toc` files only).
     toc: Option<crate::toc::TocDocument>,
+    /// Parsed XML document (for a WoW addon's `.xml` files only).
+    xml: Option<crate::xml::XmlDocument>,
     /// Cached plugin diagnostics from the last analysis cycle, served by pull handlers.
     plugin_diags: Vec<diagnostics::PluginDiag>,
     /// True if the text has changed since the last full analysis cycle (Phase 4).
@@ -200,7 +205,7 @@ impl Document {
             pending_text: None,
             tree: None,
             analysis: None,
-            toc: None,
+            toc: None, xml: None,
             plugin_diags: Vec::new(),
             dirty: false,
             ws_generation,
@@ -856,7 +861,7 @@ pub fn start_ls()  -> Result<(), Box<dyn Error + Sync + Send>> {
         type_definition_provider: Some(lsp_types::TypeDefinitionProviderCapability::Simple(true)),
         hover_provider: Some(lsp_types::HoverProviderCapability::Simple(true)),
         completion_provider: Some(lsp_types::CompletionOptions {
-            trigger_characters: Some(vec![".".to_string(), ":".to_string(), "@".to_string(), "\"".to_string()]),
+            trigger_characters: Some(vec![".".to_string(), ":".to_string(), "@".to_string(), "\"".to_string(), XML_COMPLETION_TRIGGER.to_string()]),
             resolve_provider: Some(true),
             ..lsp_types::CompletionOptions::default()
         }),
@@ -1580,6 +1585,9 @@ fn main_loop(
         }
 
         if std::mem::take(&mut ws.rebuilt_since_refresh) {
+            if !client.diagnostic_refresh {
+                push_xml_diagnostics(&connection, &mut documents, &ws);
+            }
             queue_refresh(
                 &mut owed_refresh,
                 client.code_lens_refresh,
@@ -1882,11 +1890,14 @@ fn main_loop(
                     // would leak the entry and permanently force such docs off the
                     // batch-warm fast-path for the rest of the session.
                     let was_edited = !file_path.as_os_str().is_empty() && ws.edited_uris.remove(&file_path);
-                    // TOC documents: re-parse as TOC and skip the Lua pipeline.
-                    if doc.toc.is_some() {
-                        let text = doc.pending_text.unwrap_or(doc.text);
-                        let toc = crate::toc::parse_toc(&text);
-                        documents.insert(uri_str.clone(), Document { text, pending_text: None, analysis: None, tree: None, toc: Some(toc), plugin_diags: Vec::new(), dirty: false, ws_generation: ws.ws_generation, pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None, ignored: false });
+                    // TOC and XML documents: re-parse, and skip the Lua pipeline.
+                    if doc.is_markup() {
+                        let mut doc = doc;
+                        doc.apply_markup_edits();
+                        doc.dirty = false;
+                        doc.ws_generation = ws.ws_generation;
+                        doc.cached_diagnostics = None;
+                        documents.insert(uri_str.clone(), doc);
                         continue;
                     }
                     {
@@ -1948,7 +1959,7 @@ fn main_loop(
                         });
                         let rebuilt = rebuild_scope.is_rebuild();
                         let doc = match analyzed {
-                            Some((tree, result, plugin_diags)) => Document { text, pending_text: None, analysis: Some(result), tree: Some(tree), toc: None, plugin_diags, dirty: false, ws_generation: ws.ws_generation, pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None, ignored: false },
+                            Some((tree, result, plugin_diags)) => Document { text, pending_text: None, analysis: Some(result), tree: Some(tree), toc: None, xml: None, plugin_diags, dirty: false, ws_generation: ws.ws_generation, pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None, ignored: false },
                             None => Document::failed(text, ws.ws_generation),
                         };
                         documents.insert(uri_str.clone(), doc);
@@ -2280,7 +2291,7 @@ fn analyze_current_text_for(requests: &[Request], documents: &mut HashMap<String
         else { continue };
         // No pending text once its current text has been analyzed.
         let Some(doc) = documents.get(uri_str) else { continue };
-        if doc.toc.is_some() { continue; }
+        if doc.is_markup() { continue; }
         let Some(text) = doc.pending_text.clone() else { continue };
         let Ok(uri) = lsp_types::Uri::from_str(uri_str) else { continue };
         let _wg = watchdog::WorkGuard::new(format!("analyze (interactive) {uri_str}"));
@@ -2290,7 +2301,7 @@ fn analyze_current_text_for(requests: &[Request], documents: &mut HashMap<String
             let analysis = analyze_lua_parsed(&uri, &ws.pre_globals, &ws.configs, &tree);
             (tree, analysis)
         }) {
-            Some((tree, analysis)) => Document { text, pending_text: None, analysis: Some(analysis), tree: Some(tree), toc: None, plugin_diags: Vec::new(), dirty: true, ws_generation: ws.ws_generation, pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None, ignored: false },
+            Some((tree, analysis)) => Document { text, pending_text: None, analysis: Some(analysis), tree: Some(tree), toc: None, xml: None, plugin_diags: Vec::new(), dirty: true, ws_generation: ws.ws_generation, pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None, ignored: false },
             // Still dirty, so Phase 4 scans the edit for the workspace (and finds
             // the analysis panics too).
             None => Document { dirty: true, ..Document::failed(text, ws.ws_generation) },
@@ -2332,15 +2343,9 @@ where
     F: FnOnce(&crate::toc::TocDocument, &str, u32) -> Option<R>,
 {
     let uri_str = uri.to_string();
-    // Consume pending_text for TOC docs on-demand (they're cheap to re-parse)
-    if let Some(doc) = documents.get_mut(&uri_str)
-        && doc.toc.is_some()
-        && let Some(new_text) = doc.pending_text.take()
-    {
-        let toc = crate::toc::parse_toc(&new_text);
-        doc.text = new_text;
-        doc.toc = Some(toc);
-        doc.dirty = false;
+    // Parse what was typed on demand (it's cheap).
+    if let Some(doc) = documents.get_mut(&uri_str) {
+        doc.apply_markup_edits();
     }
     let doc = documents.get(&uri_str)?;
     let toc = doc.toc.as_ref()?;
@@ -2880,7 +2885,7 @@ mod tests {
             pending_text: None,
             analysis: None,
             tree: None,
-            toc: None,
+            toc: None, xml: None,
             plugin_diags: Vec::new(),
             dirty: false,
             ws_generation: 0,
@@ -3613,7 +3618,7 @@ mod tests {
             let analysis = analyze_lua_parsed(&uri, &ws.pre_globals, &ws.configs, &tree);
             documents.insert(uri.to_string(), Document {
                 text: text.to_string(), pending_text: None, analysis: Some(analysis), tree: Some(tree),
-                toc: None, plugin_diags: Vec::new(), dirty: false, ws_generation: ws.ws_generation,
+                toc: None, xml: None, plugin_diags: Vec::new(), dirty: false, ws_generation: ws.ws_generation,
                 pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None, ignored: false,
             });
             uri
@@ -4877,7 +4882,7 @@ end
         let uri = abs_path_to_uri(path).unwrap();
         documents.insert(uri.to_string(), Document {
             text: text.to_string(), pending_text: None, analysis: None, tree: None,
-            toc: None, plugin_diags: Vec::new(), dirty: false, ws_generation: ws.ws_generation,
+            toc: None, xml: None, plugin_diags: Vec::new(), dirty: false, ws_generation: ws.ws_generation,
             pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None, ignored: false,
         });
         for (uri_str, doc) in documents.iter_mut() {
@@ -5217,7 +5222,7 @@ end
             ws.ws_file_aliases.insert(path.clone(), scan.aliases);
             documents.insert(uri_str.clone(), Document {
                 text: src.to_string(), pending_text: None, analysis: None, tree: None,
-                toc: None, plugin_diags: Vec::new(), dirty: true, ws_generation: 0,
+                toc: None, xml: None, plugin_diags: Vec::new(), dirty: true, ws_generation: 0,
                 pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None,
                 stub_open_seq: 0,
                 failure: None,
@@ -5281,7 +5286,7 @@ end
             // pending_text: None simulates Phase 2 having already consumed the edit.
             documents.insert(uri_str.clone(), Document {
                 text: src.to_string(), pending_text: None, analysis: None, tree: None,
-                toc: None, plugin_diags: Vec::new(), dirty: true, ws_generation: 0,
+                toc: None, xml: None, plugin_diags: Vec::new(), dirty: true, ws_generation: 0,
                 pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None,
                 stub_open_seq: 0,
                 failure: None,
@@ -5346,7 +5351,7 @@ end
         let mut documents: HashMap<String, Document> = HashMap::default();
         documents.insert(uri.to_string(), Document {
             text: "local x = 1\n".to_string(), pending_text: None, analysis: None, tree: None,
-            toc: None, plugin_diags: Vec::new(), dirty: false, ws_generation: 0,
+            toc: None, xml: None, plugin_diags: Vec::new(), dirty: false, ws_generation: 0,
             pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None, ignored: false,
         });
         // Simulate an edit that flagged the file, then the user closing it.
@@ -5394,7 +5399,7 @@ end
         let mut documents: HashMap<String, Document> = HashMap::default();
         documents.insert(uri.to_string(), Document {
             text: text.to_string(), pending_text: None, analysis: Some(analysis), tree: Some(tree),
-            toc: None, plugin_diags: Vec::new(), dirty: false, ws_generation: ws.ws_generation,
+            toc: None, xml: None, plugin_diags: Vec::new(), dirty: false, ws_generation: ws.ws_generation,
             pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None, ignored: false,
         });
 
@@ -7391,7 +7396,7 @@ end
         let analysis = analyze_lua_parsed(&uri, &ws.pre_globals, &ws.configs, &tree);
         let doc = Document {
             text, pending_text: None, analysis: Some(analysis), tree: Some(tree),
-            toc: None, plugin_diags: Vec::new(), dirty: false,
+            toc: None, xml: None, plugin_diags: Vec::new(), dirty: false,
             ws_generation: ws.ws_generation, pending_line_delta: None,
             pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None, ignored: false,
         };
@@ -7873,7 +7878,7 @@ SeePlain = { inner = { depth = 1 } }
                 pending_text: pending.map(str::to_string),
                 analysis: None,
                 tree: Some(parse_lua(text)),
-                toc: None,
+                toc: None, xml: None,
                 plugin_diags: Vec::new(),
                 dirty: pending.is_some(),
                 ws_generation: 0,
@@ -7995,6 +8000,47 @@ SeePlain = { inner = { depth = 1 } }
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    /// Two addons of a workspace write the same name on their namespaces: a search or
+    /// rename from either's definition or use stays in that addon, where it reaches
+    /// every file, whether or not the file names the namespace's class. Without the
+    /// declaration, only the uses are left.
+    #[test]
+    fn namespace_references_stay_in_their_addon() {
+        let tmp = std::env::temp_dir().join(format!("wowlua_xref_ns_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        for addon in ["One", "Two"] {
+            let dir = tmp.join(addon);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(".wowluarc.json"), r#"{"addonRoot": true}"#).unwrap();
+            std::fs::write(dir.join("defs.lua"), "local _, ns = ...\nfunction ns:Refresh() end\n").unwrap();
+            std::fs::write(dir.join("plain.lua"), "local _, ns = ...\nns:Refresh()\n").unwrap();
+            std::fs::write(dir.join("typed.lua"), format!("---@class {addon}Ns\nlocal ns = select(2, ...)\nns:Refresh()\n")).unwrap();
+        }
+        let ws = build_ws_for_dir(&tmp);
+        for addon in ["One", "Two"] {
+            let uses = [("defs.lua", Position::new(1, 12)), ("plain.lua", Position::new(1, 3)), ("typed.lua", Position::new(2, 3))]
+                .map(|(file, pos)| (tmp.join(addon).join(file), pos));
+            let expected: Vec<(String, Position)> = uses.iter().map(|(path, pos)| (abs_path_to_uri(path).unwrap().to_string(), *pos)).collect();
+            for (path, pos) in &uses {
+                // As closing the document opened before does.
+                invalidate_xfile_refs(&ws);
+                let (uri, doc) = open_doc(&ws, path);
+                let documents: HashMap<String, Document> = HashMap::from_iter([(uri.to_string(), doc)]);
+                let search = |include_declaration: bool, strict_shadow: bool| -> Vec<(String, Position)> {
+                    let mut found: Vec<(String, Position)> =
+                        find_references_across_workspace(&uri, *pos, include_declaration, strict_shadow, &documents, &ws)
+                            .expect("target resolves").into_iter().map(|l| (l.uri.to_string(), l.range.start)).collect();
+                    found.sort();
+                    found
+                };
+                assert_eq!(search(true, false), expected, "from {}", path.display());
+                assert_eq!(search(true, true), expected, "renaming from {}", path.display());
+                assert_eq!(search(false, false), expected[1..], "uses from {}", path.display());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     /// Resolving one "N usages" lens caches the unopened-file references of every
     /// usages lens in the document, so its siblings never touch the disk.
     #[test]
@@ -8030,6 +8076,11 @@ SeePlain = { inner = { depth = 1 } }
     /// Send `method` through the real notification handler.
     /// Returns the notifications the server sent back to the (push-only) client.
     fn notify(documents: &mut HashMap<String, Document>, ws: &mut WorkspaceState, method: &str, params: impl serde::Serialize) -> Vec<lsp_server::Notification> {
+        notify_from(&ClientSupport::default(), documents, ws, method, params)
+    }
+
+    /// [`notify`], from a client supporting `client`.
+    fn notify_from(client: &ClientSupport, documents: &mut HashMap<String, Document>, ws: &mut WorkspaceState, method: &str, params: impl serde::Serialize) -> Vec<lsp_server::Notification> {
         let (connection, client_conn) = Connection::memory();
         let bg = BackgroundChannels {
             stub_tx: crossbeam_channel::unbounded().0,
@@ -8037,7 +8088,7 @@ SeePlain = { inner = { depth = 1 } }
             stub_open_counter: AtomicU64::new(0),
         };
         let not = lsp_server::Notification::new(method.to_string(), params);
-        handle_notification(&connection, documents, ws, not, &None, &ClientSupport::default(), &mut 0, &bg);
+        handle_notification(&connection, documents, ws, not, &None, client, &mut 0, &bg);
         client_conn.receiver.try_iter()
             .filter_map(|msg| match msg {
                 Message::Notification(not) => Some(not),
@@ -8312,6 +8363,329 @@ SeePlain = { inner = { depth = 1 } }
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    /// A push-only client is sent a `.toc` document's diagnostics, which it never
+    /// requests: when it opens, after an edit, and when a file it lists is created.
+    /// A client that requests them isn't, as it would show them twice.
+    #[test]
+    fn toc_diagnostics_are_pushed_to_push_only_clients() {
+        let tmp = std::env::temp_dir().join(format!("wowlua_toc_push_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let toc = tmp.join("Addon.toc");
+        let text = "## Interface: 110002\nMissing.lua\n";
+        std::fs::write(&toc, text).unwrap();
+        let mut ws = build_ws_for_dir(&tmp);
+        let uri = abs_path_to_uri(&toc).unwrap();
+        let open = lsp_types::DidOpenTextDocumentParams {
+            text_document: lsp_types::TextDocumentItem { uri: uri.clone(), language_id: "toc".to_string(), version: 1, text: text.to_string() },
+        };
+        // The lines of the last published missing-file warnings.
+        let missing = |sent: &[lsp_server::Notification]| -> Option<Vec<u32>> {
+            Some(published_diagnostics(sent, &uri).last()?.iter()
+                .filter(|d| d.code == Some(NumberOrString::String("toc-nonexistent-file".to_string())))
+                .map(|d| d.range.start.line)
+                .collect())
+        };
+
+        let mut documents: HashMap<String, Document> = HashMap::default();
+        let pulls = ClientSupport { diagnostic_refresh: true, ..ClientSupport::default() };
+        let sent = notify_from(&pulls, &mut documents, &mut ws, "textDocument/didOpen", open.clone());
+        assert_eq!(missing(&sent), None, "a client that requests diagnostics");
+
+        documents.clear();
+        let sent = notify(&mut documents, &mut ws, "textDocument/didOpen", open);
+        assert_eq!(missing(&sent), Some(vec![1]), "on open");
+
+        // A line added above: the warning moves with its line at once, and the
+        // reanalysis that follows an edit adds the new line's own.
+        let sent = notify(&mut documents, &mut ws, "textDocument/didChange", lsp_types::DidChangeTextDocumentParams {
+            text_document: lsp_types::VersionedTextDocumentIdentifier { uri: uri.clone(), version: 2 },
+            content_changes: vec![lsp_types::TextDocumentContentChangeEvent {
+                range: Some(Range::new(Position::new(0, 20), Position::new(0, 20))), range_length: None, text: "\nOther.lua".to_string(),
+            }],
+        });
+        assert_eq!(missing(&sent), Some(vec![2]), "while the edit is pending");
+        let (connection, client_conn) = Connection::memory();
+        push_fresh_diagnostics(&connection, &uri, documents.get_mut(&uri.to_string()).unwrap(), &ws);
+        let sent: Vec<_> = client_conn.receiver.try_iter().filter_map(|m| match m { Message::Notification(n) => Some(n), _ => None }).collect();
+        assert_eq!(missing(&sent), Some(vec![1, 2]), "after the edit");
+
+        let created = tmp.join("Missing.lua");
+        std::fs::write(&created, "return 1\n").unwrap();
+        let sent = notify(&mut documents, &mut ws, "workspace/didChangeWatchedFiles", lsp_types::DidChangeWatchedFilesParams {
+            changes: vec![lsp_types::FileEvent { uri: abs_path_to_uri(&created).unwrap(), typ: lsp_types::FileChangeType::CREATED }],
+        });
+        assert_eq!(missing(&sent), Some(vec![1]), "once a listed file exists");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// An addon in a folder of its own, its XML file `panel.xml` open with `text`.
+    struct XmlAddon {
+        dir: PathBuf,
+        ws: WorkspaceState,
+        documents: HashMap<String, Document>,
+        uri: lsp_types::Uri,
+        text: String,
+    }
+
+    impl XmlAddon {
+        fn open(name: &str, text: &str) -> XmlAddon {
+            let dir = std::env::temp_dir().join(format!("wowlua_xml_{name}_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("lib")).unwrap();
+            for (file, text) in [
+                ("Demo.toc", "## Interface: 120000\ncode.lua\npanel.xml\n"),
+                ("widgets.lua", "---@meta\n---@class Frame\n---@class Button : Frame\n---@class Texture\n---@class FontString\n"),
+                ("code.lua", "---@class Demo.Panel\nDemoPanelMixin = {}\n\n--- Opens it.\nfunction DemoPanelMixin:OnOpen() end\n\nfunction Demo_OnShow() end\n"),
+                ("lib/templates.xml", "<Ui>\n  <Frame name=\"DemoBaseTemplate\"\n    virtual=\"true\" mixin=\"DemoPanelMixin\">\n    <Layers><Layer>\n      <Texture parentKey=\"Icon\"/>\n    </Layer></Layers>\n  </Frame>\n</Ui>\n"),
+                ("panel.xml", text),
+            ] {
+                std::fs::write(dir.join(file), text).unwrap();
+            }
+            let mut ws = build_ws_for_dir(&dir);
+            let uri = abs_path_to_uri(&dir.join("panel.xml")).unwrap();
+            let mut documents: HashMap<String, Document> = HashMap::default();
+            notify(&mut documents, &mut ws, "textDocument/didOpen", lsp_types::DidOpenTextDocumentParams {
+                text_document: lsp_types::TextDocumentItem { uri: uri.clone(), language_id: "xml".to_string(), version: 1, text: text.to_string() },
+            });
+            XmlAddon { dir, ws, documents, uri, text: text.to_string() }
+        }
+
+        /// Types `text` in place of the document's.
+        fn type_text(&mut self, text: &str) -> Vec<lsp_server::Notification> {
+            self.text = text.to_string();
+            notify(&mut self.documents, &mut self.ws, "textDocument/didChange", lsp_types::DidChangeTextDocumentParams {
+                text_document: lsp_types::VersionedTextDocumentIdentifier { uri: self.uri.clone(), version: 2 },
+                content_changes: vec![lsp_types::TextDocumentContentChangeEvent { range: None, range_length: None, text: text.to_string() }],
+            })
+        }
+
+        /// The result of `method` right after `before` in the text.
+        fn at(&mut self, method: &str, before: &str) -> serde_json::Value {
+            let offset = self.text.find(before).unwrap_or_else(|| panic!("{before:?}")) + before.len();
+            let position = crate::lsp::SafeLinePositions::new(&self.text).lsp_position(offset, use_utf8());
+            request_result(&mut self.documents, &mut self.ws, method, serde_json::json!({
+                "textDocument": { "uri": self.uri.to_string() }, "position": position,
+            }))
+        }
+
+        /// Where the definition at `before` is: each file with the text there.
+        fn definition(&mut self, before: &str) -> Vec<String> {
+            let found = self.at("textDocument/definition", before);
+            let locations: Vec<Location> = serde_json::from_value(found).unwrap();
+            locations.into_iter().map(|location| {
+                let path = uri_to_abs_path(&location.uri).unwrap();
+                let text = if location.uri == self.uri { self.text.clone() } else { std::fs::read_to_string(&path).unwrap() };
+                let at = |p: Position| crate::lsp::lsp_position_to_offset(&text, p.line, p.character, use_utf8()) as usize;
+                let (start, end) = (at(location.range.start), at(location.range.end));
+                let first_line = text[start..end].lines().next().unwrap_or_default();
+                format!("{}:{}", path.strip_prefix(&self.dir).unwrap().display().to_string().replace('\\', "/"), first_line)
+            }).collect()
+        }
+
+        fn hover(&mut self, before: &str) -> String {
+            self.at("textDocument/hover", before)["contents"]["value"].as_str().unwrap_or_default().to_string()
+        }
+
+        /// The completions at the end of `before`: each label with the text it inserts.
+        fn completions(&mut self, before: &str) -> Vec<(String, String)> {
+            let list: lsp_types::CompletionList = serde_json::from_value(self.at("textDocument/completion", before)).unwrap();
+            list.items.into_iter().map(|item| match item.text_edit {
+                Some(lsp_types::CompletionTextEdit::Edit(edit)) => (item.label, edit.new_text),
+                other => panic!("{other:?}"),
+            }).collect()
+        }
+
+        fn labels(&mut self, before: &str) -> Vec<String> {
+            self.completions(before).into_iter().map(|(label, _)| label).collect()
+        }
+    }
+
+    impl Drop for XmlAddon {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    const XML_PANEL: &str = "<Ui>
+    <Include file=\"lib\\templates.xml\"/>
+    <Frame name=\"DemoOwnTemplate\" virtual=\"true\"/>
+    <Frame name=\"DemoPanel\" inherits=\"DemoBaseTemplate, demoowntemplate\" mixin=\"DemoPanelMixin\" frameStrata=\"HIGH\">
+        <Size x=\"10\" y=\"10\"/>
+        <Scripts>
+            <OnLoad method=\"OnOpen\"/>
+            <OnShow function=\"Demo_OnShow\"/>
+        </Scripts>
+        <Layers><Layer>
+            <Texture parentKey=\"Edge\"/>
+            <Texture><Anchors>
+                <Anchor point=\"TOP\" relativeKey=\"$parent.Edge\"/>
+                <Anchor point=\"LEFT\" relativeKey=\"$parent.Icon\"/>
+            </Anchors></Texture>
+        </Layer></Layers>
+    </Frame>
+</Ui>
+";
+
+    #[test]
+    fn xml_definitions() {
+        let mut addon = XmlAddon::open("definition", XML_PANEL);
+        for (at, expected) in [
+            ("file=\"lib", "lib/templates.xml:"),
+            ("inherits=\"DemoBase", "lib/templates.xml:DemoBaseTemplate"),
+            (", demoown", "panel.xml:DemoOwnTemplate"),
+            ("mixin=\"Demo", "code.lua:DemoPanelMixin = {}"),
+            ("method=\"On", "code.lua:function DemoPanelMixin:OnOpen() end"),
+            ("function=\"Demo", "code.lua:function Demo_OnShow() end"),
+            ("$parent.Ed", "panel.xml:Edge"),
+            ("relativeKey=\"$par", "panel.xml:DemoPanel"),
+            ("$parent.Ic", "lib/templates.xml:Icon"),
+        ] {
+            assert_eq!(addon.definition(at), [expected], "at {at}");
+        }
+        assert_eq!(addon.definition("frameStr"), Vec::<String>::new());
+        assert_eq!(addon.definition("<Size"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn xml_hovers() {
+        let mut addon = XmlAddon::open("hover", XML_PANEL);
+        for (at, expected) in [
+            ("inherits=\"DemoBase", "DemoBaseTemplate"),
+            ("method=\"On", "Opens it."),
+            ("function=\"Demo", "function Demo_OnShow()"),
+            ("file=\"lib", "templates.xml"),
+            ("frameStr", "**frameStrata**: one of a list"),
+            ("frameStrata=\"HI", "`TOOLTIP`"),
+            ("<Siz", "**<Size>**\n\nThe width"),
+            ("</Scr", "**<Scripts>**"),
+            ("$parent.Ed", "**Texture** `Edge`"),
+        ] {
+            let hover = addon.hover(at);
+            assert!(hover.contains(expected), "at {at}: {hover:?}");
+        }
+        assert_eq!(addon.hover("<Ui>\n "), "");
+    }
+
+    #[test]
+    fn xml_completions_by_place() {
+        let mut addon = XmlAddon::open("completion", XML_PANEL);
+        let mut typed = |line: &str| {
+            addon.type_text(&XML_PANEL.replace("        <Size x=\"10\" y=\"10\"/>", &format!("        {line}\n")));
+            addon.completions(&format!("frameStrata=\"HIGH\">\n        {line}"))
+        };
+        let labels = |items: Vec<(String, String)>| items.into_iter().map(|(label, _)| label).collect::<Vec<_>>();
+        let has = |items: Vec<(String, String)>, wanted: &[&str], unwanted: &[&str]| {
+            let found = labels(items);
+            assert!(wanted.iter().all(|w| found.iter().any(|f| f == w)) && !unwanted.iter().any(|u| found.iter().any(|f| f == u)), "{wanted:?} without {unwanted:?}: {found:?}");
+        };
+        has(typed("<"), &["Anchors", "Frames", "Size"], &["Anchor", "Include"]);
+        has(typed("<An"), &["Anchors"], &["Anchor"]);
+        has(typed("<Size "), &["x", "y"], &["name"]);
+        has(typed("<Size x=\"1\" "), &["y"], &["x"]);
+        has(typed("<Anchors><Anchor point=\""), &["TOPLEFT", "CENTER"], &["HIGH"]);
+        has(typed("<Frames><Frame hidden=\"t"), &["true", "false"], &[]);
+        has(typed("<Frames><Frame inherits=\"DemoB"), &["DemoBaseTemplate"], &["DemoOwnTemplate"]);
+        has(typed("<Frames><Frame inherits=\"DemoBaseTemplate, "), &["DemoOwnTemplate"], &[]);
+        has(typed("<Frames><Frame mixin=\""), &["DemoPanelMixin"], &["Demo_OnShow"]);
+        has(typed("<Scripts><OnHide function=\"Demo"), &["Demo_OnShow"], &["DemoPanelMixin"]);
+        has(typed("<Scripts><OnHide method=\""), &["OnOpen"], &[]);
+        assert_eq!(typed("</").first().map(|(_, text)| text.clone()).as_deref(), Some("Frame>"));
+        assert_eq!(labels(typed("<!-- <")), Vec::<String>::new());
+        // In a place it can't be, a tag has its attributes all the same.
+        has(typed("<Layers><Frame "), &["parentKey"], &[]);
+        // Only the name under the cursor is replaced.
+        assert_eq!(typed("<Frames><Frame inherits=\"DemoB"), [("DemoBaseTemplate".to_string(), "DemoBaseTemplate".to_string())]);
+        addon.type_text(&XML_PANEL.replace("$parent.Edge\"", "$parent.\""));
+        assert_eq!(addon.labels("relativeKey=\"$parent."), ["$parent.$parent", "$parent.Edge"]);
+        let files = { addon.type_text("<Ui>\n<Script file=\""); addon.labels("file=\"") };
+        assert!(files.contains(&"code.lua".to_string()) && !files.contains(&"panel.xml".to_string()), "{files:?}");
+        addon.type_text("<");
+        assert_eq!(addon.labels("<"), ["Bindings", "Ui"]);
+    }
+
+    /// Edits show at once, Lua edits change what the XML's names mean, and XML that
+    /// isn't a WoW addon's gets nothing.
+    #[test]
+    fn xml_diagnostics_follow_edits() {
+        let mut addon = XmlAddon::open("diagnostics", XML_PANEL);
+        let uri = addon.uri.clone();
+        let codes = |sent: &[lsp_server::Notification]| -> Option<Vec<String>> {
+            Some(published_diagnostics(sent, &uri).last()?.iter()
+                .map(|d| match &d.code { Some(NumberOrString::String(code)) => code.clone(), other => format!("{other:?}") }).collect())
+        };
+        let push = |addon: &mut XmlAddon| {
+            let (connection, client) = Connection::memory();
+            push_xml_diagnostics(&connection, &mut addon.documents, &addon.ws);
+            client.receiver.try_iter().filter_map(|m| match m { Message::Notification(n) => Some(n), _ => None }).collect::<Vec<_>>()
+        };
+        assert_eq!(codes(&push(&mut addon)), Some(vec![]));
+        addon.type_text(&XML_PANEL.replace("mixin=\"DemoPanelMixin\" frame", "mixin=\"DemoLateMixin\" frame"));
+        assert_eq!(codes(&push(&mut addon)), Some(vec!["xml-undefined-mixin".to_string()]));
+
+        let code = addon.dir.join("code.lua");
+        let lua = std::fs::read_to_string(&code).unwrap() + "DemoLateMixin = { OnOpen = function() end }\n";
+        std::fs::write(&code, &lua).unwrap();
+        notify(&mut addon.documents, &mut addon.ws, "workspace/didChangeWatchedFiles", lsp_types::DidChangeWatchedFilesParams {
+            changes: vec![lsp_types::FileEvent { uri: abs_path_to_uri(&code).unwrap(), typ: lsp_types::FileChangeType::CHANGED }],
+        });
+        assert_eq!(codes(&push(&mut addon)), Some(vec![]));
+
+        for text in ["<project>\n  <a b='1'/>\n</project>\n", "<manifest><x></manifest>"] {
+            addon.type_text(text);
+            assert_eq!(codes(&push(&mut addon)), Some(vec![]), "{text}");
+            assert_eq!(addon.hover("<").as_str(), "");
+            assert_eq!(addon.labels("<"), Vec::<String>::new());
+        }
+    }
+
+    /// Typing is a document cut off anywhere: each request is answered at the end of
+    /// such a one. (A panic would be contained, and its answer an error: `request_result` has
+    /// none.)
+    #[test]
+    fn xml_requests_at_every_cut() {
+        let text = XML_PANEL.replace("name=\"DemoPanel\"", "name=\"DemöPanel\" text='é &lt;'").replace('\n', "\r\n");
+        let mut addon = XmlAddon::open("cuts", &text);
+        let uri = addon.uri.clone();
+        for (cut, _) in text.char_indices().step_by(4) {
+            addon.type_text(&text[..cut]);
+            let position = crate::lsp::SafeLinePositions::new(&text[..cut]).lsp_position(cut, use_utf8());
+            for method in ["textDocument/completion", "textDocument/hover", "textDocument/definition"] {
+                let (server, client) = Connection::memory();
+                let params = serde_json::json!({ "textDocument": { "uri": uri.to_string() }, "position": position });
+                handle_request(&server, &mut addon.documents, &mut addon.ws, Request::new(RequestId::from(1), method.to_string(), params), &ClientSupport::default());
+                match client.receiver.try_recv() {
+                    Ok(Message::Response(response)) => assert!(response.error.is_none(), "{method} after {:?}: {:?}", &text[..cut], response.error),
+                    other => panic!("{method} after {:?}: {other:?}", &text[..cut]),
+                }
+            }
+            let (connection, _client) = Connection::memory();
+            push_xml_diagnostics(&connection, &mut addon.documents, &addon.ws);
+        }
+    }
+
+    #[test]
+    fn xml_formatting_and_typing() {
+        let mut addon = XmlAddon::open("formatting", "<Ui>\n<Frame  name=\"A\">\n</Frame>\n</Ui>\n");
+        let uri = addon.uri.to_string();
+        let options = serde_json::json!({ "tabSize": 2, "insertSpaces": true });
+        let mut edits = |method: &str, params: serde_json::Value| request_result(&mut addon.documents, &mut addon.ws, method, params);
+        let all: Vec<lsp_types::TextEdit> = serde_json::from_value(edits("textDocument/formatting", serde_json::json!({ "textDocument": { "uri": uri }, "options": options }))).unwrap();
+        assert_eq!(all.len(), 2, "one edit a line: {all:?}");
+        let one: Vec<lsp_types::TextEdit> = serde_json::from_value(edits("textDocument/rangeFormatting", serde_json::json!({
+            "textDocument": { "uri": uri }, "options": options,
+            "range": { "start": { "line": 2, "character": 0 }, "end": { "line": 2, "character": 3 } },
+        }))).unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!((one[0].range.start.line, one[0].new_text.as_str()), (2, "  "));
+        // Enter closes no Lua block here.
+        let typed = edits("textDocument/onTypeFormatting", serde_json::json!({
+            "textDocument": { "uri": uri }, "options": options, "position": { "line": 2, "character": 0 }, "ch": "\n",
+        }));
+        assert!(typed.is_null(), "{typed}");
+    }
+
     /// A TOC path completion carries a `textEdit` over the whole typed path (past
     /// the directive brackets), not just the word at the cursor, which a client
     /// would end at the separator and so repeat the directory.
@@ -8330,7 +8704,7 @@ SeePlain = { inner = { depth = 1 } }
         let mut documents: HashMap<String, Document> = HashMap::default();
         documents.insert(uri.to_string(), Document {
             text: text.to_string(), pending_text: None, analysis: None, tree: None,
-            toc: Some(crate::toc::parse_toc(text)), plugin_diags: Vec::new(), dirty: false,
+            toc: Some(crate::toc::parse_toc(text)), xml: None, plugin_diags: Vec::new(), dirty: false,
             ws_generation: ws.ws_generation, pending_line_delta: None,
             pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None, ignored: false,
         });

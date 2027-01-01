@@ -1,0 +1,6 @@
+## Interface: 120000
+## SavedVariables: DemoSavedMixin
+mixins.lua
+ui/templates.xml
+ui/problems.xml
+ui/clean.xml

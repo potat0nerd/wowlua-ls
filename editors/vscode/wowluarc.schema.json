@@ -399,7 +399,17 @@
         "unused-function",
         "unused-local",
         "unused-vararg",
-        "wrong-flavor-api"
+        "wrong-flavor-api",
+        "xml-invalid-value",
+        "xml-misplaced-element",
+        "xml-missing-attribute",
+        "xml-nonexistent-file",
+        "xml-syntax",
+        "xml-undefined-handler",
+        "xml-undefined-mixin",
+        "xml-undefined-template",
+        "xml-unknown-attribute",
+        "xml-unknown-element"
       ]
     }
   }

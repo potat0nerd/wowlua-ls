@@ -1,0 +1,8 @@
+{
+  "flavors": ["retail"],
+  "diagnostics": {
+    "disable": ["xml-unknown-attribute"],
+    "severity": { "xml-nonexistent-file": "error" }
+  },
+  "globals": { "read": ["DemoConfigMixin"] }
+}

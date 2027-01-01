@@ -8,6 +8,7 @@ A language server for World of Warcraft addon development. Built specifically fo
 - **Event handler typing** - `SetScript("OnEvent", handler)` types `self`, `event`, and per-event payload params. Works with custom event systems too via the `@event` annotation.
 - **XML frame scanning** - automatically scans `.xml` files for frame definitions, virtual templates, `parentKey` children, `inherits` chains, and `mixin` attributes.
 - **TOC file support** - hover documentation, completions, go-to-definition on file paths, and diagnostics for `.toc` files. SavedVariables are auto-detected as allowed globals.
+- **UI XML support** - diagnostics, hover, completions, go-to-definition and formatting for the `.xml` files of your addon.
 - **Metatable inference** - understands `setmetatable` + `__index`, chained metatables, `__call`, operator metamethods. Your OOP patterns just work.
 - **Correlated narrowing** - check one return value, and the LS narrows the rest. Eliminates false positives from multi-return functions.
 - **Mixin and template support** - `CreateFrame("Frame", nil, nil, "BackdropTemplate")` returns `Frame & BackdropTemplate` automatically.

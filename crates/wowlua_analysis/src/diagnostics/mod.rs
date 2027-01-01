@@ -224,6 +224,18 @@ pub const SECRET_ACCESS: DiagnosticDef            = DiagnosticDef { code: "secre
 pub const SECRET_ANY: DiagnosticDef               = DiagnosticDef { code: "secret-any",               severity: DiagnosticSeverity::WARNING };
 pub const SAFETY_LIMIT: DiagnosticDef            = DiagnosticDef { code: "safety-limit",             severity: DiagnosticSeverity::ERROR };
 
+// UI XML files (`wowlua_lsp`'s `xml/diagnostics.rs`).
+pub const XML_SYNTAX: DiagnosticDef               = DiagnosticDef { code: "xml-syntax",             severity: DiagnosticSeverity::ERROR };
+pub const XML_UNKNOWN_ELEMENT: DiagnosticDef      = DiagnosticDef { code: "xml-unknown-element",    severity: DiagnosticSeverity::WARNING };
+pub const XML_MISPLACED_ELEMENT: DiagnosticDef    = DiagnosticDef { code: "xml-misplaced-element",  severity: DiagnosticSeverity::WARNING };
+pub const XML_UNKNOWN_ATTRIBUTE: DiagnosticDef    = DiagnosticDef { code: "xml-unknown-attribute",  severity: DiagnosticSeverity::WARNING };
+pub const XML_MISSING_ATTRIBUTE: DiagnosticDef    = DiagnosticDef { code: "xml-missing-attribute",  severity: DiagnosticSeverity::WARNING };
+pub const XML_INVALID_VALUE: DiagnosticDef        = DiagnosticDef { code: "xml-invalid-value",      severity: DiagnosticSeverity::WARNING };
+pub const XML_NONEXISTENT_FILE: DiagnosticDef     = DiagnosticDef { code: "xml-nonexistent-file",   severity: DiagnosticSeverity::WARNING };
+pub const XML_UNDEFINED_TEMPLATE: DiagnosticDef   = DiagnosticDef { code: "xml-undefined-template", severity: DiagnosticSeverity::WARNING };
+pub const XML_UNDEFINED_MIXIN: DiagnosticDef      = DiagnosticDef { code: "xml-undefined-mixin",    severity: DiagnosticSeverity::WARNING };
+pub const XML_UNDEFINED_HANDLER: DiagnosticDef    = DiagnosticDef { code: "xml-undefined-handler",  severity: DiagnosticSeverity::WARNING };
+
 const CATALOG: &[&DiagnosticDef] = &[
     &DEPRECATED, &DISCARD_RETURNS, &ACCESS_PRIVATE, &ACCESS_PROTECTED,
     &TYPE_MISMATCH, &RETURN_MISMATCH, &FIELD_TYPE_MISMATCH, &DUPLICATE_INDEX,
@@ -253,6 +265,8 @@ const CATALOG: &[&DiagnosticDef] = &[
     &IDENTICAL_BRANCHES, &SELF_ASSIGNMENT, &CONSTANT_COMPARISON, &INFINITE_RECURSION,
     &INFINITE_LOOP, &NEWLINE_CALL,
     &ACCESS_PACKAGE, &AMBIGUITY, &CAST_TYPE_MISMATCH, &UNNECESSARY_ASSERT,
+    &XML_SYNTAX, &XML_UNKNOWN_ELEMENT, &XML_MISPLACED_ELEMENT, &XML_UNKNOWN_ATTRIBUTE, &XML_MISSING_ATTRIBUTE,
+    &XML_INVALID_VALUE, &XML_NONEXISTENT_FILE, &XML_UNDEFINED_TEMPLATE, &XML_UNDEFINED_MIXIN, &XML_UNDEFINED_HANDLER,
 ];
 
 pub fn append_structural_details_suffix(

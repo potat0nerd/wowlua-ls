@@ -1,0 +1,10 @@
+{
+  "wowlua-ls": {
+    "command": "wowlua_ls",
+    "extensionToLanguage": {
+      ".lua": "lua",
+      ".toc": "toc",
+      ".xml": "xml"
+    }
+  }
+}

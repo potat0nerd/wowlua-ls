@@ -256,6 +256,22 @@ pub fn regenerate_stubs() {
         branch_flavors.push(crate::flavor::FLAVOR_RETAIL | ptr);
     }
 
+    // Each client's schema for UI XML, which the server checks addon XML with.
+    let ui_schema = {
+        let ptr_dir = ptr_ahead.and_then(|_| classic_ui_branches.last()).map_or(&retail_ui_dir, |(_, dir)| dir);
+        let other = classic_ui_branches.iter().filter(|(branch, _)| Some(*branch) != ptr_ahead).map(|(branch, dir)| (*branch, dir));
+        let clients: Result<Vec<(&str, String)>, String> = std::iter::once(("retail", &retail_ui_dir)).chain(other).chain([("ptr", ptr_dir)])
+            .map(|(flavor, dir)| {
+                let path = dir.join(ui_schema::UI_SCHEMA_PATH);
+                std::fs::read_to_string(&path).map(|xsd| (flavor, xsd)).map_err(|e| format!("{}: {e}", path.display()))
+            })
+            .collect();
+        clients.and_then(|clients| ui_schema::generate_ui_schema(&clients)).unwrap_or_else(|e| {
+            source_errors.push(format!("UI schema: {e}"));
+            String::new()
+        })
+    };
+
     // Step 2b: Parse Blizzard APIDocumentationGenerated directly from wow-ui-source
     let mut blizzard_docs = if has_retail_ui {
         log::info!("Parsing Blizzard APIDocumentationGenerated (retail)...");
@@ -1187,6 +1203,10 @@ pub fn regenerate_stubs() {
         blob.pre_globals.tables_len(),
         file_count,
     ));
+
+    let ui_schema_path = manifest_dir.join("../wowlua_lsp/src/xml/ui-schema.json");
+    std::fs::write(&ui_schema_path, &ui_schema).unwrap();
+    log::info!("UI schema written to: {}", ui_schema_path.display());
 
     let provenance_path = stubs_dir.join("precomputed-provenance.txt");
     std::fs::write(&provenance_path, &header).unwrap();

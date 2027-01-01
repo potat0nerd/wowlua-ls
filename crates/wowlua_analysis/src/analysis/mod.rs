@@ -5719,6 +5719,9 @@ pub struct AnalysisResult {
     /// (both local and external). Built on first access by `direct_subclasses()`
     /// and reused across diagnostic passes within the same `run_all` invocation.
     pub direct_subclasses_cache: OnceLock<HashMap<TableIndex, Vec<TableIndex>>>,
+    /// The cross-file table each of this file's own tables is, where it is one.
+    /// Built on first access by `shared_tables()`.
+    shared_tables_cache: OnceLock<HashMap<TableIndex, TableIndex>>,
     /// See `Analysis::partly_built`.
     partly_built: HashMap<TableIndex, PartlyBuilt>,
 }
@@ -6978,6 +6981,7 @@ impl<'a> Analysis<'a> {
             event_handler_methods: self.event_handler_method_payloads.keys().copied().collect(),
             plugin_diag_codes: Vec::new(),
             direct_subclasses_cache: OnceLock::new(),
+            shared_tables_cache: OnceLock::new(),
         }
     }
 }

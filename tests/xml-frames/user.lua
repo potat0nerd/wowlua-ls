@@ -326,3 +326,22 @@ local orderCount = ordered:GetCount()
 -- The button's own widget type still types its script handlers.
 ordered:SetScript("OnClick", function(_, mouseButton, down) print(mouseButton, down) end)
 --                                       ^ hover: (param) mouseButton: string
+
+-- Fonts are globals, virtual or not
+local headline, family = DemoHeadlineFont, DemoFontFamily
+--    ^ hover: (local) headline: DemoHeadlineFont {
+--              ^ hover: (local) family: DemoFontFamily {
+local fontHeight = select(2, DemoHeadlineFont:GetFont())
+--    ^ hover: (local) fontHeight: number
+
+-- A mixin whose class has another name than its global gives that class's members
+---@type DemoCardTemplate
+local card
+local cardCount = card:Count()
+--    ^ hover: (local) cardCount: number
+local cardIcon = card.Icon
+--    ^ hover: (local) cardIcon: Texture
+local commit = card.Field:Commit()
+--    ^ hover: (local) commit: number
+local direct = DemoCardMixin:Count()
+--    ^ hover: (local) direct: number

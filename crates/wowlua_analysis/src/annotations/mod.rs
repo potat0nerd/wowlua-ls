@@ -2860,7 +2860,7 @@ pub use annotation_types::parse_overload;
 pub use annotation_scanning::{
     FieldValueKind, CallArgRefs, ExternalGlobalKind, ExternalGlobal, CtorField, CreatesGlobalSpec, GeneratesEventsSpec,
     CallbackRegistryDecl, StringArrayConstDecl,
-    SuppressionKind, DiagnosticSuppression, scan_diagnostic_directives,
+    SuppressionKind, DiagnosticSuppression, scan_diagnostic_directives, parse_diagnostic_directive, diagnostic_directive_arguments,
     find_diagnostic_directive, strip_trailing_diagnostic_directive,
 };
 pub use annotation_scanning::{

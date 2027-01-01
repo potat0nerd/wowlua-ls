@@ -95,7 +95,7 @@ impl XmlCalls {
 
 /// Whether an element holds a script: a frame's `<On*>`, `<PreClick>` or
 /// `<PostClick>` handler, or a key binding.
-fn is_script_element(tag_name: &str) -> bool {
+pub fn is_script_element(tag_name: &str) -> bool {
     tag_name.starts_with("On") || matches!(tag_name, "PreClick" | "PostClick" | "Binding")
 }
 
@@ -109,6 +109,8 @@ struct ScanContext {
     xml_bound_names: HashSet<String>,
     calls: XmlCalls,
     templates: HashSet<String>,
+    /// Whether fonts are declared too ([`scan_addon_xml`]).
+    fonts: bool,
 }
 
 /// Map an XML element name to the corresponding WoW Lua frame type.
@@ -373,6 +375,17 @@ pub fn scan_xml_file(path: &Path) -> Option<XmlScanResult> {
 
 /// Scan XML content for frame/template declarations.
 pub fn scan_xml_content(text: &str, path: &Path) -> XmlScanResult {
+    scan(text, path, false)
+}
+
+/// [`scan_xml_content`] for a workspace's file, with the fonts it declares: a global
+/// each, virtual ones included. (stub_gen, for which the other is, finds the game's
+/// fonts its own way.)
+pub fn scan_addon_xml(text: &str, path: &Path) -> XmlScanResult {
+    scan(text, path, true)
+}
+
+fn scan(text: &str, path: &Path, fonts: bool) -> XmlScanResult {
     use quick_xml::events::Event;
 
     let mut reader = xml_reader(text);
@@ -385,6 +398,7 @@ pub fn scan_xml_content(text: &str, path: &Path) -> XmlScanResult {
         xml_bound_names: HashSet::default(),
         calls: XmlCalls::default(),
         templates: HashSet::default(),
+        fonts,
     };
     let mut script_depth: usize = 0;
     // The text since the last markup. The reader splits it at each entity
@@ -671,6 +685,19 @@ fn process_open_tag(
         ctx.xml_bound_names.insert(handler);
     }
 
+    if ctx.fonts && matches!(tag_name, "Font" | "FontFamily") {
+        if let Some(name) = get_attr(e, b"name").filter(|name| is_valid_global_name(name)) {
+            finalize_frame(font_context(name, tag_start), path, ctx);
+        }
+        if !is_empty {
+            ctx.stack.push(StackEntry {
+                is_frame: false, is_virtual: false, resolved_name: None, frame: None,
+                onload: false, script: false, binding: false,
+            });
+        }
+        return;
+    }
+
     // Determine if this is a frame-like element
     let is_intrinsic_usage = ctx.intrinsics.contains_key(tag_name);
     let frame_type = xml_element_to_frame_type(tag_name)
@@ -704,6 +731,27 @@ fn process_open_tag(
                 binding: tag_name == "Binding",
             });
         }
+    }
+}
+
+/// A font as a frame that isn't virtual, whatever its attribute says: the client gives
+/// it a global.
+fn font_context(name: String, tag_start: u32) -> FrameContext {
+    FrameContext {
+        name: Some(name),
+        frame_type: "Font".to_string(),
+        is_virtual: false,
+        is_intrinsic: false,
+        inherits: Vec::new(),
+        mixins: Vec::new(),
+        fields: Vec::new(),
+        field_ranges: HashMap::default(),
+        def_start: tag_start,
+        def_end: tag_start,
+        global_key_values: Vec::new(),
+        parent_key: None,
+        parent_array: None,
+        onload: OnLoadScripts::default(),
     }
 }
 

@@ -82,7 +82,7 @@ vim.filetype.add({ extension = { toc = 'toc' } })
 
 vim.lsp.config('wowlua_ls', {
   cmd = { '/path/to/wowlua_ls' },
-  filetypes = { 'lua', 'toc' },
+  filetypes = { 'lua', 'toc', 'xml' },
   root_dir = function(bufnr, on_dir)
     on_dir(vim.fs.root(bufnr, '.wowluarc.json')
       or vim.fs.root(bufnr, function(name) return name:match('%.toc$') ~= nil end)
@@ -110,7 +110,7 @@ return {
       servers = {
         wowlua_ls = {
           cmd = { "/path/to/wowlua_ls" },
-          filetypes = { "lua", "toc" },
+          filetypes = { "lua", "toc", "xml" },
           root_dir = function(bufnr, on_dir)
             on_dir(vim.fs.root(bufnr, ".wowluarc.json")
               or vim.fs.root(bufnr, function(name) return name:match("%.toc$") ~= nil end)
@@ -137,7 +137,7 @@ if not configs.wowlua_ls then
   configs.wowlua_ls = {
     default_config = {
       cmd = { '/path/to/wowlua_ls' },
-      filetypes = { 'lua', 'toc' },
+      filetypes = { 'lua', 'toc', 'xml' },
       root_dir = require('lspconfig.util').root_pattern('.wowluarc.json', '*.toc', '.git'),
       single_file_support = true,
     },
@@ -151,6 +151,17 @@ require('lspconfig').wowlua_ls.setup({})
 If you also use lua_ls, disable it for your addon projects to avoid duplicate diagnostics, for example by checking for `.wowluarc.json` in its `root_dir` or with a filetype autocmd.
 :::
 
+### Claude Code
+
+The repository includes a Claude Code plugin that shows Claude the server's diagnostics after it edits Lua, TOC and UI XML files, and lets it look up definitions, references and hovers. The plugin doesn't bundle the server, so put `wowlua_ls` on your `PATH` first. Then, from a clone of the repository:
+
+```bash
+claude plugin marketplace add ./
+claude plugin install wowlua-ls@wowlua-ls
+```
+
+Start a new Claude Code session to load it.
+
 ### Other editors
 
 Build the language server from source. Building needs [Git LFS](https://git-lfs.com), which stores the WoW API stubs; install it before you clone:
@@ -163,7 +174,7 @@ cargo build --release
 
 If you cloned without Git LFS, the build stops and says so: run `git lfs install` and `git lfs pull` in the checkout, then build again. `cargo install --git` and source archives don't fetch LFS files, so build from a clone.
 
-The binary is at `target/release/wowlua_ls`. Configure your editor to run it as an LSP server over stdio for Lua and TOC files. The server picks the file kind from the language ID the editor sends: `lua` for Lua files and `toc` for TOC files.
+The binary is at `target/release/wowlua_ls`. Configure your editor to run it as an LSP server over stdio for Lua, TOC and XML files. The server picks the file kind from the language ID the editor sends: `lua` for Lua files, `toc` for TOC files and `xml` for XML files. It answers only for XML files of WoW addons.
 
 ### Platforms without a bundled server
 

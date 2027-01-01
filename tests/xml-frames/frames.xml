@@ -240,6 +240,22 @@
     <OrderSlotButton name="OrderTemplate" virtual="true" inherits="OrderBaseTemplate"
                      mixin="OrderFirstMixin" secureMixin="OrderLastMixin" />
 
+    <!-- The mixins' classes have other names (named_mixin.lua). -->
+    <Frame name="DemoCardTemplate" virtual="true" mixin="DemoCardMixin">
+        <Layers><Layer level="ARTWORK"><Texture parentKey="Icon"/></Layer></Layers>
+        <Frames>
+            <Frame parentKey="Field" mixin="DemoCardMixin, DemoFieldMixin"/>
+        </Frames>
+    </Frame>
+
+    <!-- A font is a global, a virtual one too. -->
+    <Font name="DemoHeadlineFont" font="Fonts\FRIZQT__.ttf" virtual="true">
+        <FontHeight><AbsValue val="18"/></FontHeight>
+    </Font>
+    <FontFamily name="DemoFontFamily" virtual="true">
+        <Member alphabet="roman"><Font font="Fonts\FRIZQT__.ttf" height="12"/></Member>
+    </FontFamily>
+
     <!-- Names that should be filtered out (invalid Lua identifiers) -->
     <Frame name="!InvalidFrame" parent="UIParent" />
     <Texture name="Wood-Tile" virtual="true" />

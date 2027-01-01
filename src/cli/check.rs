@@ -14,9 +14,9 @@ use wowlua_ls::diagnostics::SYNTAX_CODE;
 use wowlua_ls::diagnostics::unused_function::{FileReferences, OwnFunctionKeys, WorkspaceReferences};
 use wowlua_ls::pre_globals::PreResolvedGlobals;
 use wowlua_ls::plugins::PluginEngine;
-use wowlua_ls::{annotations, config, lsp, syntax};
+use wowlua_ls::{annotations, config, lsp, syntax, xml};
 
-use super::{analyze_file, collect_lua_files, load_workspace, CliResult, Severity};
+use super::{analyze_file, collect_lua_files, collect_xml_files, load_workspace, CliResult, Severity};
 
 #[derive(Default)]
 struct CheckStats {
@@ -32,6 +32,7 @@ struct CheckStats {
     infos: usize,
     hints: usize,
     library_files: usize,
+    xml_files: usize,
 }
 
 impl CheckStats {
@@ -49,6 +50,19 @@ impl CheckStats {
         self.infos += o.infos;
         self.hints += o.hints;
         self.library_files += o.library_files;
+        self.xml_files += o.xml_files;
+    }
+
+    /// Count a diagnostic of this severity, and name the severity for its output line.
+    fn count(&mut self, severity: lsp_types::DiagnosticSeverity) -> &'static str {
+        let (count, name) = match severity {
+            lsp_types::DiagnosticSeverity::ERROR => (&mut self.errors, "error"),
+            lsp_types::DiagnosticSeverity::HINT => (&mut self.hints, "hint"),
+            lsp_types::DiagnosticSeverity::INFORMATION => (&mut self.infos, "info"),
+            _ => (&mut self.warnings, "warning"),
+        };
+        *count += 1;
+        name
     }
 }
 
@@ -131,23 +145,8 @@ fn analyze_one_file(
             let start = numbers.from_offset(start_offset);
             let start_line = start.0.0;
             if lsp::diagnostics::is_suppressed(code, start_line, &suppressions) { return; }
-            let is_hint = effective_severity == lsp_types::DiagnosticSeverity::HINT;
-            if is_hint {
-                stats.hints += 1;
-                if !include_hints { return; }
-            }
-            let severity_str = if effective_severity == lsp_types::DiagnosticSeverity::ERROR {
-                stats.errors += 1;
-                "error"
-            } else if is_hint {
-                "hint"
-            } else if effective_severity == lsp_types::DiagnosticSeverity::INFORMATION {
-                stats.infos += 1;
-                "info"
-            } else {
-                stats.warnings += 1;
-                "warning"
-            };
+            let severity_str = stats.count(effective_severity);
+            if effective_severity == lsp_types::DiagnosticSeverity::HINT && !include_hints { return; }
             lines.push(format!("{}:{}:{}: {}[{}] {}", name.display(), start_line + 1, start.1 + 1, severity_str, code, message));
         };
 
@@ -181,6 +180,37 @@ fn analyze_one_file(
             error!("PANIC analyzing: {}", name.display());
             fr.stats.errors += 1;
         }
+    }
+    fr
+}
+
+/// Check a UI XML file. Empty for XML that isn't a WoW addon's.
+fn check_xml_file(
+    path: &Path,
+    dir: &Path,
+    pre_globals: &Arc<PreResolvedGlobals>,
+    project_configs: &config::ProjectConfigs,
+    include_hints: bool,
+) -> FileResult {
+    let mut fr = FileResult::default();
+    let Ok(text) = syntax::read_source_file(path) else { return fr };
+    let doc = xml::parse_xml(&text);
+    if doc.kind().is_none() { return fr; }
+    fr.stats.xml_files += 1;
+    let name = path.strip_prefix(dir).unwrap_or(path);
+    let numbers = line_numbers::LinePositions::from(text.as_str());
+    let workspace = xml::Workspace { pre_globals, configs: project_configs, path };
+    let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| xml::run_diagnostics(&doc, &workspace)));
+    let Ok(found) = found else {
+        error!("PANIC checking: {}", name.display());
+        fr.stats.errors += 1;
+        return fr;
+    };
+    for d in found {
+        let severity = fr.stats.count(d.severity);
+        if d.severity == lsp_types::DiagnosticSeverity::HINT && !include_hints { continue; }
+        let start = numbers.from_offset(d.span.start);
+        fr.lines.push(format!("{}:{}:{}: {severity}[{}] {}", name.display(), start.0.0 + 1, start.1 + 1, d.code, d.message));
     }
     fr
 }
@@ -310,6 +340,13 @@ pub fn run(dir: PathBuf, severity: Severity) -> CliResult {
         })
         .collect();
 
+    let mut xml_files = Vec::new();
+    collect_xml_files(&dir, &mut xml_files, &project_configs);
+    xml_files.sort();
+    let xml_results: Vec<FileResult> = xml_files.par_iter()
+        .map(|path| check_xml_file(path, &dir, &pre_globals, &project_configs, include_hints))
+        .collect();
+
     // Emit every diagnostic and accumulate the run-wide stats. Both the per-file
     // results and the cross-file unused-function tail go through one `BufWriter`
     // so they share batched writes and identical broken-pipe handling (a closed
@@ -328,7 +365,7 @@ pub fn run(dir: PathBuf, severity: Severity) -> CliResult {
 
         // Per-file results, in file order: print buffered diagnostic lines,
         // accumulate stats, and gather cross-file reference data.
-        for fr in results {
+        for fr in results.into_iter().chain(xml_results) {
             for line in &fr.lines {
                 let _ = writeln!(out, "{line}");
             }
@@ -364,23 +401,8 @@ pub fn run(dir: PathBuf, severity: Severity) -> CliResult {
                 let start = numbers.from_offset(d.start);
                 let start_line = start.0.0;
                 if lsp::diagnostics::is_suppressed(d.code, start_line, &suppressions) { continue; }
-                let is_hint = effective_severity == lsp_types::DiagnosticSeverity::HINT;
-                if is_hint {
-                    stats.hints += 1;
-                    if !include_hints { continue; }
-                }
-                let severity_str = if effective_severity == lsp_types::DiagnosticSeverity::ERROR {
-                    stats.errors += 1;
-                    "error"
-                } else if is_hint {
-                    "hint"
-                } else if effective_severity == lsp_types::DiagnosticSeverity::INFORMATION {
-                    stats.infos += 1;
-                    "info"
-                } else {
-                    stats.warnings += 1;
-                    "warning"
-                };
+                let severity_str = stats.count(effective_severity);
+                if effective_severity == lsp_types::DiagnosticSeverity::HINT && !include_hints { continue; }
                 let _ = writeln!(out, "{}:{}:{}: {}[{}] {}", name.display(), start_line + 1, start.1 + 1, severity_str, d.code, d.message);
             }
         }
@@ -391,13 +413,16 @@ pub fn run(dir: PathBuf, severity: Severity) -> CliResult {
 
     // Print summary
     eprintln!();
-    let lines_str = format_number(stats.total_lines);
+    let lines_str = match stats.xml_files {
+        0 => format!("({} lines)", format_number(stats.total_lines)),
+        xml => format!("({} lines) and {} XML {}", format_number(stats.total_lines), format_number(xml), if xml == 1 { "file" } else { "files" }),
+    };
     if stats.library_files > 0 {
-        eprintln!("Checked {} files ({} lines) in {:.1}s ({} library {} skipped)",
+        eprintln!("Checked {} files {} in {:.1}s ({} library {} skipped)",
             stats.total_files, lines_str, elapsed.as_secs_f64(),
             stats.library_files, if stats.library_files == 1 { "file" } else { "files" });
     } else {
-        eprintln!("Checked {} files ({} lines) in {:.1}s", stats.total_files, lines_str, elapsed.as_secs_f64());
+        eprintln!("Checked {} files {} in {:.1}s", stats.total_files, lines_str, elapsed.as_secs_f64());
     }
     eprintln!();
     eprintln!("  Functions:     {} ({} annotated)", format_number(stats.total_functions), format_number(stats.annotated_functions));

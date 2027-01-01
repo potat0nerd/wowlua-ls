@@ -2321,7 +2321,8 @@ pub fn diagnostic_directive_arguments(body: &str) -> &str {
     &body[..end]
 }
 
-fn parse_diagnostic_directive(rest: &str, line: u32) -> Option<DiagnosticSuppression> {
+/// The suppression `rest` (`disable-next-line: code, other`) asks for on `line`.
+pub fn parse_diagnostic_directive(rest: &str, line: u32) -> Option<DiagnosticSuppression> {
     let (keyword, codes_str) = if let Some((kw, cs)) = rest.split_once(':') {
         (kw.trim(), Some(cs.trim()))
     } else { (rest.trim(), None) };

@@ -1,7 +1,7 @@
 mod main_loop;
 mod folding_range;
 mod on_type;
-mod formatting;
+pub mod formatting;
 mod document_color;
 mod selection_range;
 mod offset_map;
@@ -11,6 +11,7 @@ pub mod dir_walk;
 
 pub use offset_map::OffsetMap;
 pub use main_loop::start_ls;
+pub(crate) use main_loop::analyze_path_parsed;
 pub use main_loop::{set_allocator_hooks, AllocatorHooks};
 pub use main_loop::scan_workspace;
 pub use main_loop::scan_workspace_with_stubs;

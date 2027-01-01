@@ -344,6 +344,7 @@ What you gain:
 | Event handler payload typing | No | 1,000+ events with typed `...` payloads |
 | XML frame/template scanning | No | Automatic: templates, named frames, parentKey fields |
 | TOC file editing | No | Hover, completions, go-to-def, diagnostics |
+| UI XML editing | No | Hover, completions, go-to-def, diagnostics, formatting |
 | Flavor-specific API warnings | No | `wrong-flavor-api` with `WOW_PROJECT_ID` guards |
 | Secret-value checks (retail 12.x) | No | `secret-*` diagnostics with `issecretvalue` / `canaccessvalue` narrowing |
 | Mixin/template intersection types | No | `CreateFrame` + `Mixin` return `A & B` |

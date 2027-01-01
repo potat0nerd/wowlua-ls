@@ -28,6 +28,7 @@ mod case_insensitive;
 mod client_signatures;
 mod number_text;
 mod deprecations;
+mod ui_schema;
 mod orchestrate;
 #[cfg(test)]
 mod tests;

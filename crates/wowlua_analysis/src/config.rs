@@ -653,6 +653,16 @@ impl ProjectConfigs {
         result
     }
 
+    /// Whether the project itself says the global `name` exists: a `globals` entry of
+    /// the config for `file_path`, a TOC's `SavedVariables`, or a name its Lua code
+    /// builds from a prefix. Names only XML mentions don't count, unlike in
+    /// [`Self::allowed_read_globals_for`]: XML is what's being checked.
+    pub fn declares_global(&self, file_path: &Path, name: &str) -> bool {
+        self.nearest_config(file_path).is_some_and(|c| c.allowed_read_globals.contains(name) || c.allowed_write_globals.contains(name))
+            || self.toc_saved_variables.contains(name)
+            || self.dynamic_global_prefixes.contains(name)
+    }
+
     /// Globals allowed for both reads and writes without any config entry: TOC
     /// `SavedVariables`, `_G` prefixes, and XML-bound names.
     fn extend_implicit_globals(&self, result: &mut AllowedGlobals) {
@@ -1278,7 +1288,7 @@ fn parse_toc_files(dir: &Path) -> TocParseResult {
                         continue;
                     }
                     if is_xml_path(&path) {
-                        loaded.extend(xml_included_paths(&path));
+                        loaded.extend(xml_included_paths(&path, dir));
                     }
                     *file_flavors.entry(path).or_insert(0) |= effective;
                 }
@@ -1296,15 +1306,25 @@ fn is_xml_path(path: &Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case("xml"))
 }
 
-/// The files `xml` loads (`<Script file>` and `<Include file>`), resolved
-/// against its directory. Empty when it can't be read.
-fn xml_included_paths(xml: &Path) -> Vec<PathBuf> {
+/// The file that `file`, in a `<Script>` or `<Include>` of the XML file `xml`, names: one
+/// beside that file, else one in the addon's folder `addon`, where the client looks
+/// next. The first if neither exists.
+pub fn xml_file_path(xml: &Path, addon: &Path, file: &str) -> Option<PathBuf> {
+    let file = file.replace('\\', "/");
+    let beside = addon_file_path(xml.parent().unwrap_or(Path::new("")), &file)?;
+    if beside.exists() {
+        return Some(beside);
+    }
+    Some(addon_file_path(addon, &file).filter(|path| path.exists()).unwrap_or(beside))
+}
+
+/// The files `xml` loads (`<Script file>` and `<Include file>`) for the addon in the
+/// folder `addon`. Empty when it can't be read.
+fn xml_included_paths(xml: &Path, addon: &Path) -> Vec<PathBuf> {
     let Ok(text) = crate::syntax::read_source_file(xml) else { return Vec::new() };
-    let dir = xml.parent().unwrap_or(Path::new(""));
     crate::xml_scan::xml_loaded_files(&text).into_iter()
         .filter_map(|file| {
-            let file = file.replace('\\', "/");
-            let path = addon_file_path(dir, &file)?;
+            let path = xml_file_path(xml, addon, &file)?;
             // Collapse a `..` the include climbs with, leaving the directory's
             // own spelling (the one the TOC-listed paths have) alone otherwise.
             let climbs = Path::new(&file).components().any(|c| matches!(c, Component::ParentDir | Component::CurDir));
@@ -3252,7 +3272,9 @@ UI\\Panel.lua
 <Include file="Core\modules_Classic.xml"/>
 <Include file="Plugins\modules.xml"/>
 </Ui>"#).unwrap();
-        std::fs::write(dir.join("Core/modules.xml"), r#"<Ui><Script file="Prototype.lua"/><Script file="Core.lua"/></Ui>"#).unwrap();
+        // The last is from the addon's folder, where the client looks next.
+        std::fs::write(dir.join("Core/modules.xml"), r#"<Ui><Script file="Prototype.lua"/><Script file="Core.lua"/><Script file="Core\Rooted.lua"/></Ui>"#).unwrap();
+        std::fs::write(dir.join("Core/Rooted.lua"), "").unwrap();
         std::fs::write(dir.join("Core/modules_Classic.xml"), r#"<Ui><Script file="Prototype_Classic.lua"/><Script file="Core.lua"/></Ui>"#).unwrap();
         // A `..` path, a `<Script>` with an element body, and an include cycle.
         std::fs::write(dir.join("Plugins/modules.xml"), r#"<Ui>
@@ -3269,6 +3291,7 @@ UI\\Panel.lua
         assert_eq!(flavor("Init.lua"), Some(mainline), "listed by the retail TOC");
         assert_eq!(flavor("Core/Prototype.lua"), Some(mainline), "through the retail XML");
         assert_eq!(flavor("Core/Prototype_Classic.lua"), Some(classic), "through the Classic XML");
+        assert_eq!(flavor("Core/Rooted.lua"), Some(mainline), "from the addon's folder");
         // Loaded by every TOC (through both XMLs): no restriction, so no entry.
         assert_eq!(flavor("Core/Core.lua"), None);
         assert_eq!(flavor("Plugins/Bars.lua"), None);

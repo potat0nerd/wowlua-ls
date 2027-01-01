@@ -53,6 +53,8 @@ function startServer() {
     documentSelector: [
       { scheme: "file", language: "lua" },
       { scheme: "file", language: "toc" },
+      // The server answers for WoW UI files only, whatever other XML is open.
+      { scheme: "file", language: "xml" },
     ],
   };
 

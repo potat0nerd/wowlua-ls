@@ -1,0 +1,5 @@
+<Ui>
+    <Frame name="DemoConfigured" drawLayer="BORDER" mixin="DemoConfigMixin"/>
+    <Script file="gone.lua"/> <!-- diag: xml-nonexistent-file -->
+    <AuraContainer name="DemoRetailOnly"/>
+</Ui>

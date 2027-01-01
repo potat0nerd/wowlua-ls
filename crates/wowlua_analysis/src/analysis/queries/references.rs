@@ -78,15 +78,15 @@ impl AnalysisResult {
     }
 
     /// If `target` is file-local but has a workspace-wide counterpart (a scope-0
-    /// symbol shadowed by the file's own global-function definition, or a local
-    /// `@class` table whose name is also registered in `PreResolvedGlobals`),
+    /// symbol shadowed by the file's own global-function definition, or a table of
+    /// this file's own that is a cross-file one, see [`Self::shared_table`]),
     /// return the promoted cross-file target. Returns `None` when no promotion
     /// applies (target is already cross-file, or genuinely file-local).
     ///
     /// Callers drive cross-file find-references with the promoted target so that
     /// a rename initiated at the definition site still reaches every consumer
     /// file.
-    pub fn promote_to_cross_file(&self, target: &ReferenceTarget) -> Option<ReferenceTarget> {
+    pub fn promote_to_cross_file(&self, tree: &SyntaxTree, target: &ReferenceTarget) -> Option<ReferenceTarget> {
         match target {
             ReferenceTarget::Symbol { idx, name } if !idx.is_external() => {
                 // Only promote globals — symbols declared at scope 0.
@@ -99,12 +99,23 @@ impl AnalysisResult {
                 Some(ReferenceTarget::Symbol { idx: ext_idx, name: name.clone() })
             }
             ReferenceTarget::Field { table_idx, field_name } if !table_idx.is_external() => {
-                let class_name = self.table(*table_idx).class_name.clone()?;
-                let ext_idx = self.ir.ext.classes.get(&class_name).copied()?;
-                Some(ReferenceTarget::Field { table_idx: ext_idx, field_name: field_name.clone() })
+                let table_idx = self.shared_table(tree, *table_idx)?;
+                Some(ReferenceTarget::Field { table_idx, field_name: field_name.clone() })
             }
             _ => None,
         }
+    }
+
+    /// The cross-file table `table` is: itself, or for a table of this file's own the
+    /// one it stands for — its `@class`'s, or the one at its path (the addon namespace
+    /// a file-level `...` binds, the table a global or a namespace field holds). `None`
+    /// for a table no other file reaches.
+    fn shared_table(&self, tree: &SyntaxTree, table: TableIndex) -> Option<TableIndex> {
+        if table.is_external() { return Some(table); }
+        self.table(table).class_name.as_ref()
+            .and_then(|name| self.ir.ext.classes.get(name))
+            .or_else(|| self.shared_tables(tree).get(&table))
+            .copied()
     }
 
     /// Walk tokens forward from `def_start` (inclusive) up to `def_end` and return the
@@ -208,18 +219,18 @@ impl AnalysisResult {
     /// Callers should only pass cross-file-stable targets (`target.is_cross_file()`)
     /// when searching files other than the file that produced the target.
     /// Whether a table `resolved` (that a name/string reference resolved to) counts
-    /// as a reference to the find-references `target` table. Beyond identity, this
-    /// accepts (a) a file-local `@class` table whose class name maps to the external
-    /// `target` (the declaring file keeps a local table for its own `@class`), and
-    /// (b) an inherited field, where `target` and `resolved` are a class and one of
-    /// its ancestors (in either direction).
-    fn resolved_table_matches_target(&self, target: TableIndex, resolved: TableIndex) -> bool {
+    /// as a reference to `field` of the find-references `target` table. Beyond
+    /// identity, this accepts (a) a table of this file's own that is the external
+    /// `target` ([`Self::shared_table`]), (b) the addon namespace for the `@class`
+    /// declared on it, and the reverse, and (c) an inherited field, where `target` and
+    /// `resolved` are a class and one of its ancestors (in either direction).
+    fn resolved_table_matches_target(&self, tree: &SyntaxTree, target: TableIndex, field: &str, resolved: TableIndex) -> bool {
         resolved == target
-            || (target.is_external() && !resolved.is_external()
-                && self.table(resolved).class_name.as_ref()
-                    .and_then(|n| self.ir.ext.classes.get(n).copied())
-                    == Some(target))
             || self.tables_share_field_owner(target, resolved)
+            || (target.is_external()
+                && self.shared_table(tree, resolved).is_some_and(|shared| {
+                    shared == target || self.ir.ext.is_namespace_and_its_class(target, shared, field)
+                }))
     }
 
     /// The content range of a quoted string literal spanning `start..end`, trimming
@@ -392,13 +403,17 @@ impl AnalysisResult {
                 // tables promoted to their EXT_BASE+ counterpart) and inherited fields (the
                 // resolved table may be a parent class of the target, or vice versa).
                 let mut results = Vec::new();
+                let matches = |resolved: TableIndex| self.resolved_table_matches_target(tree, table_idx, field_name, resolved);
+                // This file's own tables that are the external target, whose definition
+                // of the field here is its declaration.
+                let mut own_tables: HashSet<TableIndex> = HashSet::default();
                 for token in SyntaxNode::new_root(tree).descendants_with_tokens().filter_map(|it| it.into_token()) {
                     // A `---@field` line naming the field is its declaration.
                     if token.kind() == SyntaxKind::Comment {
                         if include_declaration
                             && let Some((owner, name, range)) = self.field_annotation_decl(&token)
                             && name == field_name.as_str()
-                            && self.resolved_table_matches_target(table_idx, owner)
+                            && matches(owner)
                         {
                             results.push(range);
                         }
@@ -409,7 +424,7 @@ impl AnalysisResult {
                     }
                     if Self::is_constructor_key(&token) {
                         if self.constructor_key_owners(token).into_iter()
-                            .any(|owner| self.resolved_table_matches_target(table_idx, owner))
+                            .any(matches)
                         {
                             results.push(token.text_range());
                         }
@@ -430,10 +445,9 @@ impl AnalysisResult {
                         } else {
                             vec![resolved_table]
                         };
-                        let accept = owner_tables.iter()
-                            .any(|&cand| self.resolved_table_matches_target(table_idx, cand));
-                        if accept {
+                        if let Some(&owner) = owner_tables.iter().find(|&&cand| matches(cand)) {
                             results.push(token.text_range());
+                            if !owner.is_external() { own_tables.insert(owner); }
                         }
                     }
                 }
@@ -458,7 +472,7 @@ impl AnalysisResult {
                         let ValueType::String(Some(key)) = bound_type else { continue };
                         if key != field_name { continue; }
                         if let Some(ref_sources) = cr.resolve_keyof_target(ref_name)
-                            && ref_sources.iter().filter_map(KeyofSource::table).any(|idx| self.resolved_table_matches_target(table_idx, idx))
+                            && ref_sources.iter().filter_map(KeyofSource::table).any(matches)
                             && let Some(&(start, end)) = arg_range.as_ref()
                         {
                             results.push(Self::string_content_range(start, end, key.len() as u32));
@@ -480,7 +494,7 @@ impl AnalysisResult {
                         let Some(&arg_expr) = args.get(arg_idx) else { continue };
                         let Some(key) = self.ir.string_literals.get(&arg_expr) else { continue };
                         if key != field_name { continue; }
-                        if ref_sources.iter().filter_map(KeyofSource::table).any(|idx| self.resolved_table_matches_target(table_idx, idx))
+                        if ref_sources.iter().filter_map(KeyofSource::table).any(matches)
                             && let Some(&(start, end)) = arg_ranges.get(arg_idx)
                         {
                             results.push(Self::string_content_range(start, end, key.len() as u32));
@@ -505,6 +519,9 @@ impl AnalysisResult {
                         }
                     };
                     check_table(table_idx, self);
+                    for &own in &own_tables {
+                        check_table(own, self);
+                    }
                     // For external targets, also check local tables with matching class_name.
                     if table_idx.is_external() {
                         for &local_tidx in self.ir.classes.values() {

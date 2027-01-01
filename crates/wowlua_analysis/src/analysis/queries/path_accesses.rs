@@ -442,6 +442,23 @@ impl AnalysisResult {
             .collect()
     }
 
+    /// Every table of this file's own that is a cross-file one ([`Self::cross_file_tables`]),
+    /// with that table: its addon namespace views, the tables its globals hold and the
+    /// ones it stores in cross-file tables' fields. None is the table of a `@class`
+    /// declared on the namespace: the index takes a global for the class of its name,
+    /// but a public `MyAddon = { ... }` isn't the namespace `---@class MyAddon` is on.
+    pub(super) fn shared_tables(&self, tree: &SyntaxTree) -> &HashMap<TableIndex, TableIndex> {
+        self.shared_tables_cache.get_or_init(|| {
+            let ext = self.ir.ext.slot_table_paths();
+            let paths = Paths { local: self.local_table_paths(tree, ext), ext };
+            paths.local.iter()
+                .filter_map(|(&table, path)| Some((table, self.canonical_path(path.clone(), &paths).1?)))
+                .filter(|&(_, shared)| !self.ir.ext.table(shared).class_name.as_ref()
+                    .is_some_and(|name| self.ir.ext.addon_ns_class_own_fields.contains_key(name)))
+                .collect()
+        })
+    }
+
     /// The slot a write of `field` through a receiver at `receiver` writes: `_G.X`
     /// is the global `X`, else the field of the cross-file table the receiver's
     /// path reaches.

@@ -20,6 +20,28 @@ pub struct FormatOptions {
     pub insert_final_newline: bool,
 }
 
+impl FormatOptions {
+    /// The indentation `text` uses on most of its lines, for when no editor says: tabs,
+    /// or as many spaces as its lines most often go further in by. Four where it has none.
+    pub fn of_text(text: &str) -> FormatOptions {
+        let (mut tabs, mut spaces) = (0usize, 0usize);
+        let mut steps: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+        let mut previous = 0;
+        for line in text.lines().filter(|line| !line.trim().is_empty()) {
+            let indent = line.len() - line.trim_start_matches(' ').len();
+            tabs += usize::from(line.starts_with('\t'));
+            spaces += usize::from(indent > 1);
+            if indent > previous && matches!(indent - previous, 2..=8) {
+                *steps.entry(indent - previous).or_default() += 1;
+            }
+            previous = indent;
+        }
+        let step = steps.iter().max_by_key(|&(&step, &count)| (count, std::cmp::Reverse(step))).map_or(4, |(&step, _)| step);
+        let insert_spaces = tabs <= spaces;
+        FormatOptions { tab_size: if insert_spaces { step } else { 4 }, insert_spaces, insert_final_newline: true }
+    }
+}
+
 /// A replacement for the bytes `start..end` of the formatted text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FormatEdit {
@@ -35,7 +57,12 @@ const MAX_PASSES: usize = 8;
 /// The edits formatting `text`, at most one per line. `lines` restricts them to an
 /// inclusive range of 0-based lines. `None` when the text can't be formatted.
 pub fn format_edits(text: &str, options: FormatOptions, lines: Option<(usize, usize)>) -> Option<Vec<FormatEdit>> {
-    let formatted = format_text(text, options)?;
+    line_edits(text, &format_text(text, options)?, lines)
+}
+
+/// The edits turning `text` into `formatted`, as [`format_edits`] gives them. `None`
+/// when one has lines the other doesn't.
+pub fn line_edits(text: &str, formatted: &str, lines: Option<(usize, usize)>) -> Option<Vec<FormatEdit>> {
     let mut edits = Vec::new();
     let mut start = 0;
     let mut new_lines = formatted.split_inclusive('\n');
@@ -529,5 +556,17 @@ mod tests {
             applied.replace_range(edit.start..edit.end, &edit.new_text);
         }
         assert_eq!(applied, format_text(text, SPACES).unwrap());
+    }
+
+    #[test]
+    fn indentation_of_a_text() {
+        let of = |text: &str| {
+            let options = FormatOptions::of_text(text);
+            if options.insert_spaces { options.tab_size } else { 0 }
+        };
+        assert_eq!(of("a\n  b\n    c\n  d\n"), 2);
+        assert_eq!(of("a\n    b\n        c\n             d\n"), 4);
+        assert_eq!(of("a\n\tb\n\t\tc\n  d\n"), 0, "tabs");
+        assert_eq!(of("a\nb\n"), 4, "no indentation");
     }
 }

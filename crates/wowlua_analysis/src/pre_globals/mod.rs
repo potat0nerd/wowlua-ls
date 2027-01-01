@@ -5602,6 +5602,25 @@ impl PreResolvedGlobals {
         addon_root.and_then(|root| self.addon_tables.get(root)).copied()
     }
 
+    /// Whether `a` and `b` are an addon namespace and a `@class` declared on it: two
+    /// tables for the one holding `field`. Where one namespace stands for several
+    /// addons (no `addonRoot`), each declaring its own class, the class is the
+    /// namespace only for the fields it got from it.
+    pub fn is_namespace_and_its_class(&self, a: TableIndex, b: TableIndex, field: &str) -> bool {
+        let declared_on = |class: TableIndex, namespace: TableIndex| {
+            let Some(name) = self.table(class).class_name.as_ref()
+                .filter(|name| self.addon_ns_class_own_fields.contains_key(*name) && self.classes.get(*name) == Some(&class))
+            else { return false };
+            if let Some((root, _)) = self.addon_tables.iter().find(|(_, table)| **table == namespace) {
+                return self.addon_root_classes.get(root).is_some_and(|names| names.contains(name));
+            }
+            let holds = |table: TableIndex| self.table(table).fields.get(field).map(|fi| fi.expr);
+            self.addon_table_idx == Some(namespace)
+                && (self.addon_ns_class_own_fields.len() == 1 || holds(class).is_some_and(|expr| holds(namespace) == Some(expr)))
+        };
+        declared_on(a, b) || declared_on(b, a)
+    }
+
     pub fn resolve_annotation(
         at: &AnnotationType,
         classes: &HashMap<String, TableIndex>,

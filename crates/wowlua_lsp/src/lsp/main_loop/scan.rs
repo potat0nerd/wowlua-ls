@@ -794,13 +794,64 @@ pub(super) fn partition_xml_classes(
     (direct, overlays)
 }
 
+/// The class of each global table whose `@class` has another name
+/// (`---@class Addon.Panel` on `AddonPanelMixin = {}`), by the global's. XML mixes the
+/// table in by that name, which no class has.
+pub(super) fn mixin_class_names<'a>(
+    globals: impl Iterator<Item = &'a ExternalGlobal>,
+    lua_class_names: &HashSet<String>,
+) -> HashMap<String, String> {
+    globals
+        .filter(|g| matches!(g.kind, ExternalGlobalKind::Table) && !lua_class_names.contains(&g.name))
+        .filter_map(|g| match g.returns.as_slice() {
+            [AnnotationType::Simple(class)] if *class != g.name && lua_class_names.contains(class) => Some((g.name.clone(), class.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Name the mixins of an XML file's class by their class, where that has another name
+/// ([`mixin_class_names`]): as its parents, in its fields' types, and the class itself
+/// if it adds to a mixin's.
+pub(super) fn name_mixin_classes(class: &mut ClassDecl, names: &HashMap<String, String>) {
+    fn rename(name: &mut String, names: &HashMap<String, String>) {
+        if let Some(class) = names.get(name) {
+            name.clone_from(class);
+        }
+    }
+    // The types an XML file's fields get.
+    fn rename_type(typ: &mut AnnotationType, names: &HashMap<String, String>) {
+        match typ {
+            AnnotationType::Simple(name) => rename(name, names),
+            AnnotationType::Array(element) => rename_type(element, names),
+            AnnotationType::Intersection(members) => members.iter_mut().for_each(|member| rename_type(member, names)),
+            _ => {}
+        }
+    }
+    if names.is_empty() {
+        return;
+    }
+    rename(&mut class.name, names);
+    for parent in &mut class.parents {
+        rename(parent, names);
+    }
+    let name = class.name.clone();
+    class.parents.retain(|parent| *parent != name);
+    for (_, typ, _) in &mut class.fields {
+        rename_type(typ, names);
+    }
+}
+
 /// Partition workspace classes from a path→classes map into (direct, xml_overlay)
 /// vectors. Non-XML sources (Lua files, files with no extension) are always
 /// included directly. XML sources whose class name matches a Lua class are returned
 /// as overlays for precedence-preserving merge.
+///
+/// Also returns the [`mixin_class_names`], which the XML classes are named by.
 pub(super) fn partition_xml_overlay_classes(
     ws_file_classes: &HashMap<PathBuf, Vec<ClassDecl>>,
-) -> (Vec<ClassDecl>, Vec<ClassDecl>) {
+    ws_file_globals: &HashMap<PathBuf, Vec<ExternalGlobal>>,
+) -> (Vec<ClassDecl>, Vec<ClassDecl>, HashMap<String, String>) {
     let mut lua_class_names: HashSet<String> = HashSet::default();
     let mut lua_classes: Vec<ClassDecl> = Vec::new();
     let mut xml_classes: Vec<ClassDecl> = Vec::new();
@@ -815,9 +866,13 @@ pub(super) fn partition_xml_overlay_classes(
             lua_classes.extend(classes.iter().cloned());
         }
     }
+    let mixin_names = mixin_class_names(ws_file_globals.values().flatten(), &lua_class_names);
+    for class in &mut xml_classes {
+        name_mixin_classes(class, &mixin_names);
+    }
     let (direct_xml, overlay_xml) = partition_xml_classes(xml_classes, &lua_class_names);
     lua_classes.extend(direct_xml);
-    (lua_classes, overlay_xml)
+    (lua_classes, overlay_xml, mixin_names)
 }
 
 /// Scan XML files and merge their classes/globals into a WorkspaceScanResult.
@@ -829,7 +884,7 @@ pub(super) fn partition_xml_overlay_classes(
 pub(super) fn scan_xml_paths_into(xml_paths: &[PathBuf], result: &mut WorkspaceScanResult) {
     use rayon::prelude::*;
     let xml_reads: Vec<_> = xml_paths.par_iter()
-        .filter_map(|p| Some(read_scanned(p)?.map(|text| crate::xml_scan::scan_xml_content(&text, p))))
+        .filter_map(|p| Some(read_scanned(p)?.map(|text| crate::xml_scan::scan_addon_xml(&text, p))))
         .collect();
     let xml_results = split_reads(xml_reads, &mut result.unreadable);
     let lua_class_names: HashSet<String> = result.classes.iter().map(|c| c.name.clone()).collect();
@@ -841,6 +896,10 @@ pub(super) fn scan_xml_paths_into(xml_paths: &[PathBuf], result: &mut WorkspaceS
         all_overlays.extend(xml_result.mixin_augments);
         result.xml_bound_names.extend(xml_result.xml_bound_names);
         result.xml_calls.extend(xml_result.calls);
+    }
+    let mixin_names = mixin_class_names(result.globals.iter(), &lua_class_names);
+    for class in all_xml_classes.iter_mut().chain(&mut all_overlays) {
+        name_mixin_classes(class, &mixin_names);
     }
     let (direct, overlay) = partition_xml_classes(all_xml_classes, &lua_class_names);
     result.classes.extend(direct);
@@ -972,7 +1031,7 @@ pub(super) fn scan_directory_pass1(
     // XML pass: scan XML files for frame/template declarations
     let xml_reads: Vec<_> = xml_paths.par_iter()
         .filter_map(|p| match read_scanned(p)? {
-            Ok(text) => contain(Some(p), Task::Scan, || crate::xml_scan::scan_xml_content(&text, p)).map(|r| Ok((p.clone(), r))),
+            Ok(text) => contain(Some(p), Task::Scan, || crate::xml_scan::scan_addon_xml(&text, p)).map(|r| Ok((p.clone(), r))),
             Err(file) => Some(Err(file)),
         })
         .collect();

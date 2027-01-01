@@ -1,0 +1,9 @@
+{
+  "name": "wowlua-ls",
+  "description": "World of Warcraft Lua, TOC and UI XML code intelligence: diagnostics after edits, go-to-definition, references and hover",
+  "author": {
+    "name": "potat0nerd"
+  },
+  "repository": "https://github.com/potat0nerd/wowlua-ls",
+  "license": "GPL-3.0"
+}

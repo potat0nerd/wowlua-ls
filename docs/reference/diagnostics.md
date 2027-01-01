@@ -9,6 +9,7 @@ Complete reference of every diagnostic code. For an introduction to how diagnost
 | `syntax` | Lua syntax error: code that doesn't parse |
 | `newline-call` | A `(` starting a line after something it could be calling: Lua can't tell which is meant, and won't load the file |
 | `safety-limit` | Analysis of the file hit an internal limit and stopped early, so some types and diagnostics may be missing. Reported at the top of the file, or, for an expression chain too long to analyze, where it starts (see [the guide](/guide/diagnostics#safety-limit)) |
+| `xml-syntax` | Broken XML (an unclosed tag, a missing quote), or a Lua syntax error in an inline script (see [XML Files](/guide/xml-files)) |
 
 ## Warning severity
 
@@ -101,6 +102,15 @@ Complete reference of every diagnostic code. For an introduction to how diagnost
 | `class-shadows-builtin` | A workspace `@class` with its own `@field`s reuses a built-in WoW API class name |
 | `redefined-local` | Same-scope local variable redefinition |
 | `duplicate-set-field` | Overwriting a field on a `@class` table before anything reads its previous value |
+| `xml-unknown-element` | An element the game doesn't have |
+| `xml-misplaced-element` | An element in one it can't be in, such as a `<Texture>` directly in a `<Frame>` |
+| `xml-unknown-attribute` | An attribute the element doesn't have |
+| `xml-missing-attribute` | A required attribute isn't given, such as an `<Anchor>`'s `point` |
+| `xml-invalid-value` | A value the attribute doesn't take: not in its list, not a number, or out of range |
+| `xml-nonexistent-file` | A `<Script>` or `<Include>` file that doesn't exist |
+| `xml-undefined-template` | A name in `inherits` that no template or font has |
+| `xml-undefined-mixin` | A name in `mixin` that no Lua file defines |
+| `xml-undefined-handler` | A script handler's `function` that no Lua file defines, or a `method` the frame doesn't have |
 
 ## Hint severity
 

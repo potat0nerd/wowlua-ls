@@ -54,7 +54,7 @@ MyAddon/
 └── MyAddon_Vanilla.toc   # Loaded on Classic Era
 ```
 
-**XML includes:** a `.xml` file a TOC lists loads its `<Script file="…"/>` and `<Include file="…"/>` files on the same flavors, including through nested includes.
+**XML includes:** a `.xml` file a TOC lists loads its `<Script file="…"/>` and `<Include file="…"/>` files on the same flavors, including through nested includes. A path is looked up from the XML file's folder first, then from the addon's.
 
 **`AllowLoadGameType` / `ExcludeLoadGameType` restrictions:**
 

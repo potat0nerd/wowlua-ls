@@ -22,6 +22,7 @@ mod doc;
 mod dump_stubs;
 mod dump_types;
 mod evaluate;
+mod format;
 mod profile;
 mod test_query;
 
@@ -111,6 +112,19 @@ enum Commands {
         #[arg(long = "severity", value_enum, default_value_t = Severity::Warning)]
         severity: Severity,
     },
+    /// Format Lua and UI XML files in place: indentation and spacing, never line breaks.
+    Format {
+        /// Files, or directories to format every `.lua` and `.xml` file of.
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        /// Only list the files that aren't formatted, and exit with 1 if there are any.
+        #[arg(long)]
+        check: bool,
+        /// Indent with this many spaces, or with `tabs`. Each file's own indentation if
+        /// not given.
+        #[arg(long, value_parser = format::parse_indent)]
+        indent: Option<format::Indent>,
+    },
     /// Evaluate a single file and print its tree, types, and diagnostics.
     Evaluate {
         /// File to evaluate.
@@ -178,6 +192,7 @@ fn run(command: Commands) -> CliResult {
         }
         Commands::DumpStubs => dump_stubs::run(),
         Commands::Check { directory, severity } => check::run(absolute(directory), severity),
+        Commands::Format { paths, check, indent } => format::run(paths.into_iter().map(absolute).collect(), check, indent),
         Commands::Evaluate { file, with_stubs, rest } => evaluate::run(file, with_stubs, &rest),
     }
 }
@@ -199,13 +214,19 @@ pub(crate) fn collect_lua_files(
     configs: &wowlua_ls::config::ProjectConfigs,
     respect_library: bool,
 ) {
-    collect_lua_files_walk(dir, false, &mut DirWalk::below(dir), out, configs, respect_library);
+    collect_files_walk(dir, "lua", false, &mut DirWalk::below(dir), out, configs, respect_library);
 }
 
-/// [`collect_lua_files`] under `dir`, reached through a link when `via_link`;
+/// [`collect_lua_files`] for `.xml` files, without those of libraries.
+pub(crate) fn collect_xml_files(dir: &std::path::Path, out: &mut Vec<PathBuf>, configs: &wowlua_ls::config::ProjectConfigs) {
+    collect_files_walk(dir, "xml", false, &mut DirWalk::below(dir), out, configs, false);
+}
+
+/// The files with this `extension` under `dir`, reached through a link when `via_link`;
 /// `walk` keeps a link back up the tree from walking it again.
-fn collect_lua_files_walk(
+fn collect_files_walk(
     dir: &std::path::Path,
+    extension: &str,
     via_link: bool,
     walk: &mut DirWalk,
     out: &mut Vec<PathBuf>,
@@ -227,9 +248,9 @@ fn collect_lua_files_walk(
         }
         if path.is_dir() {
             wowlua_ls::syntax::stack::ensure_sufficient_stack(|| {
-                collect_lua_files_walk(&path, via_link || link, walk, out, configs, respect_library);
+                collect_files_walk(&path, extension, via_link || link, walk, out, configs, respect_library);
             });
-        } else if path.extension().is_some_and(|e| e == "lua") {
+        } else if path.extension().is_some_and(|e| e == extension) {
             out.push(path);
         }
     }

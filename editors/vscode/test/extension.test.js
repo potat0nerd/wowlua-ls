@@ -15,7 +15,8 @@ function fakeLanguageClient(running) {
   let created = 0;
   return class FakeLanguageClient {
     static instances = [];
-    constructor() {
+    constructor(_id, _name, _serverOptions, clientOptions) {
+      this.clientOptions = clientOptions;
       this.id = ++created;
       this.state = "initial";
       FakeLanguageClient.instances.push(this);
@@ -100,6 +101,12 @@ function serverBinary(t) {
   fs.writeFileSync(file, "", { mode: 0o755 });
   return file;
 }
+
+test("the server gets Lua, TOC and XML files", (t) => {
+  const { LanguageClient } = loadExtension(t, serverBinary(t), new Set());
+  const { documentSelector } = LanguageClient.instances.at(-1).clientOptions;
+  assert.deepStrictEqual(documentSelector.map(({ language }) => language), ["lua", "toc", "xml"]);
+});
 
 test("quick setting edits while the server starts leave one server running", async (t) => {
   const running = new Set();

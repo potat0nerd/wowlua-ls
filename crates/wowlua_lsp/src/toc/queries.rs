@@ -259,7 +259,7 @@ fn preferred_separator(doc: &TocDocument) -> char {
 }
 
 /// Path completions for the path typed at `path_start..offset`.
-fn complete_file_paths(text: &str, path_start: u32, offset: u32, toc_dir: &Path, default_separator: char) -> Vec<TocCompletion> {
+pub(crate) fn complete_file_paths(text: &str, path_start: u32, offset: u32, toc_dir: &Path, default_separator: char) -> Vec<TocCompletion> {
     let Some(path_part) = text.get(path_start as usize..offset as usize) else {
         return Vec::new();
     };

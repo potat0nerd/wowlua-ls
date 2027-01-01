@@ -2157,7 +2157,7 @@ fn crossfile_references() {
     let defs_offset = types::position_to_offset(&defs_text, 10, 9);
     let target_local = defs_result.reference_target_at(&defs_tree, defs_offset)
         .expect("expected a reference target at GlobalRefFn definition");
-    let xfile = defs_result.promote_to_cross_file(&target_local)
+    let xfile = defs_result.promote_to_cross_file(&defs_tree, &target_local)
         .expect("definition site of a global should promote to cross-file");
     let refs = find_refs(&xfile);
     assert!(refs.contains(&("user".into(), 3, 11)), "promoted target missed user call 1: {:?}", refs);
@@ -2173,7 +2173,7 @@ fn crossfile_references() {
     let search_target = if target.is_cross_file() {
         target.clone()
     } else {
-        defs_result.promote_to_cross_file(&target)
+        defs_result.promote_to_cross_file(&defs_tree, &target)
             .unwrap_or_else(|| panic!("failed to promote Greet to cross-file"))
     };
     let refs = find_refs(&search_target);
@@ -2202,7 +2202,7 @@ fn crossfile_references() {
     assert_eq!(ann_name, "name");
     let target = defs_result.reference_target_at(&defs_tree, field_ann_offset)
         .expect("expected a reference target at the @field name");
-    let search_target = defs_result.promote_to_cross_file(&target)
+    let search_target = defs_result.promote_to_cross_file(&defs_tree, &target)
         .expect("@field of a @class should promote to cross-file");
     assert_eq!(find_refs(&search_target), refs);
     // It's the declaration: dropped when the declaration isn't requested.
@@ -2219,7 +2219,7 @@ fn crossfile_references() {
     let search_target = if target.is_cross_file() {
         target.clone()
     } else {
-        defs_result.promote_to_cross_file(&target)
+        defs_result.promote_to_cross_file(&defs_tree, &target)
             .unwrap_or_else(|| panic!("failed to promote RefUnionB:Shared to cross-file"))
     };
     let refs = find_refs(&search_target);
@@ -2237,7 +2237,7 @@ fn crossfile_references() {
     assert_eq!(key_name, "label");
     let target = defs_result.reference_target_at(&defs_tree, key_offset)
         .expect("expected a reference target at the constructor key");
-    let search_target = defs_result.promote_to_cross_file(&target)
+    let search_target = defs_result.promote_to_cross_file(&defs_tree, &target)
         .expect("constructor key of a @class should promote to cross-file");
     let expected = vec![("defs".to_string(), 37, 24), ("user".to_string(), 24, 19)];
     assert_eq!(find_refs(&search_target), expected);
@@ -3256,19 +3256,8 @@ fn call_global_methods_crossfile() {
 // another such global.
 #[test]
 fn call_global_methods_references() {
-    let dir = std::path::Path::new("tests/call-global-methods");
-    let pg = fresh_workspace_globals(dir);
-    let files: Vec<(&str, String, wowlua_ls::syntax::tree::SyntaxTree, AnalysisResult)> =
-        ["frame.lua", "extra.lua", "local_frame.lua", "user.lua", "open.lua", "open_user.lua"].into_iter().map(|file| {
-            let text = std::fs::read_to_string(dir.join(file)).unwrap();
-            let tree = wowlua_ls::syntax::parser::parse(&text);
-            let mut a = Analysis::new_with_tree(&tree, Arc::clone(&pg), AnalysisConfig::default());
-            a.resolve_types();
-            let result = a.into_result();
-            (file, text, tree, result)
-        }).collect();
     // Each method's uses, written with the receiver they have there.
-    let methods: [(&str, &[(&str, &str)]); 5] = [
+    assert_references("tests/call-global-methods", &["frame.lua", "extra.lua", "local_frame.lua", "user.lua", "open.lua", "open_user.lua"], &[
         ("Refresh", &[
             ("frame.lua", "CallFrame:Refresh("), ("extra.lua", "self:Refresh(true"), ("extra.lua", "self:Refresh(count"),
             ("user.lua", "\nCallFrame:Refresh("), ("user.lua", "CallFrameAlias:Refresh("),
@@ -3281,23 +3270,62 @@ fn call_global_methods_references() {
         ("Set", &[("local_frame.lua", "block:Set(n"), ("user.lua", "CallBlockOne:Set(")]),
         // One replacing the frame's own.
         ("Hide", &[("open.lua", "CallOverride:Hide(extra"), ("open.lua", "\nCallOverride:Hide("), ("open_user.lua", "\nCallOverride:Hide(")]),
-    ];
-    for (method, uses) in methods {
+    ]);
+}
+
+// Find References and Rename reach every use of a field of a table the addon's files
+// share, from each use, though each file holds it as a table of its own: the addon
+// namespace (also under the `@class` a file declares on it), a local stored in a
+// namespace field, and a global. Same-named fields of other tables aren't among them.
+#[test]
+fn namespace_references() {
+    assert_references("tests/namespace-references", &["defs.lua", "user.lua", "typed.lua", "api.lua"], &[
+        ("Refresh", &[
+            ("defs.lua", "ns:Refresh("), ("defs.lua", "self:Refresh("), ("user.lua", "ns:Refresh("), ("typed.lua", "ns:Refresh("),
+        ]),
+        ("limit", &[("defs.lua", "ns.limit ="), ("defs.lua", "self.limit"), ("defs.lua", "return ns.limit"), ("typed.lua", "ns.limit")]),
+        ("title", &[("user.lua", "ns.title"), ("typed.lua", "@field title"), ("typed.lua", "ns.title")]),
+        ("Build", &[("defs.lua", "Tools:Build("), ("user.lua", "ns.Tools:Build("), ("user.lua", "\nTools:Build(")]),
+        ("Refresh", &[("defs.lua", "RefSharedLib:Refresh("), ("user.lua", "RefSharedLib:Refresh(")]),
+        ("Refresh", &[("defs.lua", "RefMetaLib:Refresh("), ("user.lua", "RefMetaLib:Refresh(")]),
+        ("Refresh", &[("user.lua", "own:Refresh("), ("user.lua", "self:Refresh(")]),
+        ("Refresh", &[("api.lua", "Refresh =")]),
+    ]);
+}
+
+/// Each of `sets` names a field and every use of it in `dir`'s `files`, as text whose
+/// first occurrence in the file holds it: asserts that a search from each use finds
+/// them all and nothing else.
+fn assert_references(dir: &str, files: &[&str], sets: &[(&str, &[(&str, &str)])]) {
+    let dir = std::path::Path::new(dir);
+    let pg = fresh_workspace_globals(dir);
+    let files: Vec<(&str, String, wowlua_ls::syntax::tree::SyntaxTree, AnalysisResult)> =
+        files.iter().map(|&file| {
+            let text = std::fs::read_to_string(dir.join(file)).unwrap();
+            let tree = wowlua_ls::syntax::parser::parse(&text);
+            let mut a = Analysis::new_with_tree(&tree, Arc::clone(&pg), AnalysisConfig::default());
+            a.resolve_types();
+            let result = a.into_result();
+            (file, text, tree, result)
+        }).collect();
+    for (field, uses) in sets {
         let mut expected: Vec<(&str, u32)> = uses.iter().map(|(file, use_)| {
             let (_, text, ..) = files.iter().find(|(f, ..)| f == file).unwrap();
             let at = text.find(use_).unwrap_or_else(|| panic!("{use_:?} in {file}"));
-            (*file, (at + use_.find(method).unwrap()) as u32)
+            (*file, (at + use_.rfind(field).unwrap()) as u32)
         }).collect();
         expected.sort_unstable();
         for &(from, offset) in &expected {
             let (_, _, tree, result) = files.iter().find(|(f, ..)| *f == from).unwrap();
             let target = result.reference_target_at(tree, offset).expect("a reference target");
-            let target = result.promote_to_cross_file(&target).unwrap_or(target);
-            let mut found: Vec<(&str, u32)> = files.iter().flat_map(|(file, _, tree, result)| {
+            let target = result.promote_to_cross_file(tree, &target).unwrap_or(target);
+            // One no other file reaches is searched for in its own file only.
+            let searched = files.iter().filter(|(file, ..)| *file == from || target.is_cross_file());
+            let mut found: Vec<(&str, u32)> = searched.flat_map(|(file, _, tree, result)| {
                 result.references_for_target(tree, &target, true, true).into_iter().map(|r| (*file, u32::from(r.start())))
             }).collect();
             found.sort_unstable();
-            assert_eq!(found, expected, "{method} from {from}:{offset}: {target:?}");
+            assert_eq!(found, expected, "{field} from {from}:{offset}: {target:?}");
         }
     }
 }
@@ -5775,6 +5803,11 @@ end
 /// A fresh workspace `PreResolvedGlobals` for `dir` (stubs + scan), so each call
 /// starts with no deferred harvests.
 fn fresh_workspace_globals(dir: &std::path::Path) -> Arc<PreResolvedGlobals> {
+    fresh_workspace(dir).0
+}
+
+/// [`fresh_workspace_globals`], with the workspace's settings.
+fn fresh_workspace(dir: &std::path::Path) -> (Arc<PreResolvedGlobals>, Arc<ProjectConfigs>) {
     let mut project_configs = ProjectConfigs::default();
     let scan = lsp::scan_workspace_with_stubs(
         &[dir.to_path_buf()], &mut project_configs, &annotations::StubScanIndex::default(), STUB_GLOBALS.creates_global_specs(),
@@ -5784,8 +5817,9 @@ fn fresh_workspace_globals(dir: &std::path::Path) -> Arc<PreResolvedGlobals> {
     wowlua_ls::annotations::register_event_type_aliases(&mut sa, &se);
     let mut pg = PreResolvedGlobals::build_on_stubs(&STUB_GLOBALS, &sg, &sc, &sa, false, &ans, &ws_callable);
     pg.merge_events(&se);
-    pg.set_project_configs(Arc::new(project_configs));
-    Arc::new(pg)
+    let project_configs = Arc::new(project_configs);
+    pg.set_project_configs(Arc::clone(&project_configs));
+    (Arc::new(pg), project_configs)
 }
 
 /// The hover of the local declared on the last line of `dir`/`reader`, analyzed
@@ -10900,4 +10934,62 @@ fn type_inference_regressions() {
         with_stubs: true,
         scan_dir: Some("tests/type-inference-regressions/crossfile"),
     });
+}
+
+// Every diagnostic of the XML files in tests/xml-documents is announced on its line by a
+// `<!-- diag: code, code -->`, and every announced one is found.
+#[test]
+fn xml_diagnostics() {
+    let dir = std::path::Path::new("tests/xml-documents");
+    let (pre_globals, configs) = fresh_workspace(dir);
+    let mut problems = Vec::new();
+    for file in ["ui/problems.xml", "ui/clean.xml", "ui/templates.xml", "ui/Bindings.xml", "configured/panel.xml", "library/lib.xml", "other/manifest.xml"] {
+        let path = dir.join(file);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let workspace = wowlua_ls::xml::Workspace { pre_globals: &pre_globals, configs: &configs, path: &path };
+        let found = wowlua_ls::xml::run_diagnostics(&wowlua_ls::xml::parse_xml(&text), &workspace);
+        let mut offset = 0;
+        for (number, line) in text.split_inclusive('\n').enumerate() {
+            let on_line = offset..offset + line.len();
+            offset = on_line.end;
+            let here: Vec<_> = found.iter().filter(|d| on_line.contains(&d.span.start)).collect();
+            let codes: Vec<&str> = here.iter().map(|d| d.code).collect();
+            let announced: Vec<&str> = line.split("diag:").nth(1).and_then(|rest| rest.split("-->").next())
+                .into_iter().flat_map(|codes| codes.split(',')).map(str::trim).filter(|code| !code.is_empty()).collect();
+            if codes != announced {
+                problems.push(format!("{file}:{}: expected {announced:?}, found {:?}", number + 1,
+                    here.iter().map(|d| (d.code, &text[d.span.start..d.span.end], &d.message)).collect::<Vec<_>>()));
+            }
+        }
+        if file == "configured/panel.xml" {
+            assert!(found.iter().all(|d| d.severity == lsp_types::DiagnosticSeverity::ERROR), "{found:?}");
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn xml_diagnostic_messages() {
+    let dir = std::path::Path::new("tests/xml-documents");
+    let (pre_globals, configs) = fresh_workspace(dir);
+    let path = dir.join("ui/problems.xml");
+    let workspace = wowlua_ls::xml::Workspace { pre_globals: &pre_globals, configs: &configs, path: &path };
+    let messages = |text: &str| -> Vec<String> {
+        wowlua_ls::xml::run_diagnostics(&wowlua_ls::xml::parse_xml(text), &workspace).into_iter()
+            .map(|d| format!("{} @ {}", d.message, &text[d.span.start..d.span.end])).collect()
+    };
+    for (text, expected) in [
+        ("<Ui><Frme/></Ui>", "There is no `<Frme>` element. Did you mean `Frame`? @ Frme"),
+        ("<Ui><Frame><FontString/></Frame></Ui>", "`<FontString>` can't be directly in `<Frame>`. @ FontString"),
+        ("<Ui><Frame><Anchor point=\"TOP\"/></Frame></Ui>", "`<Anchor>` can't be directly in `<Frame>`. It goes in `<Anchors>`. @ Anchor"),
+        ("<Ui><Frame framStrata=\"HIGH\"/></Ui>", "`<Frame>` has no `framStrata` attribute, so the game ignores it. Did you mean `frameStrata`? @ framStrata"),
+        ("<Ui><Frame alpha=\"2x\"/></Ui>", "`alpha` takes a number, not `2x`. @ 2x"),
+        ("<Ui><Frame hidden=\"\"/></Ui>", "`hidden` is `true` or `false`, not ``. @ hidden=\"\""),
+        ("<Ui><Frame><Layers><Layer level=\"TOP\"/></Layers></Frame></Ui>", "`TOP` isn't a value of `level`. Values: `BACKGROUND`, `BORDER`, `ARTWORK`, `OVERLAY`, `HIGHLIGHT`. @ TOP"),
+        ("<Ui><Include/></Ui>", "`<Include>` needs a `file` attribute. @ Include"),
+        ("<Ui><Frame><Scripts><OnLoad>é = = &lt; 1</OnLoad></Scripts></Frame></Ui>", "Lua: "),
+    ] {
+        let found = messages(text);
+        assert!(found.first().is_some_and(|m| m.starts_with(expected)), "{text}: {found:?}");
+    }
 }

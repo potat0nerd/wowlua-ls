@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Ui xmlns="http://www.blizzard.com/wow/ui/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.blizzard.com/wow/ui/
+..\FrameXML\UI.xsd">
+    <!-- Beside this file, and from the addon's folder. -->
+    <Include file="templates.xml"/>
+    <Include file="ui\templates.xml"/>
+    <Script file="../mixins.lua"/>
+    <Button name="DemoEarlierTemplate" virtual="true"/>
+    <!-- A template's are looked up once something is created from it. -->
+    <Frame name="DemoAheadTemplate" virtual="true" inherits="DemoBehindTemplate">
+        <Frames><Frame parentKey="Child" inherits="DemoBehindTemplate"/></Frames>
+    </Frame>
+    <Frame name="DemoBehindTemplate" virtual="true"/>
+    <!-- Names in any case, as the client reads them. -->
+    <frame Name="DemoClean" FrameStrata="high" HIDDEN="True" inherits="demorowtemplate BackdropTemplate" mixin="DemoPanelMixin,DemoSavedMixin">
+        <Size x=" 10 " y="-.5"/>
+        <Scripts>
+            <OnLoad method="OnLoad"/>
+            <OnClick method="OnClick"/>
+            <OnEnter method="OnEnter"/>
+            <!-- The widget's own. -->
+            <OnMouseDown method="Hide"/>
+            <OnShow function="DemoPanel_OnShow"/>
+            <OnHide><![CDATA[
+                if 1 < 2 then return end
+            ]]></OnHide>
+            <OnUpdate>
+                local elapsed = ...
+                if elapsed &gt; 1 and "&amp;" then self:Hide() end
+            </OnUpdate>
+            <OnEvent/>
+            <OnSizeChanged>print(&quot;&#65;&#x42;&apos;&quot;)</OnSizeChanged>
+        </Scripts>
+        <Layers>
+            <Layer level="ARTWORK">
+                <FontString inherits="DemoHeadline"/>
+                <FontString inherits="DemoLuaFont"/>
+                <FontString inherits="GameFontNormal"/>
+                <Texture name="$parentIcon" inherits="!Odd-Name" hidden="1"/>
+            </Layer>
+        </Layers>
+        <Frames>
+            <!-- Declared above, and an element the addon defines. -->
+            <Button parentKey="Earlier" inherits="DemoEarlierTemplate"/>
+            <DemoShelf parentKey="Shelf" anything="goes"><Size x="1"/></DemoShelf>
+        </Frames>
+    </frame>
+    <Frame name="DemoCardTemplate" virtual="true" mixin="DemoCardMixin">
+        <Scripts><OnLoad method="OnCardLoad"/></Scripts>
+    </Frame>
+    <Frame name="DemoCard" inherits="DemoCardTemplate">
+        <Scripts><OnLoad method="OnCardLoad" inherit="append"/></Scripts>
+    </Frame>
+    <Frame name="DemoLate" mixin="DemoLateMixin">
+        <Scripts><OnLoad method="OnLateLoad"/></Scripts>
+    </Frame>
+    <!-- What the frame gets from an unknown mixin isn't known either. -->
+    <Frame name="DemoUnknown" mixin="DemoNoMixin"> <!-- @diagnostic disable-line: xml-undefined-mixin -->
+        <Scripts><OnLoad method="Anything"/></Scripts>
+    </Frame>
+    <!-- @diagnostic disable-next-line: xml-unknown-attribute, xml-invalid-value -->
+    <Frame name="DemoQuiet" drawLayer="BORDER" hidden="maybe"/>
+    <!-- @diagnostic disable: xml-undefined-template -->
+    <Frame name="DemoQuieter" inherits="DemoNoTemplate"/>
+    <!-- @diagnostic enable: xml-undefined-template -->
+</Ui>

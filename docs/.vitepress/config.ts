@@ -75,6 +75,7 @@ export default defineConfig({
           { text: 'Configuration', link: '/guide/configuration' },
           { text: 'Diagnostics', link: '/guide/diagnostics' },
           { text: 'TOC Files', link: '/guide/toc-files' },
+          { text: 'XML Files', link: '/guide/xml-files' },
           { text: 'XML Scanning', link: '/guide/xml-scanning' },
           { text: 'Diagnostic Plugins', link: '/guide/plugins' },
           { text: 'CLI Tools', link: '/guide/cli' },

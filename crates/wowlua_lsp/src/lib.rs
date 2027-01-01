@@ -14,6 +14,7 @@ pub use wowlua_analysis::{
 pub mod lsp;
 pub mod plugins;
 pub mod toc;
+pub mod xml;
 
 /// True when `text` begins with a `#!` shebang line. Used during file scanning to
 /// skip standalone-interpreter scripts. Re-exported from the root facade for the

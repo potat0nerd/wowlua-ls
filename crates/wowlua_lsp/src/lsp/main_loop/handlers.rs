@@ -44,7 +44,7 @@ pub(super) fn folding_ranges_for_doc(doc: &Document) -> Option<Vec<FoldingRange>
 /// [`LocationResolver`]). Identical `(uri, range)` pairs are deduplicated — this
 /// collapses the current file appearing both as a live local result and as a
 /// workspace-scan external result.
-fn definition_results_to_locations(
+pub(super) fn definition_results_to_locations(
     defs: &[DefinitionResult],
     uri: &lsp_types::Uri,
     numbers: &crate::lsp::SafeLinePositions,
@@ -352,6 +352,9 @@ pub(super) fn analyze_lua(
 }
 
 /// Analyze a pre-parsed tree. Returns an `AnalysisResult` (no lifetime, safe to store).
+/// Typed in XML, this starts a tag.
+pub(super) const XML_COMPLETION_TRIGGER: &str = "<";
+
 pub(super) fn analyze_lua_parsed(
     uri: &lsp_types::Uri,
     pre_globals: &Arc<PreResolvedGlobals>,
@@ -363,7 +366,7 @@ pub(super) fn analyze_lua_parsed(
 }
 
 /// [`analyze_lua_parsed`] for a file known by its path.
-pub(super) fn analyze_path_parsed(
+pub(crate) fn analyze_path_parsed(
     file_path: &Path,
     pre_globals: &Arc<PreResolvedGlobals>,
     configs: &crate::config::ProjectConfigs,
@@ -453,7 +456,7 @@ pub(super) fn ensure_stub_doc_analyzed(
                     pending_text: None,
                     analysis: Some(analysis),
                     tree: Some(tree),
-                    toc: None,
+                    toc: None, xml: None,
                     plugin_diags: Vec::new(),
                     dirty: false,
                     ws_generation: ws.ws_generation,
@@ -550,6 +553,11 @@ pub(super) fn handle_request(
             if let Ok((id, params)) = cast_req::<request::GotoDefinition>(req) {
                 let uri = params.text_document_position_params.text_document.uri;
                 let position = params.text_document_position_params.position;
+                if is_xml_document(documents, &uri) {
+                    let result = xml_definition(documents, ws, &uri, position);
+                    send_response(connection, id, &result);
+                    return;
+                }
                 // TOC file go-to-definition (file path references)
                 if documents.get(&uri.to_string()).and_then(|d| d.toc.as_ref()).is_some() {
                     let toc_dir = uri_to_abs_path(&uri).and_then(|p| p.parent().map(|pp| pp.to_path_buf()));
@@ -645,6 +653,11 @@ pub(super) fn handle_request(
             if let Ok((id, params)) = cast_req::<request::HoverRequest>(req) {
                 let uri = params.text_document_position_params.text_document.uri;
                 let position = params.text_document_position_params.position;
+                if is_xml_document(documents, &uri) {
+                    let result = xml_hover(documents, ws, &uri, position);
+                    send_response(connection, id, &result);
+                    return;
+                }
                 // TOC file hover
                 if documents.get(&uri.to_string()).and_then(|d| d.toc.as_ref()).is_some() {
                     let result = with_toc_doc_at_position(documents, &uri, position, |toc, _text, offset| {
@@ -740,6 +753,17 @@ pub(super) fn handle_request(
             if let Ok((id, params)) = cast_req::<request::Completion>(req) {
                 let uri = params.text_document_position.text_document.uri;
                 let position = params.text_document_position.position;
+                if is_xml_document(documents, &uri) {
+                    let enabled = uri_to_abs_path(&uri).is_none_or(|path| ws.configs.completion_snippets_for(&path));
+                    let list = xml_completions(documents, ws, &uri, position, client.snippets && enabled);
+                    send_response(connection, id, &list);
+                    return;
+                }
+                // Typed in Lua, it's an operator.
+                if params.context.as_ref().and_then(|context| context.trigger_character.as_deref()) == Some(XML_COMPLETION_TRIGGER) {
+                    send_response(connection, id, &lsp_types::CompletionList::default());
+                    return;
+                }
                 // TOC file completions
                 if documents.get(&uri.to_string()).and_then(|d| d.toc.as_ref()).is_some() {
                     let toc_dir = uri_to_abs_path(&uri).and_then(|p| p.parent().map(|pp| pp.to_path_buf()));
@@ -1348,7 +1372,7 @@ pub(super) fn handle_request(
                 let utf8 = use_utf8();
                 let result: Option<Vec<lsp_types::TextEdit>> = documents
                     .get(&uri.to_string())
-                    .filter(|doc| doc.has_editor_text())
+                    .filter(|doc| doc.has_editor_text() && !doc.is_markup())
                     .and_then(|doc| {
                         let text = doc.pending_text.as_deref().unwrap_or(&doc.text);
                         crate::lsp::on_type::on_type_formatting(text, position, utf8)
@@ -1390,7 +1414,10 @@ fn format_document(
         let ends_before = range.end.character == 0 && range.end.line > range.start.line;
         (range.start.line as usize, range.end.line as usize - usize::from(ends_before))
     });
-    let edits = crate::lsp::formatting::format_edits(text, options, lines)?;
+    let edits = match &doc.xml {
+        Some(_) => crate::lsp::formatting::line_edits(text, &crate::xml::format_xml(text, options)?, lines)?,
+        None => crate::lsp::formatting::format_edits(text, options, lines)?,
+    };
     let numbers = crate::lsp::SafeLinePositions::new(text);
     Some(edits.into_iter().map(|edit| lsp_types::TextEdit {
         range: numbers.lsp_range(edit.start, edit.end, use_utf8()),
@@ -1400,7 +1427,7 @@ fn format_document(
 
 fn document_colors(doc: &Document) -> Vec<lsp_types::ColorInformation> {
     let text = doc.pending_text.as_deref().unwrap_or(&doc.text);
-    let spans = if doc.toc.is_some() {
+    let spans = if doc.is_markup() {
         crate::lsp::document_color::colors_in_text(text)
     } else if let Some(tree) = doc.tree.as_ref().filter(|_| doc.pending_text.is_none()) {
         crate::lsp::document_color::colors_in_lua(tree)
@@ -1448,10 +1475,8 @@ pub(super) fn handle_notification(
                 // yet (`stub_open_seq != 0`) is Lua too: dropping an edit typed the
                 // moment it opened would apply the next incremental edit to stale text.
                 let is_lua = documents.get(&uri_str).is_some_and(Document::follows_lua_edits);
-                let is_toc = documents.get(&uri_str)
-                    .and_then(|d| d.toc.as_ref())
-                    .is_some();
-                if is_lua || is_toc {
+                let is_markup = documents.get(&uri_str).is_some_and(Document::is_markup);
+                if is_lua || is_markup {
                     // Apply each incremental edit in order against the current text.
                     // Store the new text as pending — don't overwrite doc.text
                     // yet so that doc.text/tree/analysis remain consistent for
@@ -1622,7 +1647,7 @@ pub(super) fn handle_notification(
                 if params.text_document.language_id == "lua" {
                     if crate::has_shebang(&text) {
                         // Store with analysis: None so didChange ignores subsequent edits.
-                        documents.insert(uri.to_string(), Document { text, pending_text: None, analysis: None, tree: None, toc: None, plugin_diags: Vec::new(), dirty: false, ws_generation: ws.ws_generation, pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None, ignored: false });
+                        documents.insert(uri.to_string(), Document { text, pending_text: None, analysis: None, tree: None, toc: None, xml: None, plugin_diags: Vec::new(), dirty: false, ws_generation: ws.ws_generation, pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None, ignored: false });
                         return;
                     }
                     // Stubs, and `@meta` files the workspace doesn't read (a stub
@@ -1640,7 +1665,7 @@ pub(super) fn handle_notification(
                     {
                         let uri_key = uri.to_string();
                         let seq = bg.stub_open_counter.fetch_add(1, Ordering::Relaxed) + 1;
-                        documents.insert(uri_key.clone(), Document { text: text.clone(), pending_text: None, analysis: None, tree: None, toc: None, plugin_diags: Vec::new(), dirty: false, ws_generation: ws.ws_generation, pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: seq, failure: None, ignored: false });
+                        documents.insert(uri_key.clone(), Document { text: text.clone(), pending_text: None, analysis: None, tree: None, toc: None, xml: None, plugin_diags: Vec::new(), dirty: false, ws_generation: ws.ws_generation, pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: seq, failure: None, ignored: false });
                         let pre_globals = Arc::clone(&ws.pre_globals);
                         let configs = Arc::clone(&ws.configs);
                         let uri_clone = uri.clone();
@@ -1734,7 +1759,7 @@ pub(super) fn handle_notification(
                         ws.edited_uris.remove(&file_path);
                     }
                     let doc = match analyzed {
-                        Some((tree, result, plugin_diags)) => Document { text, pending_text: None, analysis: Some(result), tree: Some(tree), toc: None, plugin_diags, dirty: false, ws_generation: ws.ws_generation, pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None, ignored: false },
+                        Some((tree, result, plugin_diags)) => Document { text, pending_text: None, analysis: Some(result), tree: Some(tree), toc: None, xml: None, plugin_diags, dirty: false, ws_generation: ws.ws_generation, pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None, ignored: false },
                         None => Document::failed(text, ws.ws_generation),
                     };
                     documents.insert(uri.to_string(), doc);
@@ -1782,10 +1807,22 @@ pub(super) fn handle_notification(
                 }
                 if params.text_document.language_id == "toc" {
                     let toc = crate::toc::parse_toc(&text);
-                    documents.insert(uri.to_string(), Document { text, pending_text: None, analysis: None, tree: None, toc: Some(toc), plugin_diags: Vec::new(), dirty: false, ws_generation: ws.ws_generation, pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None, ignored: false });
+                    let mut doc = Document { text, pending_text: None, analysis: None, tree: None, toc: Some(toc), xml: None, plugin_diags: Vec::new(), dirty: false, ws_generation: ws.ws_generation, pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None, ignored: false };
+                    if !client.diagnostic_refresh {
+                        push_fresh_diagnostics(connection, &uri, &mut doc, ws);
+                    }
+                    documents.insert(uri.to_string(), doc);
                     return;
                 }
-                documents.insert(uri.to_string(), Document { text, pending_text: None, analysis: None, tree: None, toc: None, plugin_diags: Vec::new(), dirty: false, ws_generation: ws.ws_generation, pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None, ignored: false });
+                if params.text_document.language_id == "xml" {
+                    let mut doc = Document::of_xml(text, ws.ws_generation);
+                    if !client.diagnostic_refresh && doc.xml.as_ref().is_some_and(|xml| xml.kind().is_some()) {
+                        push_fresh_diagnostics(connection, &uri, &mut doc, ws);
+                    }
+                    documents.insert(uri.to_string(), doc);
+                    return;
+                }
+                documents.insert(uri.to_string(), Document { text, pending_text: None, analysis: None, tree: None, toc: None, xml: None, plugin_diags: Vec::new(), dirty: false, ws_generation: ws.ws_generation, pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None, ignored: false });
             }
         }
         "textDocument/didSave" => {
@@ -1853,6 +1890,15 @@ pub(super) fn handle_notification(
                 }
                 if params.changes.iter().any(|e| e.uri.as_str().ends_with(".lua") && !documents.contains_key(e.uri.as_str())) {
                     invalidate_xfile_refs(ws);
+                }
+                // A file created or deleted may be one an open `.toc` or `.xml` lists,
+                // whose diagnostics say which don't exist.
+                if !client.diagnostic_refresh && params.changes.iter().any(|e| e.typ != lsp_types::FileChangeType::CHANGED) {
+                    for (uri_str, doc) in documents.iter_mut().filter(|(_, doc)| doc.is_markup()) {
+                        if let Ok(uri) = lsp_types::Uri::from_str(uri_str) {
+                            push_fresh_diagnostics(connection, &uri, doc, ws);
+                        }
+                    }
                 }
             }
         }
@@ -1960,6 +2006,9 @@ pub(super) fn handle_notification(
                                 let toc_dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
                                 let toc_diags = crate::toc::diagnostics::run_diagnostics(&toc, &toc_dir);
                                 return Some(convert_toc_diagnostics(toc_diags, &text));
+                            }
+                            if is_xml_extension(path) {
+                                return Some(xml_document_diagnostics(&uri, &crate::xml::parse_xml(&text), ws));
                             }
                             if crate::has_shebang(&text) || is_ignored_uri(&uri, &ws.configs) {
                                 return Some(Vec::new());
@@ -2170,9 +2219,9 @@ pub(super) fn rescan_and_report(
     if !client.diagnostic_refresh {
         for (uri_str, doc) in documents.iter_mut() {
             let Ok(uri) = lsp_types::Uri::from_str(uri_str) else { continue };
-            if doc.analysis.is_some() {
+            if doc.analysis.is_some() || doc.is_markup() {
                 push_fresh_diagnostics(connection, &uri, doc, ws);
-            } else if doc.toc.is_none() {
+            } else {
                 let params = lsp_types::PublishDiagnosticsParams {
                     uri,
                     diagnostics: Vec::new(),
@@ -2314,7 +2363,7 @@ pub(super) fn reanalyze_open_documents(
         }
         let path = uri_to_abs_path(&uri);
         let doc = match contain(path.as_deref(), Task::Analysis, || analyze_lua(&uri, &text, pre_globals, configs)) {
-            Some((tree, result)) => Document { text, pending_text: None, analysis: Some(result), tree: Some(tree), toc: None, plugin_diags: Vec::new(), dirty: false, ws_generation, pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None, ignored: false },
+            Some((tree, result)) => Document { text, pending_text: None, analysis: Some(result), tree: Some(tree), toc: None, xml: None, plugin_diags: Vec::new(), dirty: false, ws_generation, pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None, ignored: false },
             None => Document::failed(text, ws_generation),
         };
         documents.insert(uri_str, doc);
@@ -2378,8 +2427,8 @@ pub(super) fn try_batch_analyze(
         if file_path.as_ref().is_some_and(|p| ws.edited_uris.contains(p)) {
             return false;
         }
-        // Skip TOC documents — they don't go through the Lua pipeline.
-        if doc.toc.is_some() {
+        // Skip TOC and XML documents: they don't go through the Lua pipeline.
+        if doc.is_markup() {
             continue;
         }
         let text = doc.pending_text.as_ref().unwrap_or(&doc.text).clone();
@@ -2477,7 +2526,7 @@ pub(super) fn try_batch_analyze(
         } else {
             let doc = match result_map.remove(&f.uri_str) {
                 Some(None) => Document::failed(f.text, ws.ws_generation),
-                analysis => Document { text: f.text, pending_text: None, analysis: analysis.flatten(), tree: Some(f.tree), toc: None, plugin_diags: Vec::new(), dirty: false, ws_generation: ws.ws_generation, pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None, ignored: false },
+                analysis => Document { text: f.text, pending_text: None, analysis: analysis.flatten(), tree: Some(f.tree), toc: None, xml: None, plugin_diags: Vec::new(), dirty: false, ws_generation: ws.ws_generation, pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None, ignored: false },
             };
             documents.insert(f.uri_str, doc);
         }
@@ -2623,7 +2672,7 @@ mod definition_response_tests {
         let text = "print(Thingy)\n";
         let (tree, analysis) = analyze_lua(&uri, text, &Arc::new(PreResolvedGlobals::empty()), &Default::default());
         let doc = &Document {
-            text: text.to_string(), pending_text: None, tree: Some(tree), analysis: Some(analysis), toc: None,
+            text: text.to_string(), pending_text: None, tree: Some(tree), analysis: Some(analysis), toc: None, xml: None,
             plugin_diags: Vec::new(), dirty: false, ws_generation: 0, pending_line_delta: None,
             pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None, ignored: false,
         };

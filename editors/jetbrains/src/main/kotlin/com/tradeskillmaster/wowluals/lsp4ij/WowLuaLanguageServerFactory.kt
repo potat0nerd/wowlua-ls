@@ -68,8 +68,11 @@ class WowLuaLanguageServerFactory : LanguageServerFactory, LanguageServerEnablem
             // (`TextMateFallbackLanguageProvider` + the extension-aware
             // `startInjecting`), and a double-click in a README fence selected the
             // whole block. Apply the same guard here.
+            //
+            // XML keeps IntelliJ's selection: the server has none for it.
             override fun isSelectionRangeSupported(file: PsiFile): Boolean =
-                LanguageServersRegistry.getInstance().isFileSupported(file) &&
+                !file.name.endsWith(".xml", ignoreCase = true) &&
+                    LanguageServersRegistry.getInstance().isFileSupported(file) &&
                     super.isSelectionRangeSupported(file)
         }).setSemanticTokensFeature(object : LSPSemanticTokensFeature() {
             // The server emits the non-standard `builtinConstant` token type for

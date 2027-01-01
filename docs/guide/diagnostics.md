@@ -1464,6 +1464,50 @@ Analysis of the file stopped early because it hit an internal limit, so some typ
 
 Split the long expression into smaller pieces. For generated data you don't need checked, move the file into a [`library`](/guide/configuration#library) directory, or disable the code for the file with `---@diagnostic disable: safety-limit` at the top.
 
+## UI XML diagnostics
+
+These apply to an addon's `.xml` files. See [XML Files](/guide/xml-files) for everything else the server does there. Turn one off for a line with a comment above it:
+
+```xml
+<!-- @diagnostic disable-next-line: xml-undefined-template -->
+<Frame name="MyAddonFrame" inherits="TemplateOfAnotherAddon"/>
+```
+
+### `xml-syntax` <Badge type="danger" text="Error" />
+
+The file isn't well-formed XML, so the game loads none of it: a tag is never closed, a value has no closing quote, an attribute is given twice, a comment holds `--`, or a `<` or `&` isn't written `&lt;` or `&amp;`. Lua that doesn't parse in a `<Script>`, a script handler or a key binding is reported under this code too.
+
+### `xml-unknown-element` / `xml-misplaced-element` <Badge type="warning" text="Warning" />
+
+An element that the game doesn't have, or that can't be where it is:
+
+```xml
+<Frame name="MyAddonFrame">
+    <Texture parentKey="Background"/>
+    <!-- ⚠ `<Texture>` can't be directly in `<Frame>` -->
+</Frame>
+```
+
+Textures and font strings go in `<Layers><Layer>`.
+
+### `xml-unknown-attribute` / `xml-missing-attribute` / `xml-invalid-value` <Badge type="warning" text="Warning" />
+
+An attribute the element doesn't have, one it needs, or a value it doesn't take. The rules are the ones of Blizzard's own schema, for the [flavors](/guide/flavor-filtering) your addon is for: with several, a problem is reported only if all of them have it. The one addition is a frame's `hidden="1"` or `virtual="1"`: the game takes `1` for `true` in other attributes, but not in those two.
+
+```xml
+<Frame name="MyAddonFrame" drawLayer="ARTWORK" frameStrata="TOP"/>
+<!-- ⚠ `<Frame>` has no `drawLayer` attribute -->
+<!-- ⚠ `TOP` isn't a value of `frameStrata` -->
+```
+
+### `xml-nonexistent-file` <Badge type="warning" text="Warning" />
+
+The `file` of a `<Script>` or `<Include>` doesn't exist. As the game does, the server looks in the XML file's folder first, then in the addon's.
+
+### `xml-undefined-template` / `xml-undefined-mixin` / `xml-undefined-handler` <Badge type="warning" text="Warning" />
+
+A name that nothing defines: a template or font in `inherits`, a table in `mixin`, or a script handler's `function` or `method`. Blizzard's are all known. A frame or font also needs its template declared above it. Inside another template, the order doesn't matter. If another addon defines it, add that addon as a [`library`](/guide/configuration#library), or its globals to [`globals.read`](/guide/configuration#globals).
+
 ## Strict typing diagnostics <Badge type="tip" text="Hint" />
 
 These are off by default. They mark every value whose type is unknown (no type at all, `any`, or `any?`), so you can find the gaps in your type coverage:
